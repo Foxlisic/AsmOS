@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 05
+;  AsmOS — шаг 06
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -27,6 +27,8 @@
 ;    -DDEBUGCON    дублировать вывод консоли в порт E9h (отладочная
 ;                  консоль QEMU/Bochs)
 ;    -DPANIC_TEST  вызвать kpanic в конце, чтобы посмотреть на отчёт
+;    -DEXCEPTION_TEST=n  вызвать исключение n (0, 3, 6, 13) или
+;                  прерывание без обработчика (48), чтобы увидеть отчёт
 ; ============================================================================
 
 %include "x86.inc.asm"
@@ -85,6 +87,19 @@ kernel_entry:
         KPANIC  `Invalid boot_info structure at %p`, ebx
 .boot_info_ok:
 
+        ; --- Таблицы дескрипторов и прерывания ---
+        call    gdt_init                ; своя GDT вместо загрузчиковой
+        call    idt_init                ; 256 шлюзов на isr_stub_N
+        call    pic_init                ; IRQ 0..15 -> векторы 20h..2Fh
+
+        mov     eax, IRQ_TIMER          ; первый обработчик аппаратного
+        mov     edx, timer_irq          ; прерывания — счётчик тиков
+        call    irq_set_handler
+        call    pic_unmask
+
+        call    nmi_enable
+        sti                             ; с этого момента прерывания идут
+
 %ifdef SELFTEST
         call    selftest
         call    selftest_exit           ; в QEMU с isa-debug-exit сюда
@@ -95,12 +110,69 @@ kernel_entry:
 %ifdef PANIC_TEST
         KPANIC  `Test panic (built with -DPANIC_TEST), value %p`, 0x12345678
 %endif
+%ifdef EXCEPTION_TEST
+        call    exception_test
+%endif
 
-        KPRINTF `\nSystem halted.`
-.halt:
-        cli
+; ----------------------------------------------------------------------------
+;  Цикл простоя. HLT останавливает процессор до следующего прерывания;
+;  проснувшись, обновляем счётчик тиков на экране, если он изменился.
+;  Пока делать ядру больше нечего.
+; ----------------------------------------------------------------------------
+        KPRINTF `  timer      : IRQ 0 at vector 0x%02X, ticks: `, \
+                IRQ_BASE + IRQ_TIMER
+        mov     eax, [con_row]          ; запоминаем, где печатать счётчик
+        mov     [ticks_row], eax
+        mov     eax, [con_col]
+        mov     [ticks_col], eax
+.idle:
         hlt
-        jmp     .halt
+        mov     eax, [timer_ticks]
+        cmp     eax, [ticks_shown]
+        je      .idle
+        mov     [ticks_shown], eax
+        mov     eax, [ticks_row]
+        mov     edx, [ticks_col]
+        call    con_set_cursor
+        KPRINTF `%u`, dword [ticks_shown]
+        jmp     .idle
+
+; ----------------------------------------------------------------------------
+;  timer_irq — обработчик IRQ 0 (системный таймер)
+;  Таймер 8254 BIOS запрограммировал на ~18,2 прерывания в секунду.
+;  Свою настройку таймера ядро получит на шаге 07.
+; ----------------------------------------------------------------------------
+IRQ_TIMER       equ 0
+
+timer_irq:
+        inc     dword [timer_ticks]
+        ret
+
+%ifdef EXCEPTION_TEST
+; ----------------------------------------------------------------------------
+;  exception_test — намеренно вызвать исключение (только для проверки)
+; ----------------------------------------------------------------------------
+exception_test:
+        KPRINTF `\nTriggering exception test %u...\n`, EXCEPTION_TEST
+  %if EXCEPTION_TEST == 0
+        xor     edx, edx                ; #DE: деление на ноль
+        mov     eax, 1
+        xor     ecx, ecx
+        div     ecx
+  %elif EXCEPTION_TEST == 3
+        int3                            ; #BP: точка останова
+  %elif EXCEPTION_TEST == 6
+        db      0x0F, 0x0B              ; #UD: UD2 — заведомо неверный код
+  %elif EXCEPTION_TEST == 13
+        mov     ax, SELECTOR(5, 0)      ; #GP: селектор 0x28 — первый
+        mov     ds, ax                  ; за концом GDT (5 дескрипторов)
+  %elif EXCEPTION_TEST == 48
+        int     0x30                    ; прерывание без обработчика
+  %else
+    %error "EXCEPTION_TEST: поддерживаются 0, 3, 6, 13, 48"
+  %endif
+        ret
+%endif
 
 ; ============================================================================
 ;  print_system_info — что ядро знает о машине (из boot_info)
@@ -201,6 +273,11 @@ print_system_info:
         call    con_set_attr
         KPRINTF `\n`
 
+        ; Таблицы ядра
+        KPRINTF `  GDT        : %u descriptors at %p\n`, GDT_ENTRIES, kernel_gdt
+        KPRINTF `  IDT        : %u gates at %p, IRQ 0-15 at vectors 0x%02X-0x%02X\n`, \
+                IDT_ENTRIES, idt, IRQ_BASE, IRQ_BASE + IRQ_COUNT - 1
+
         popad
         ret
 
@@ -211,6 +288,9 @@ print_system_info:
 %include "kernel/printf.inc.asm"
 %include "kernel/panic.inc.asm"
 %include "kernel/string.inc.asm"
+%include "kernel/gdt.inc.asm"
+%include "kernel/idt.inc.asm"
+%include "kernel/pic.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
 %endif
@@ -256,6 +336,10 @@ image_end:
         alignb  4
 boot_magic      resd 1                  ; EAX при входе
 boot_info_ptr   resd 1                  ; EBX при входе
+timer_ticks     resd 1                  ; число прерываний таймера
+ticks_shown     resd 1                  ; последнее показанное значение
+ticks_row       resd 1                  ; где на экране счётчик
+ticks_col       resd 1
 
         alignb  16
 kernel_stack    resb KERNEL_STACK_SIZE
