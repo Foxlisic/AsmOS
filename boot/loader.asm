@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 03
+;  AsmOS — шаг 04
 ;  boot/loader.asm — загрузчик второй стадии (файл LOADER.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -14,7 +14,8 @@
 ;       0x10000..0x8FFFF (не более 512 КиБ).
 ;    5. Проверяет заголовок ядра и то, что ядру хватит памяти.
 ;    6. Заполняет структуру boot_info (0x0500) для ядра.
-;  Переход в защищённый режим и запуск ядра — следующий шаг.
+;    7. Переходит в защищённый режим, переносит ядро на 1 МиБ и запускает
+;       его (boot/loader/pmode.inc.asm).
 ;
 ;  Состояние на входе (его создаёт VBR):
 ;    CS:IP = 0000:8000, DS = SS = 0
@@ -31,9 +32,10 @@
         bits    16
         org     0x8000
 
-%include "fat16.inc"
-%include "boot_proto.inc"
-%include "loader/macros.inc"
+%include "x86.inc.asm"
+%include "fat16.inc.asm"
+%include "boot_proto.inc.asm"
+%include "loader/macros.inc.asm"
 
 LOADER_ORG      equ 0x8000
 LOADER_LIMIT    equ 0x10000             ; всё должно уместиться ниже
@@ -138,10 +140,11 @@ start:
         call    print_kernel_info
 
 ; ----------------------------------------------------------------------------
-;  Готово
+;  5. Защищённый режим. Обратно управление не вернётся: дальше BIOS
+;     недоступен, и на экран пишет уже ядро.
 ; ----------------------------------------------------------------------------
-        PRINT   msg_done
-        jmp     halt
+        PRINT   msg_pmode
+        jmp     enter_pmode
 
 ; ============================================================================
 ;  fatal — сообщение об ошибке и останов
@@ -349,12 +352,13 @@ print_kernel_info:
 ; ============================================================================
 ;  Модули
 ; ============================================================================
-%include "loader/print.inc"
-%include "loader/cpu.inc"
-%include "loader/a20.inc"
-%include "loader/memory.inc"
-%include "loader/disk.inc"
-%include "loader/fat.inc"
+%include "loader/print.inc.asm"
+%include "loader/cpu.inc.asm"
+%include "loader/a20.inc.asm"
+%include "loader/memory.inc.asm"
+%include "loader/disk.inc.asm"
+%include "loader/fat.inc.asm"
+%include "loader/pmode.inc.asm"         ; последним: содержит 32-битный код
 
 ; ============================================================================
 ;  Данные
@@ -383,8 +387,7 @@ msg_kinfo_load  db 'Kernel      : load ', 0
 msg_kinfo_entry db ', entry ', 0
 msg_kinfo_end   db ', end ', 0
 msg_kinfo_bss   db ', bss end ', 0
-msg_done        db 'Kernel image is in memory at 0x10000, boot info at 0x500.', 13, 10
-                db 'Next step: switch to protected mode.', 13, 10, 0
+msg_pmode       db 'Switching to protected mode...', 13, 10, 0
 msg_error       db 'ERROR: ', 0
 msg_halted      db 'System halted.', 0
 

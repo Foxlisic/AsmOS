@@ -1,6 +1,7 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 03: MBR + VBR + загрузчик LOADER.SYS + заглушка ядра KERNEL.SYS
+#  Шаг 04: MBR + VBR + загрузчик LOADER.SYS (с переходом в защищённый
+#          режим) + заглушка ядра KERNEL.SYS
 #
 #  Используются только стандартные инструменты:
 #    nasm, dd, sfdisk (util-linux), mkfs.fat (dosfstools),
@@ -10,8 +11,10 @@
 #    make            — собрать образ диска и скопировать на него файлы
 #    make run        — запустить в QEMU
 #    make run-chs    — пересобрать MBR и VBR без EDD (чтение только CHS)
+#    make run-debug  — запустить в QEMU с журналом прерываний и сбросов
+#                      процессора (build/qemu.log), без перезагрузки
 #    make check      — загрузить в QEMU без окна и сравнить ядро в памяти
-#                      с файлом build/kernel.sys
+#                      (в буфере и на 1 МиБ) с файлом build/kernel.sys
 #    make frag       — переписать файлы так, чтобы их цепочки кластеров
 #                      были разорваны (проверка FAT-кода)
 #    make ls         — содержимое корневого каталога
@@ -87,7 +90,7 @@ SECT_PER_CLUS := 4
 FATVOL    = $(DISK_IMG)@@$$(( $(PART_START) * $(SECTOR) ))
 
 # ============================================================================
-.PHONY: all run run-chs check frag ls fat info dump clean
+.PHONY: all run run-debug run-chs check frag ls fat info dump clean
 
 all: $(FILES)
 
@@ -98,8 +101,8 @@ $(BUILD) $(DISK):
 # Зависимости от подключаемых файлов (%include) перечислены явно, масками.
 # Автоматически их мог бы выдать ключ nasm -MD, но в NASM 2.16.01 (версия
 # из Ubuntu 24.04) он записывает только главный файл, без подключаемых.
-COMMON_INC := $(wildcard include/*.inc)
-LOADER_INC := $(wildcard boot/loader/*.inc)
+COMMON_INC := $(wildcard include/*.inc.asm)
+LOADER_INC := $(wildcard boot/loader/*.inc.asm)
 
 $(MBR_BIN): boot/mbr.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(BOOTFLAGS) $< -o $@
@@ -165,6 +168,20 @@ run: $(FILES)
 # Принудительная пересборка MBR и VBR с чтением только через CHS
 BOOT_PRODUCTS = $(MBR_BIN) $(VBR_BIN) $(PART_IMG) $(DISK_IMG) $(FILES)
 
+# Отладочный запуск. При тройной ошибке процессор сбрасывается, и машина
+# молча перезагружается — понять, что случилось, невозможно. Ключи QEMU:
+#   -no-reboot      вместо перезагрузки остановить эмулятор
+#   -no-shutdown    не закрывать окно, чтобы можно было посмотреть экран
+#                   и состояние регистров в мониторе (Ctrl+Alt+2)
+#   -d int,cpu_reset  записывать в журнал каждое прерывание/исключение и
+#                   состояние регистров при сбросе процессора
+#   -D файл         куда писать журнал
+QEMU_LOG := $(BUILD)/qemu.log
+
+run-debug: $(FILES)
+	$(QEMU) $(QEMUFLAGS) $(QEMUDISK) -no-reboot -no-shutdown \
+	        -d int,cpu_reset -D $(QEMU_LOG)
+
 run-chs:
 	rm -f $(BOOT_PRODUCTS)
 	$(MAKE) run BOOTFLAGS=-DFORCE_CHS
@@ -173,18 +190,24 @@ run-chs:
 # --- Проверка загрузки ядра --------------------------------------------------
 # QEMU запускается без окна, с монитором на стандартном вводе. Через
 # CHECK_WAIT секунд (загрузка к этому времени закончена) команда монитора
-# pmemsave сохраняет в файл столько байт памяти с адреса 0x10000, сколько
-# весит kernel.sys. Затем cmp сравнивает сохранённое с исходным файлом.
+# pmemsave сохраняет в файл столько байт памяти, сколько весит kernel.sys:
+#   с адреса 0x10000  — буфер, куда ядро прочитал загрузчик;
+#   с адреса 0x100000 — место, куда загрузчик скопировал ядро.
+# Затем cmp сравнивает оба снимка с исходным файлом.
 CHECK_WAIT := 5
-CHECK_DUMP := $(BUILD)/kernel_mem.bin
+CHECK_BUF  := $(BUILD)/kernel_buf.bin
+CHECK_RUN  := $(BUILD)/kernel_1mb.bin
 
 check: $(FILES)
-	rm -f $(CHECK_DUMP)
+	rm -f $(CHECK_BUF) $(CHECK_RUN)
 	( sleep $(CHECK_WAIT); \
-	  echo 'pmemsave 0x10000 '$$(stat -c %s $(KRN_BIN))' "$(CHECK_DUMP)"'; \
+	  size=$$(stat -c %s $(KRN_BIN)); \
+	  echo "pmemsave 0x10000 $$size \"$(CHECK_BUF)\""; \
+	  echo "pmemsave 0x100000 $$size \"$(CHECK_RUN)\""; \
 	  sleep 1; echo quit ) \
 	  | $(QEMU) $(QEMUFLAGS) $(QEMUDISK) -display none -monitor stdio >/dev/null
-	cmp $(KRN_BIN) $(CHECK_DUMP) && echo "Ядро в памяти совпадает с файлом"
+	cmp $(KRN_BIN) $(CHECK_BUF) && echo "Буфер 0x10000:   совпадает с файлом"
+	cmp $(KRN_BIN) $(CHECK_RUN) && echo "Ядро на 1 МиБ:   совпадает с файлом"
 
 # --- Проверка фрагментации ---------------------------------------------------
 # mtools занимает первые свободные кластеры. Удаляем файлы и чередуем
