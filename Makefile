@@ -1,7 +1,7 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 04: MBR + VBR + загрузчик LOADER.SYS (с переходом в защищённый
-#          режим) + заглушка ядра KERNEL.SYS
+#  Шаг 05: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#          с текстовой консолью, kprintf и kpanic
 #
 #  Используются только стандартные инструменты:
 #    nasm, dd, sfdisk (util-linux), mkfs.fat (dosfstools),
@@ -15,6 +15,8 @@
 #                      процессора (build/qemu.log), без перезагрузки
 #    make check      — загрузить в QEMU без окна и сравнить ядро в памяти
 #                      (в буфере и на 1 МиБ) с файлом build/kernel.sys
+#    make test       — собрать ядро с самопроверкой, выполнить её в QEMU
+#                      без окна и сообщить итог
 #    make frag       — переписать файлы так, чтобы их цепочки кластеров
 #                      были разорваны (проверка FAT-кода)
 #    make ls         — содержимое корневого каталога
@@ -29,8 +31,9 @@ NASM      := nasm
 # -w+all               включить все предупреждения
 # -w-unknown-warning   кроме одного: стандартный макрос NASM для директивы
 #                      absolute сам вызывает его ложное срабатывание
-# -I                   каталоги для %include
-NASMFLAGS := -f bin -w+all -w-unknown-warning -I include/ -I boot/
+# -I                   каталоги для %include (корень проекта — для
+#                      %include "kernel/..." в ядре)
+NASMFLAGS := -f bin -w+all -w-unknown-warning -I include/ -I boot/ -I ./
 QEMU      := qemu-system-i386
 # QEMU не эмулирует 80386, самая старая доступная модель — 486.
 # Соответствие 386 гарантирует директива CPU 386 в исходниках.
@@ -42,6 +45,11 @@ BOOTFLAGS ?=
 #   -DA20_TEST=n  выключить A20 и пропустить способы включения с номером < n
 #   -DMEM_TEST=n  пропустить способы определения памяти с номером < n
 LOADERFLAGS ?=
+# Дополнительные ключи для ядра, см. kernel/kernel.asm:
+#   -DSELFTEST    самопроверка при старте (её включает make test)
+#   -DDEBUGCON    дублировать вывод консоли в порт E9h (QEMU -debugcon)
+#   -DPANIC_TEST  вызвать kpanic в конце, чтобы посмотреть на отчёт
+KERNELFLAGS ?=
 
 # mtools по умолчанию проверяет, что геометрия в BPB «правильная» для
 # дискет, и отказывается работать с образами жёстких дисков. Отключаем.
@@ -90,7 +98,7 @@ SECT_PER_CLUS := 4
 FATVOL    = $(DISK_IMG)@@$$(( $(PART_START) * $(SECTOR) ))
 
 # ============================================================================
-.PHONY: all run run-debug run-chs check frag ls fat info dump clean
+.PHONY: all run run-debug run-chs check test frag ls fat info dump clean
 
 all: $(FILES)
 
@@ -103,6 +111,7 @@ $(BUILD) $(DISK):
 # из Ubuntu 24.04) он записывает только главный файл, без подключаемых.
 COMMON_INC := $(wildcard include/*.inc.asm)
 LOADER_INC := $(wildcard boot/loader/*.inc.asm)
+KERNEL_INC := $(wildcard kernel/*.inc.asm)
 
 $(MBR_BIN): boot/mbr.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(BOOTFLAGS) $< -o $@
@@ -113,8 +122,8 @@ $(VBR_BIN): boot/vbr.asm $(COMMON_INC) | $(BUILD)
 $(LDR_BIN): boot/loader.asm $(LOADER_INC) $(COMMON_INC) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(LOADERFLAGS) $< -o $@
 
-$(KRN_BIN): kernel/kernel.asm $(COMMON_INC) | $(BUILD)
-	$(NASM) $(NASMFLAGS) $< -o $@
+$(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) | $(BUILD)
+	$(NASM) $(NASMFLAGS) $(KERNELFLAGS) $< -o $@
 
 # --- Образ раздела FAT16 -----------------------------------------------------
 # 1. Пустой файл размером с раздел.
@@ -208,6 +217,31 @@ check: $(FILES)
 	  | $(QEMU) $(QEMUFLAGS) $(QEMUDISK) -display none -monitor stdio >/dev/null
 	cmp $(KRN_BIN) $(CHECK_BUF) && echo "Буфер 0x10000:   совпадает с файлом"
 	cmp $(KRN_BIN) $(CHECK_RUN) && echo "Ядро на 1 МиБ:   совпадает с файлом"
+
+# --- Самопроверка ядра -------------------------------------------------------
+# Ядро пересобирается с -DSELFTEST -DDEBUGCON и запускается в QEMU без окна:
+#   -debugcon file:...  всё, что ядро пишет в порт E9h, — в файл журнала
+#   -device isa-debug-exit,iobase=0xf4,iosize=0x04
+#                       запись числа N в порт F4h завершает QEMU с кодом
+#                       2N+1: ядро пишет 0 (успех, код 1) или 1 (код 3)
+#   timeout             на случай, если ядро зависнет и не сообщит итог
+# После проверки обычное ядро собирается и копируется на диск заново,
+# чтобы в disk/asmos.img не осталось тестовое.
+TEST_LOG     := $(BUILD)/selftest.log
+TEST_TIMEOUT := 60
+
+test: $(DISK_IMG)
+	rm -f $(KRN_BIN) $(FILES) $(TEST_LOG)
+	$(MAKE) --no-print-directory $(FILES) KERNELFLAGS="-DSELFTEST -DDEBUGCON"
+	timeout $(TEST_TIMEOUT) $(QEMU) $(QEMUFLAGS) $(QEMUDISK) -display none \
+	        -debugcon file:$(TEST_LOG) \
+	        -device isa-debug-exit,iobase=0xf4,iosize=0x04; \
+	status=$$?; \
+	rm -f $(KRN_BIN) $(FILES); \
+	$(MAKE) --no-print-directory $(FILES) >/dev/null; \
+	cat $(TEST_LOG); echo; \
+	if [ $$status -eq 1 ]; then echo "SELFTEST PASSED"; \
+	else echo "SELFTEST FAILED (QEMU exit code $$status)"; exit 1; fi
 
 # --- Проверка фрагментации ---------------------------------------------------
 # mtools занимает первые свободные кластеры. Удаляем файлы и чередуем

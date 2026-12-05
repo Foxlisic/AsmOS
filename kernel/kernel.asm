@@ -1,24 +1,32 @@
 ; ============================================================================
-;  AsmOS — шаг 04
-;  kernel/kernel.asm — заглушка ядра (файл KERNEL.SYS)
+;  AsmOS — шаг 05
+;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
 ;  Режим     : 32-битный защищённый режим, плоская модель памяти
 ;  Адрес     : собрано для работы с 0x00100000 (1 МиБ)
 ;
-;  Первый код, который выполняется в защищённом режиме. Заглушка проверяет
-;  всё, что ей передал загрузчик, и печатает отчёт:
-;    - режим процессора (регистр CR0);
-;    - сигнатуру в EAX и структуру boot_info по адресу из EBX;
-;    - что образ скопирован на 1 МиБ без искажений (тестовый блок);
-;    - что BSS обнулена.
-;
-;  BIOS в защищённом режиме недоступен: его код рассчитан на реальный
-;  режим. Поэтому текст выводится прямо в видеопамять 0xB8000.
-;  Подпрограммы вывода здесь ВРЕМЕННЫЕ и минимальные; настоящий драйвер
-;  консоли появится на шаге 05.
-;
 ;  Состояние на входе — см. include/boot_proto.inc.asm.
+;
+;  Ядро состоит из главного файла и модулей kernel/*.inc.asm. Формат
+;  -f bin не умеет компоновать отдельные объектные файлы, поэтому
+;  модули подключаются через %include и собираются вместе.
+;
+;  Секции. Ядро разложено по трём секциям, как настоящие исполняемые
+;  файлы:
+;    .text    код и заголовок ядра;
+;    .rodata  константы: строки, таблицы — после кода;
+;    .bss     неинициализированные данные: в файл не попадают.
+;  Каждый модуль сам переключается в нужную секцию, и NASM собирает
+;  содержимое каждой секции вместе, в каком бы месте файла оно ни
+;  встретилось. Изменяемых данных в образе нет: всё, что меняется,
+;  живёт в .bss. Поэтому образ в памяти всегда равен файлу.
+;
+;  Ключи сборки (KERNELFLAGS в Makefile):
+;    -DSELFTEST    выполнить самопроверку и сообщить итог QEMU (make test)
+;    -DDEBUGCON    дублировать вывод консоли в порт E9h (отладочная
+;                  консоль QEMU/Bochs)
+;    -DPANIC_TEST  вызвать kpanic в конце, чтобы посмотреть на отчёт
 ; ============================================================================
 
 %include "x86.inc.asm"
@@ -28,31 +36,19 @@
         bits    32
         org     KERNEL_LOAD_ADDR
 
-; Временный тестовый блок (см. конец файла)
-TEST_KB         equ 96
-TEST_MAGIC      equ 0x4B000000
+; Порядок секций в файле и в памяти: .text, за ней .rodata, за ней .bss
+        section .text
+        section .rodata progbits follows=.text align=4
+        section .bss    nobits   follows=.rodata align=16
 
-; Текстовый экран
-VGA_TEXT        equ 0xB8000
-SCREEN_COLS     equ 80
-SCREEN_ROWS     equ 25
-ATTR_NORMAL     equ 0x07                ; светло-серый на чёрном
-ATTR_TITLE      equ 0x0F                ; белый
-ATTR_OK         equ 0x0A                ; светло-зелёный
-ATTR_FAIL       equ 0x0C                ; светло-красный
+%include "kernel/macros.inc.asm"
 
-; Положение курсора BIOS (область данных BIOS, страница 0)
-BDA_CURSOR_COL  equ 0x450
-BDA_CURSOR_ROW  equ 0x451
+KERNEL_STACK_SIZE   equ 8192
 
-; Регистры контроллера ЭЛТ (CRTC) видеоадаптера
-CRTC_INDEX      equ 0x3D4
-CRTC_DATA       equ 0x3D5
-CRTC_CURSOR_HI  equ 0x0E                ; позиция курсора, старший байт
-CRTC_CURSOR_LO  equ 0x0F                ; позиция курсора, младший байт
+        section .text
 
 ; ============================================================================
-;  Заголовок ядра. Его читает и проверяет загрузчик.
+;  Заголовок ядра — первые байты файла. Его читает и проверяет загрузчик.
 ; ============================================================================
 kernel_hdr:
         istruc kernel_header
@@ -70,305 +66,199 @@ kernel_hdr:
 ; ============================================================================
 kernel_entry:
         mov     esp, kernel_stack_top   ; первым делом — свой стек
-        mov     [boot_magic], eax       ; сохраняем, пока не испортили
+        cld                             ; соглашение ядра: DF = 0 всегда
+        mov     [boot_magic], eax
         mov     [boot_info_ptr], ebx
 
-        call    con_init
+        call    con_init                ; после этого работает kprintf
+                                        ; и kpanic
 
-        mov     byte [con_attr], ATTR_TITLE
-        mov     esi, msg_title
-        call    con_puts
-        mov     byte [con_attr], ATTR_NORMAL
-
-; --- Режим процессора ---
-        mov     esi, msg_mode
-        call    con_puts
-        mov     eax, cr0
-        call    con_hex32
-        mov     esi, msg_mode_pe
-        test    eax, CR0_PE
-        jnz     .mode_ok
-        mov     esi, msg_mode_real      ; сюда попасть невозможно: без PE
-.mode_ok:                               ; этот код просто не выполнился бы
-        call    con_puts
-
-; --- boot_info ---
-        mov     esi, msg_bootinfo
-        call    con_puts
-        mov     eax, [boot_info_ptr]
-        call    con_hex32
+        ; Нас запустил наш загрузчик?
         cmp     dword [boot_magic], BOOT_INFO_MAGIC
-        jne     .bad_bootinfo
+        je      .magic_ok
+        KPANIC  `Kernel was not started by the AsmOS loader (EAX=%08X)`, \
+                dword [boot_magic]
+.magic_ok:
         mov     ebx, [boot_info_ptr]
         cmp     dword [ebx + boot_info.magic], BOOT_INFO_MAGIC
-        jne     .bad_bootinfo
-        call    print_ok
-        jmp     .memory
-.bad_bootinfo:
-        call    print_fail
-        jmp     halt
+        je      .boot_info_ok
+        KPANIC  `Invalid boot_info structure at %p`, ebx
+.boot_info_ok:
 
-; --- Память по данным загрузчика ---
-.memory:
-        mov     esi, msg_memory
-        call    con_puts
-        mov     eax, [ebx + boot_info.ext_mem_kb]
-        call    con_dec
-        mov     esi, msg_memory_kb
-        call    con_puts
-        mov     eax, [ebx + boot_info.mmap_count]
-        call    con_dec
-        mov     esi, msg_memory_regions
-        call    con_puts
+%ifdef SELFTEST
+        call    selftest
+        call    selftest_exit           ; в QEMU с isa-debug-exit сюда
+%endif                                  ; уже не вернёмся
 
-; --- Образ ядра на своём месте ---
-        mov     esi, msg_image
-        call    con_puts
-        mov     eax, kernel_hdr
-        call    con_hex32
-        mov     al, '-'
-        call    con_putc
-        mov     eax, image_end
-        call    con_hex32
-        mov     esi, test_data          ; проверяем тестовый блок: каждое
-        mov     eax, TEST_MAGIC         ; двойное слово = TEST_MAGIC + i
-        mov     ecx, TEST_KB * 1024 / 4
-.check_image:
-        cmp     [esi], eax
-        jne     .image_bad
-        add     esi, 4
-        inc     eax
-        loop    .check_image
-        call    print_ok
-        jmp     .bss
-.image_bad:
-        call    print_fail
+        call    print_system_info
 
-; --- BSS обнулена ---
-.bss:
-        mov     esi, msg_bss
-        call    con_puts
-        mov     eax, image_end
-        call    con_hex32
-        mov     al, '-'
-        call    con_putc
-        mov     eax, bss_end
-        call    con_hex32
-        mov     edi, bss_probe          ; область BSS, которую никто ещё
-        mov     ecx, BSS_PROBE_SIZE / 4 ; не трогал
-        xor     eax, eax
-        repe    scasd
-        jne     .bss_bad
-        call    print_ok
-        jmp     halt
-.bss_bad:
-        call    print_fail
+%ifdef PANIC_TEST
+        KPANIC  `Test panic (built with -DPANIC_TEST), value %p`, 0x12345678
+%endif
 
-halt:
-        mov     esi, msg_halted
-        call    con_puts
-.stop:
+        KPRINTF `\nSystem halted.`
+.halt:
         cli
         hlt
-        jmp     .stop
-
-; print_ok / print_fail — вывести «OK» или «FAILED» цветом и перевести строку
-print_ok:
-        mov     esi, msg_ok
-        mov     byte [con_attr], ATTR_OK
-        jmp     print_status
-print_fail:
-        mov     esi, msg_fail
-        mov     byte [con_attr], ATTR_FAIL
-print_status:
-        call    con_puts
-        mov     byte [con_attr], ATTR_NORMAL
-        mov     al, 10
-        jmp     con_putc
+        jmp     .halt
 
 ; ============================================================================
-;  ВРЕМЕННЫЙ вывод на экран (до шага 05)
-;
-;  Текстовый режим 80x25: видеопамять 0xB8000, на каждую позицию экрана
-;  два байта — код символа и атрибут (цвет фона в старшей тетраде, цвет
-;  символа в младшей). Позиция (строка, столбец) лежит по адресу
-;  0xB8000 + (строка * 80 + столбец) * 2.
+;  print_system_info — что ядро знает о машине (из boot_info)
 ; ============================================================================
-
-; con_init — продолжить вывод с того места, где BIOS оставил курсор
-con_init:
-        movzx   eax, byte [BDA_CURSOR_ROW]
-        mov     [con_row], eax
-        movzx   eax, byte [BDA_CURSOR_COL]
-        mov     [con_col], eax
-        mov     byte [con_attr], ATTR_NORMAL
-        ret
-
-; con_puts — вывести строку. Вход: ESI -> строка с нулём на конце
-con_puts:
-        push    eax
-        push    esi
-.next:
-        lodsb
-        test    al, al
-        jz      .done
-        call    con_putc
-        jmp     .next
-.done:
-        call    con_update_cursor
-        pop     esi
-        pop     eax
-        ret
-
-; con_putc — вывести символ. Вход: AL = символ (10 — перевод строки)
-con_putc:
+print_system_info:
         pushad
-        cmp     al, 10
-        je      .newline
+        mov     ebx, [boot_info_ptr]
 
-        mov     edi, [con_row]
-        imul    edi, SCREEN_COLS
-        add     edi, [con_col]
-        mov     ah, [con_attr]
-        mov     [VGA_TEXT + edi * 2], ax
-        inc     dword [con_col]
-        cmp     dword [con_col], SCREEN_COLS
-        jb      .done
+        mov     al, ATTR(COLOR_WHITE, COLOR_BLACK)
+        call    con_set_attr
+        KPRINTF `\nAsmOS kernel\n`
+        mov     al, ATTR_DEFAULT
+        call    con_set_attr
 
-.newline:
-        mov     dword [con_col], 0
-        inc     dword [con_row]
-        cmp     dword [con_row], SCREEN_ROWS
-        jb      .done
+        ; Консоль
+        mov     eax, str_color
+        cmp     byte [con_mono], 0
+        je      .console
+        mov     eax, str_mono
+.console:
+        KPRINTF `  console    : %s %ux%u, video memory at %p\n`, \
+                eax, dword [con_cols], dword [con_rows], dword [con_vram]
 
-        ; Прокрутка: строки 1..24 сдвигаются на место 0..23,
-        ; последняя строка заполняется пробелами
-        mov     esi, VGA_TEXT + SCREEN_COLS * 2
-        mov     edi, VGA_TEXT
-        mov     ecx, (SCREEN_ROWS - 1) * SCREEN_COLS * 2 / 4
-        rep     movsd
-        mov     ax, (ATTR_NORMAL << 8) | ' '
-        mov     ecx, SCREEN_COLS
-        rep     stosw
-        mov     dword [con_row], SCREEN_ROWS - 1
-.done:
-        popad
-        ret
+        ; Процессор, A20, память
+        movzx   eax, byte [ebx + boot_info.cpu]
+        mov     edx, str_unknown
+        cmp     eax, CPU_386
+        jb      .cpu
+        cmp     eax, CPU_486
+        ja      .cpu
+        mov     edx, [cpu_names - CPU_386 * 4 + eax * 4]
+.cpu:
+        KPRINTF `  CPU        : %s\n`, edx
 
-; con_update_cursor — передвинуть мигающий курсор на текущую позицию.
-; Курсор рисует сам видеоадаптер: его положение (номер символа от начала
-; экрана) записывается в регистры 0Eh и 0Fh контроллера ЭЛТ (CRTC).
-; Обращение к регистру CRTC — два шага: номер регистра в порт 3D4h,
-; значение в порт 3D5h.
-con_update_cursor:
-        pushad
-        mov     ebx, [con_row]
-        imul    ebx, SCREEN_COLS
-        add     ebx, [con_col]
-        mov     dx, CRTC_INDEX
-        mov     al, CRTC_CURSOR_LO
-        out     dx, al
-        inc     dx
-        mov     al, bl
-        out     dx, al
-        dec     dx
-        mov     al, CRTC_CURSOR_HI
-        out     dx, al
-        inc     dx
-        mov     al, bh
-        out     dx, al
-        popad
-        ret
+        movzx   eax, byte [ebx + boot_info.a20_method]
+        cmp     eax, A20_FAST
+        jbe     .a20
+        xor     eax, eax
+.a20:
+        mov     eax, [a20_names + eax * 4]
+        KPRINTF `  A20 line   : %s\n`, eax
 
-; con_hex32 — вывести EAX восемью шестнадцатеричными цифрами
-con_hex32:
-        pushad
-        mov     ecx, 8
-.digit:
-        rol     eax, 4                  ; старшая тетрада -> младшая
-        push    eax
-        and     al, 0x0F
-        add     al, '0'
-        cmp     al, '9'
-        jbe     .out
-        add     al, 'A' - '9' - 1
-.out:
-        call    con_putc
-        pop     eax
-        loop    .digit
-        popad
-        ret
+        KPRINTF `  memory     : %u KB conventional, %u KB extended\n`, \
+                dword [ebx + boot_info.low_mem_kb], \
+                dword [ebx + boot_info.ext_mem_kb]
 
-; con_dec — вывести EAX десятичным числом
-con_dec:
-        pushad
-        mov     ebx, 10
+        ; Карта памяти
+        movzx   eax, byte [ebx + boot_info.mem_method]
+        cmp     eax, MEM_88
+        jbe     .mem
+        xor     eax, eax
+.mem:
+        mov     eax, [mem_names + eax * 4]
+        KPRINTF `  memory map : %s, %u entries\n`, \
+                eax, dword [ebx + boot_info.mmap_count]
+        KPRINTF `      base              length            type\n`
+
+        mov     esi, [ebx + boot_info.mmap_addr]
+        mov     ecx, [ebx + boot_info.mmap_count]
+        jecxz   .kernel
+.entry:
+        mov     eax, [esi + mmap_entry.type]
+        cmp     eax, MMAP_BAD
+        jbe     .type
+        xor     eax, eax
+.type:
+        mov     eax, [mmap_type_names + eax * 4]
+        KPRINTF `      %08X%08X  %08X%08X  %s\n`, \
+                dword [esi + mmap_entry.base_hi], \
+                dword [esi + mmap_entry.base_lo], \
+                dword [esi + mmap_entry.length_hi], \
+                dword [esi + mmap_entry.length_lo], eax
+        add     esi, mmap_entry_size
+        loop    .entry
+
+        ; Само ядро
+.kernel:
+        mov     eax, bss_end - KERNEL_LOAD_ADDR + 1023
+        shr     eax, 10                 ; КиБ с округлением вверх
+        KPRINTF `  kernel     : image %p-%p, BSS up to %p, %u KB in total\n`, \
+                KERNEL_LOAD_ADDR, image_end, bss_end, eax
+
+        ; Палитра: 16 цветов символов
+        KPRINTF `  colors     : `
         xor     ecx, ecx
-.divide:
-        xor     edx, edx
-        div     ebx
-        push    edx
+.color:
+        mov     al, cl                  ; цвет символа = номер, фон чёрный;
+        test    al, al                  ; чёрный на чёрном не виден —
+        jnz     .color_attr             ; ему серый фон
+        mov     al, ATTR(COLOR_BLACK, COLOR_LIGHT_GRAY)
+.color_attr:
+        call    con_set_attr
+        KPRINTF `%X`, ecx
         inc     ecx
-        test    eax, eax
-        jnz     .divide
-.output:
-        pop     eax
-        add     al, '0'
-        call    con_putc
-        loop    .output
+        cmp     ecx, 16
+        jb      .color
+        mov     al, ATTR_DEFAULT
+        call    con_set_attr
+        KPRINTF `\n`
+
         popad
         ret
 
 ; ============================================================================
-;  Данные (только константы: всё изменяемое лежит в BSS, чтобы образ
-;  в памяти оставался побайтно равен файлу — это проверяет make check)
+;  Модули ядра
 ; ============================================================================
-msg_title       db 10, 'AsmOS kernel', 10, 0
-msg_mode        db '  CPU mode   : CR0 = ', 0
-msg_mode_pe     db ', 32-bit protected mode', 10, 0
-msg_mode_real   db ', real mode?!', 10, 0
-msg_bootinfo    db '  boot info  : at ', 0
-msg_memory      db '  memory     : ', 0
-msg_memory_kb   db ' KB above 1 MB, ', 0
-msg_memory_regions db ' regions in memory map', 10, 0
-msg_image       db '  image      : ', 0
-msg_bss         db '  BSS        : ', 0
-msg_ok          db '  OK', 0
-msg_fail        db '  FAILED', 0
-msg_halted      db 'System halted.', 0
+%include "kernel/console.inc.asm"
+%include "kernel/printf.inc.asm"
+%include "kernel/panic.inc.asm"
+%include "kernel/string.inc.asm"
+%ifdef SELFTEST
+  %include "kernel/selftest.inc.asm"
+%endif
 
 ; ============================================================================
-;  ВРЕМЕННЫЙ тестовый блок 96 КиБ: двойные слова TEST_MAGIC + i.
-;  Загрузчик кладёт файл в буфер, а затем копирует на 1 МиБ; ядро
-;  проверяет блок уже на новом месте. Будет удалён, когда ядро обрастёт
-;  настоящим кодом.
+;  Константы
 ; ============================================================================
+        section .rodata
         align   4
-test_data:
-%assign i 0
-%rep TEST_KB * 1024 / 4
-        dd      TEST_MAGIC + i
-%assign i i + 1
-%endrep
+cpu_names       dd str_cpu_386, str_cpu_486
+a20_names       dd str_unknown, str_a20_already, str_a20_bios
+                dd str_a20_kbc, str_a20_fast
+mem_names       dd str_unknown, str_mem_e820, str_mem_e801, str_mem_88
+mmap_type_names dd str_unknown, str_type_usable, str_type_reserved
+                dd str_type_acpi, str_type_nvs, str_type_bad
 
+str_unknown       db 'unknown', 0
+str_color         db 'color', 0
+str_mono          db 'monochrome', 0
+str_cpu_386       db 'Intel 80386 (or compatible)', 0
+str_cpu_486       db '486 or newer', 0
+str_a20_already   db 'was already on', 0
+str_a20_bios      db 'enabled by BIOS INT 15h', 0
+str_a20_kbc       db 'enabled by keyboard controller', 0
+str_a20_fast      db 'enabled by port 92h', 0
+str_mem_e820      db 'BIOS E820h', 0
+str_mem_e801      db 'BIOS E801h', 0
+str_mem_88        db 'BIOS 88h', 0
+str_type_usable   db 'usable', 0
+str_type_reserved db 'reserved', 0
+str_type_acpi     db 'ACPI reclaimable', 0
+str_type_nvs      db 'ACPI NVS', 0
+str_type_bad      db 'bad memory', 0
+
+; Конец образа: последний байт последней секции с содержимым (.rodata).
+; Эта метка должна стоять в самом конце файла, после всех модулей.
 image_end:
 
 ; ============================================================================
-;  BSS — в файл не входит. Загрузчик обнуляет её перед запуском ядра.
+;  Неинициализированные данные
 ; ============================================================================
-absolute image_end
+        section .bss
         alignb  4
 boot_magic      resd 1                  ; EAX при входе
 boot_info_ptr   resd 1                  ; EBX при входе
-con_row         resd 1                  ; позиция вывода
-con_col         resd 1
-con_attr        resb 1                  ; текущий атрибут символов
 
-BSS_PROBE_SIZE  equ 1024
-        alignb  4
-bss_probe       resb BSS_PROBE_SIZE     ; не используется — только для
-                                        ; проверки обнуления
         alignb  16
-kernel_stack    resb 4096
+kernel_stack    resb KERNEL_STACK_SIZE
 kernel_stack_top:
+
 bss_end:
