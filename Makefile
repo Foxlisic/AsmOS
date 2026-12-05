@@ -1,19 +1,21 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 02: MBR + VBR с поддержкой FAT16 + заглушка LOADER.SYS
+#  Шаг 03: MBR + VBR + загрузчик LOADER.SYS + заглушка ядра KERNEL.SYS
 #
 #  Используются только стандартные инструменты:
 #    nasm, dd, sfdisk (util-linux), mkfs.fat (dosfstools),
-#    mcopy/mdir/mshowfat (mtools), qemu-system-i386
+#    mcopy/mdir/mshowfat (mtools), qemu-system-i386, cmp
 #
 #  Цели:
 #    make            — собрать образ диска и скопировать на него файлы
 #    make run        — запустить в QEMU
 #    make run-chs    — пересобрать MBR и VBR без EDD (чтение только CHS)
-#    make frag       — переписать LOADER.SYS так, чтобы его цепочка
-#                      кластеров была разорвана (проверка VBR)
+#    make check      — загрузить в QEMU без окна и сравнить ядро в памяти
+#                      с файлом build/kernel.sys
+#    make frag       — переписать файлы так, чтобы их цепочки кластеров
+#                      были разорваны (проверка FAT-кода)
 #    make ls         — содержимое корневого каталога
-#    make fat        — цепочка кластеров LOADER.SYS
+#    make fat        — цепочки кластеров LOADER.SYS и KERNEL.SYS
 #    make info       — таблица разделов и параметры FAT
 #    make dump       — шестнадцатеричный дамп MBR и VBR на диске
 #    make clean      — удалить build/ и disk/
@@ -21,7 +23,11 @@
 
 # --- Инструменты -------------------------------------------------------------
 NASM      := nasm
-NASMFLAGS := -f bin -w+all -I boot/
+# -w+all               включить все предупреждения
+# -w-unknown-warning   кроме одного: стандартный макрос NASM для директивы
+#                      absolute сам вызывает его ложное срабатывание
+# -I                   каталоги для %include
+NASMFLAGS := -f bin -w+all -w-unknown-warning -I include/ -I boot/
 QEMU      := qemu-system-i386
 # QEMU не эмулирует 80386, самая старая доступная модель — 486.
 # Соответствие 386 гарантирует директива CPU 386 в исходниках.
@@ -29,6 +35,10 @@ QEMUFLAGS := -cpu 486 -m 16M -boot c
 
 # Дополнительные ключи для MBR и VBR (например, -DFORCE_CHS)
 BOOTFLAGS ?=
+# Дополнительные ключи для загрузчика — отладочные, см. doc/03_loader.md:
+#   -DA20_TEST=n  выключить A20 и пропустить способы включения с номером < n
+#   -DMEM_TEST=n  пропустить способы определения памяти с номером < n
+LOADERFLAGS ?=
 
 # mtools по умолчанию проверяет, что геометрия в BPB «правильная» для
 # дискет, и отказывается работать с образами жёстких дисков. Отключаем.
@@ -38,16 +48,13 @@ export MTOOLS_SKIP_CHECK := 1
 BUILD     := build
 DISK      := disk
 
-MBR_SRC   := boot/mbr.asm
-VBR_SRC   := boot/vbr.asm
-LDR_SRC   := boot/loader.asm
-FAT_INC   := boot/fat16.inc
 MBR_BIN   := $(BUILD)/mbr.bin
 VBR_BIN   := $(BUILD)/vbr.bin
 LDR_BIN   := $(BUILD)/loader.sys
-FILES     := $(BUILD)/files.stamp
+KRN_BIN   := $(BUILD)/kernel.sys
 PART_IMG  := $(BUILD)/part.img
 DISK_IMG  := $(DISK)/asmos.img
+FILES     := $(BUILD)/files.stamp
 
 # --- Геометрия диска ---------------------------------------------------------
 # Диск 32 цилиндра × 16 головок × 63 сектора = 32256 секторов (15,75 МиБ).
@@ -56,7 +63,6 @@ DISK_IMG  := $(DISK)/asmos.img
 # иначе он «угадывает» её по CHS-полям таблицы разделов.
 # Раздел начинается с сектора 63 — начало второй дорожки в классической
 # CHS-разметке (так размечали диски DOS и все системы эпохи 386).
-# Сектора 1..62 остаются свободными (позже пригодятся).
 SECTOR        := 512
 DISK_CYLS     := 32
 DISK_HEADS    := 16
@@ -67,7 +73,6 @@ PART_START    := 63
 # Размер раздела: 510 дорожек = 32130 секторов. Он должен быть кратен
 # 126 секторам: mkfs.fat меряет размер в КиБ (чётное число секторов),
 # а с ключом -g округляет файловую систему вниз до целых дорожек.
-# Последняя дорожка диска (секторы 32193..32255) остаётся свободной.
 PART_SECTORS  := 32130
 # Тип раздела 04 — FAT16 размером меньше 32 МиБ
 PART_TYPE     := 04
@@ -82,7 +87,7 @@ SECT_PER_CLUS := 4
 FATVOL    = $(DISK_IMG)@@$$(( $(PART_START) * $(SECTOR) ))
 
 # ============================================================================
-.PHONY: all run run-chs frag ls fat info dump clean
+.PHONY: all run run-chs check frag ls fat info dump clean
 
 all: $(FILES)
 
@@ -90,20 +95,28 @@ $(BUILD) $(DISK):
 	mkdir -p $@
 
 # --- Ассемблирование ---------------------------------------------------------
-$(MBR_BIN): $(MBR_SRC) | $(BUILD)
+# Зависимости от подключаемых файлов (%include) перечислены явно, масками.
+# Автоматически их мог бы выдать ключ nasm -MD, но в NASM 2.16.01 (версия
+# из Ubuntu 24.04) он записывает только главный файл, без подключаемых.
+COMMON_INC := $(wildcard include/*.inc)
+LOADER_INC := $(wildcard boot/loader/*.inc)
+
+$(MBR_BIN): boot/mbr.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(BOOTFLAGS) $< -o $@
 
-$(VBR_BIN): $(VBR_SRC) $(FAT_INC) | $(BUILD)
+$(VBR_BIN): boot/vbr.asm $(COMMON_INC) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(BOOTFLAGS) $< -o $@
 
-$(LDR_BIN): $(LDR_SRC) $(FAT_INC) | $(BUILD)
+$(LDR_BIN): boot/loader.asm $(LOADER_INC) $(COMMON_INC) | $(BUILD)
+	$(NASM) $(NASMFLAGS) $(LOADERFLAGS) $< -o $@
+
+$(KRN_BIN): kernel/kernel.asm $(COMMON_INC) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $< -o $@
 
 # --- Образ раздела FAT16 -----------------------------------------------------
 # 1. Пустой файл размером с раздел.
 # 2. mkfs.fat создаёт файловую систему. Важные ключи:
 #      -h  Hidden Sectors: сколько секторов диска лежит ПЕРЕД разделом.
-#          Загрузчик раздела прибавляет это число к своим адресам.
 #      -g  геометрия диска (головок/секторов на дорожку) для полей BPB.
 #      -D  номер BIOS-диска, записывается в EBPB.
 #      -M  дескриптор носителя F8 = жёсткий диск.
@@ -135,10 +148,10 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 # Файлы копируются в уже готовый образ через mcopy, без пересоздания
 # файловой системы. Метка $(FILES) — пустой файл, его время изменения
 # говорит make, когда копирование выполнялось в последний раз.
-# Если пересоздан образ или изменился любой файл — копируем заново.
 #   -o  перезаписывать существующий файл без вопросов
-$(FILES): $(DISK_IMG) $(LDR_BIN)
+$(FILES): $(DISK_IMG) $(LDR_BIN) $(KRN_BIN)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
+	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"
 
@@ -157,28 +170,45 @@ run-chs:
 	$(MAKE) run BOOTFLAGS=-DFORCE_CHS
 	rm -f $(BOOT_PRODUCTS)
 
+# --- Проверка загрузки ядра --------------------------------------------------
+# QEMU запускается без окна, с монитором на стандартном вводе. Через
+# CHECK_WAIT секунд (загрузка к этому времени закончена) команда монитора
+# pmemsave сохраняет в файл столько байт памяти с адреса 0x10000, сколько
+# весит kernel.sys. Затем cmp сравнивает сохранённое с исходным файлом.
+CHECK_WAIT := 5
+CHECK_DUMP := $(BUILD)/kernel_mem.bin
+
+check: $(FILES)
+	rm -f $(CHECK_DUMP)
+	( sleep $(CHECK_WAIT); \
+	  echo 'pmemsave 0x10000 '$$(stat -c %s $(KRN_BIN))' "$(CHECK_DUMP)"'; \
+	  sleep 1; echo quit ) \
+	  | $(QEMU) $(QEMUFLAGS) $(QEMUDISK) -display none -monitor stdio >/dev/null
+	cmp $(KRN_BIN) $(CHECK_DUMP) && echo "Ядро в памяти совпадает с файлом"
+
 # --- Проверка фрагментации ---------------------------------------------------
-# mtools занимает первые свободные кластеры. Создаём два файла-заполнителя
-# по одному кластеру, удаляем первый — в начале области данных появляется
-# «дыра» в один кластер. Новый LOADER.SYS займёт её, а продолжение файла
-# окажется уже за вторым заполнителем: цепочка кластеров разорвана.
+# mtools занимает первые свободные кластеры. Удаляем файлы и чередуем
+# занятые и свободные кластеры заполнителями; затем копируем файлы
+# заново — они ложатся в «дыры», и цепочки кластеров разрываются.
 FILLER = $(BUILD)/filler.bin
 
 frag: $(FILES)
 	dd if=/dev/zero of=$(FILLER) bs=$(SECTOR) count=$(SECT_PER_CLUS) status=none
-	mdel -i $(FATVOL) ::LOADER.SYS
-	mcopy -o -i $(FATVOL) $(FILLER) ::FILL1.TMP
-	mcopy -o -i $(FATVOL) $(FILLER) ::FILL2.TMP
-	mdel -i $(FATVOL) ::FILL1.TMP
+	mdel -i $(FATVOL) ::LOADER.SYS ::KERNEL.SYS
+	for i in 1 2 3 4 5 6 7 8; do \
+	    mcopy -o -i $(FATVOL) $(FILLER) ::FILL$$i.TMP; \
+	done
+	mdel -i $(FATVOL) ::FILL1.TMP ::FILL3.TMP ::FILL5.TMP ::FILL7.TMP
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
-	mshowfat -i $(FATVOL) ::LOADER.SYS
+	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
+	mshowfat -i $(FATVOL) ::LOADER.SYS ::KERNEL.SYS
 
 # --- Диагностика -------------------------------------------------------------
 ls: $(FILES)
 	mdir -i $(FATVOL) ::
 
 fat: $(FILES)
-	mshowfat -i $(FATVOL) ::LOADER.SYS
+	mshowfat -i $(FATVOL) ::LOADER.SYS ::KERNEL.SYS
 
 info: $(DISK_IMG)
 	sfdisk --dump $(DISK_IMG)

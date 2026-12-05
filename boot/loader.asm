@@ -1,24 +1,30 @@
 ; ============================================================================
-;  AsmOS — шаг 02
+;  AsmOS — шаг 03
 ;  boot/loader.asm — загрузчик второй стадии (файл LOADER.SYS)
-;
-;  ЗАГЛУШКА. На этом шаге загрузчик только доказывает, что VBR нашёл его
-;  на FAT16 и загрузил ЦЕЛИКОМ и В ПРАВИЛЬНОМ ПОРЯДКЕ:
-;    - печатает параметры, переданные VBR (диск, адрес BPB);
-;    - проверяет тестовый блок данных, растянутый на несколько кластеров:
-;      каждое двойное слово блока должно равняться TEST_MAGIC + индекс.
-;      Если хоть один кластер не загружен или загружен не на своё место,
-;      проверка покажет первое неверное значение и его адрес.
-;  В следующих шагах здесь появятся A20, карта памяти и загрузка ядра.
 ;
 ;  Процессор : Intel 80386
 ;  Режим     : 16-битный реальный режим
-;  Формат    : плоский двоичный файл, не более 32 КиБ
+;  Формат    : плоский двоичный файл, не более 32 КиБ вместе с BSS
+;
+;  Что делает:
+;    1. Определяет процессор: 386 или 486+.
+;    2. Включает линию A20.
+;    3. Получает у BIOS объём и карту памяти.
+;    4. Находит на FAT16 файл KERNEL.SYS и загружает его в буфер
+;       0x10000..0x8FFFF (не более 512 КиБ).
+;    5. Проверяет заголовок ядра и то, что ядру хватит памяти.
+;    6. Заполняет структуру boot_info (0x0500) для ядра.
+;  Переход в защищённый режим и запуск ядра — следующий шаг.
 ;
 ;  Состояние на входе (его создаёт VBR):
-;    CS:IP = 0000:8000, DS = ES = SS = 0, SP = 7C00
+;    CS:IP = 0000:8000, DS = SS = 0
 ;    DL    = номер загрузочного диска BIOS
 ;    DS:SI = BPB раздела в памяти (0000:7C00)
+;
+;  Карта памяти:
+;    0x00500  boot_info                  0x07C00  BPB (от VBR)
+;    0x00600  карта памяти (768 Б)       0x08000  загрузчик + BSS
+;    0x00900..0x07BFF  стек              0x10000  буфер для KERNEL.SYS
 ; ============================================================================
 
         cpu     386
@@ -26,199 +32,413 @@
         org     0x8000
 
 %include "fat16.inc"
+%include "boot_proto.inc"
+%include "loader/macros.inc"
 
-; ----------------------------------------------------------------------------
-;  Константы
-; ----------------------------------------------------------------------------
-TEST_MAGIC      equ 0x4C440000          ; 'LD' в старшем слове
-TEST_DWORDS     equ 1536                ; 6 КиБ тестовых данных: вместе
-                                        ; с кодом файл займёт 4 кластера
+LOADER_ORG      equ 0x8000
+LOADER_LIMIT    equ 0x10000             ; всё должно уместиться ниже
+STACK_TOP       equ 0x7C00
 
 ; ============================================================================
 ;  Точка входа
 ; ============================================================================
 start:
-        ; VBR уже настроил сегменты и стек, но загрузчик не должен на это
-        ; полагаться сверх объявленного соглашения — повторим.
         cli
         xor     ax, ax
         mov     ds, ax
         mov     es, ax
         mov     ss, ax
-        mov     sp, 0x7C00
+        mov     sp, STACK_TOP
         sti
         cld
 
         mov     [boot_drive], dl
         mov     [bpb_ptr], si
 
-        mov     si, msg_hello
-        call    print_str
+        ; Обнуляем boot_info и карту памяти
+        mov     di, BOOT_INFO_ADDR
+        mov     cx, (MEMMAP_ADDR + MEMMAP_MAX * mmap_entry_size - BOOT_INFO_ADDR) / 2
+        xor     ax, ax
+        rep     stosw
 
-        ; --- Номер диска ---
-        mov     si, msg_drive
-        call    print_str
-        mov     al, [boot_drive]
-        call    print_hex8
+        mov     dword [BOOT_INFO_ADDR + boot_info.magic], BOOT_INFO_MAGIC
+        mov     [BOOT_INFO_ADDR + boot_info.boot_drive], dl
+        mov     eax, [si + BPB_HIDDEN_SECS]
+        mov     [BOOT_INFO_ADDR + boot_info.part_lba], eax
 
-        ; --- Адрес BPB и метка тома из него ---
-        mov     si, msg_bpb
+        PRINT   msg_banner
+
+; ----------------------------------------------------------------------------
+;  1. Процессор
+; ----------------------------------------------------------------------------
+        PRINT   msg_cpu
+        call    detect_cpu
+        mov     [BOOT_INFO_ADDR + boot_info.cpu], al
+        mov     si, msg_cpu_386
+        cmp     al, CPU_386
+        je      .print_cpu
+        mov     si, msg_cpu_486
+.print_cpu:
         call    print_str
-        mov     ax, [bpb_ptr]
-        call    print_hex16
-        mov     si, msg_label
+        call    print_nl
+
+; ----------------------------------------------------------------------------
+;  2. Линия A20
+; ----------------------------------------------------------------------------
+        PRINT   msg_a20
+        call    enable_a20
+        mov     si, msg_a20_failed
+        jc      fatal
+        mov     [BOOT_INFO_ADDR + boot_info.a20_method], al
+        PRINT   msg_a20_on
+        movzx   bx, al                  ; строка по номеру способа
+        add     bx, bx
+        mov     si, [a20_method_names + bx]
         call    print_str
+        call    print_nl
+
+; ----------------------------------------------------------------------------
+;  3. Память
+; ----------------------------------------------------------------------------
+        call    detect_memory
+        mov     si, msg_mem_failed
+        jc      fatal
+        call    print_memory_info
+
+; ----------------------------------------------------------------------------
+;  4. Ядро
+; ----------------------------------------------------------------------------
+        mov     dl, [boot_drive]
         mov     si, [bpb_ptr]
-        add     si, BPB_VOLUME_LABEL
-        mov     cx, DIR_NAME_LEN
-.label:
-        lodsb
-        call    print_char
-        loop    .label
-        mov     al, "'"
-        call    print_char
+        call    disk_init
+        call    fat_init
+        jc      fatal
 
-        ; --- Размер файла (известен при сборке) ---
-        mov     si, msg_size
-        call    print_str
-        mov     eax, LOADER_SIZE
-        call    print_hex32
-        mov     si, msg_bytes
-        call    print_str
+        PRINT   msg_kernel_file
+        mov     si, kernel_name
+        call    fat_find                ; AX = кластер, ECX = размер
+        jc      fatal
+        call    check_kernel_size
+        jc      fatal
+        mov     [BOOT_INFO_ADDR + boot_info.kernel_size], ecx
+        mov     dword [BOOT_INFO_ADDR + boot_info.kernel_buf], KERNEL_BUF_ADDR
 
-        ; --- Проверка тестового блока ---
-        mov     si, msg_check
-        call    print_str
-        mov     si, test_data
-        mov     eax, TEST_MAGIC
-        mov     cx, TEST_DWORDS
-.check:
-        cmp     [si], eax
-        jne     .bad
-        add     si, 4
-        inc     eax
-        loop    .check
-
-        mov     si, msg_ok
-        call    print_str
-        jmp     halt
-
-.bad:
-        ; Печатаем адрес ошибки, ожидаемое и фактическое значения.
-        ; Ожидаемое храним в стеке: BIOS не обязан сохранять старшие
-        ; половины 32-битных регистров.
         push    eax
-        mov     di, si                  ; DI = адрес неверного значения
-        mov     si, msg_bad
-        call    print_str
-        mov     ax, di
-        call    print_hex16
-        mov     si, msg_expected
-        call    print_str
+        mov     eax, ecx
+        call    print_dec
         pop     eax
-        call    print_hex32
-        mov     si, msg_found
-        call    print_str
-        mov     eax, [di]
-        call    print_hex32
+        PRINT   msg_bytes
+        mov     dx, KERNEL_BUF_ADDR >> 4
+        call    fat_read_file
+        jc      fatal
+        PRINT   msg_ok
+
+        call    check_kernel_header
+        jc      fatal
+        call    print_kernel_info
+
+; ----------------------------------------------------------------------------
+;  Готово
+; ----------------------------------------------------------------------------
+        PRINT   msg_done
         jmp     halt
 
-halt:
-        mov     si, msg_halt
+; ============================================================================
+;  fatal — сообщение об ошибке и останов
+;  Вход: DS:SI -> текст
+; ============================================================================
+fatal:
+        call    print_nl
+        PRINT   msg_error
         call    print_str
+        call    print_nl
+halt:
+        PRINT   msg_halted
 .stop:
         cli
         hlt
         jmp     .stop
 
 ; ============================================================================
-;  Подпрограммы вывода через BIOS (INT 10h AH=0Eh)
+;  print_memory_info — объём памяти и карта
 ; ============================================================================
+print_memory_info:
+        pushad
+        PRINT   msg_mem
+        mov     eax, [BOOT_INFO_ADDR + boot_info.low_mem_kb]
+        call    print_dec
+        PRINT   msg_mem_low
+        mov     eax, [BOOT_INFO_ADDR + boot_info.ext_mem_kb]
+        call    print_dec
+        PRINT   msg_mem_ext
 
-; print_str: DS:SI -> строка, оканчивающаяся нулём
-print_str:
-        lodsb
-        test    al, al
-        jz      .done
-        call    print_char
-        jmp     print_str
-.done:
+        PRINT   msg_mmap
+        movzx   bx, byte [BOOT_INFO_ADDR + boot_info.mem_method]
+        add     bx, bx
+        mov     si, [mem_method_names + bx]
+        call    print_str
+        PRINT   msg_mmap_count1
+        mov     eax, [BOOT_INFO_ADDR + boot_info.mmap_count]
+        call    print_dec
+        PRINT   msg_mmap_count2
+        PRINT   msg_mmap_header
+
+        mov     si, MEMMAP_ADDR
+        mov     cx, [BOOT_INFO_ADDR + boot_info.mmap_count]
+.entry:
+        PRINT   msg_indent
+        mov     eax, [si + mmap_entry.base_hi]
+        call    print_hex32
+        mov     eax, [si + mmap_entry.base_lo]
+        call    print_hex32
+        PRINT   msg_gap
+        mov     eax, [si + mmap_entry.length_hi]
+        call    print_hex32
+        mov     eax, [si + mmap_entry.length_lo]
+        call    print_hex32
+        PRINT   msg_gap
+
+        mov     ebx, [si + mmap_entry.type]
+        cmp     ebx, MMAP_BAD
+        jbe     .known
+        xor     ebx, ebx                ; неизвестный тип -> строка 0
+.known:
+        add     bx, bx
+        push    si
+        mov     si, [mmap_type_names + bx]
+        call    print_str
+        pop     si
+        call    print_nl
+        add     si, mmap_entry_size
+        loop    .entry
+
+        popad
         ret
 
-; print_char: AL = символ. Регистры сохраняются.
-print_char:
-        pusha
-        mov     ah, 0x0E
-        mov     bx, 0x0007
-        int     0x10
-        popa
-        ret
-
-; print_hex32 / print_hex16 / print_hex8 / print_hex4:
-; печать EAX / AX / AL / AL[3:0] шестнадцатеричными цифрами.
-; Каждая подпрограмма печатает старшую половину вызовом следующей,
-; а младшую — продолжая выполнение в неё («проваливаясь»).
-print_hex32:
+; ============================================================================
+;  check_kernel_size — помещается ли файл ядра в буфер
+;  Вход : ECX = размер файла
+;  Выход: CF = 1 и SI -> сообщение, если нет
+; ============================================================================
+check_kernel_size:
         push    eax
-        shr     eax, 16
-        call    print_hex16
+        mov     si, msg_kernel_small
+        cmp     ecx, kernel_header_size
+        jb      .fail
+
+        ; Буфер 0x10000..0x8FFFF, но не выше конца обычной памяти:
+        ; у некоторых машин EBDA или «теневая» память занимают больше.
+        mov     si, msg_kernel_big
+        cmp     ecx, KERNEL_BUF_END - KERNEL_BUF_ADDR
+        ja      .fail
+        mov     eax, [BOOT_INFO_ADDR + boot_info.low_mem_kb]
+        shl     eax, 10                 ; конец обычной памяти, байт
+        sub     eax, KERNEL_BUF_ADDR
+        jbe     .fail
+        cmp     ecx, eax
+        ja      .fail
         pop     eax
-print_hex16:
-        push    ax
-        mov     al, ah
-        call    print_hex8
-        pop     ax
-print_hex8:
-        push    ax
-        shr     al, 4
-        call    print_hex4
-        pop     ax
-print_hex4:
-        push    ax
-        and     al, 0x0F
-        add     al, '0'
-        cmp     al, '9'
-        jbe     .out
-        add     al, 'A' - '9' - 1
-.out:
-        call    print_char
-        pop     ax
+        clc
         ret
+.fail:
+        pop     eax
+        stc
+        ret
+
+; ============================================================================
+;  check_kernel_header — проверка заголовка загруженного ядра
+;  Заголовок лежит в начале буфера; адресуем его через FS.
+;  Выход: CF = 1 и SI -> сообщение при ошибке
+; ============================================================================
+check_kernel_header:
+        pushad
+        push    fs
+        push    KERNEL_BUF_ADDR >> 4
+        pop     fs
+        mov     ecx, [BOOT_INFO_ADDR + boot_info.kernel_size]
+
+        mov     si, msg_hdr_magic
+        cmp     dword [fs:kernel_header.magic], KERNEL_MAGIC
+        jne     .fail
+        mov     si, msg_hdr_version
+        cmp     word [fs:kernel_header.version], KERNEL_HDR_VERSION
+        jne     .fail
+
+        ; Размер заголовка: не меньше нашего описания и не больше файла
+        mov     si, msg_hdr_invalid
+        movzx   edx, word [fs:kernel_header.header_size]
+        cmp     edx, kernel_header_size
+        jb      .fail
+        cmp     edx, ecx
+        ja      .fail
+
+        ; Ядро собрано под адрес 1 МиБ — и только под него
+        mov     si, msg_hdr_address
+        mov     ebx, [fs:kernel_header.load_addr]
+        cmp     ebx, KERNEL_LOAD_ADDR
+        jne     .fail
+
+        ; Образ в памяти = файл целиком: image_end - load_addr = размер
+        mov     si, msg_hdr_size
+        mov     eax, [fs:kernel_header.image_end]
+        sub     eax, ebx
+        cmp     eax, ecx
+        jne     .fail
+
+        ; Точка входа — внутри образа, после заголовка
+        mov     si, msg_hdr_entry
+        mov     eax, [fs:kernel_header.entry]
+        sub     eax, ebx
+        cmp     eax, edx
+        jb      .fail
+        cmp     eax, ecx
+        jae     .fail
+
+        ; BSS не может кончаться раньше образа
+        mov     si, msg_hdr_invalid
+        mov     eax, [fs:kernel_header.bss_end]
+        cmp     eax, [fs:kernel_header.image_end]
+        jb      .fail
+
+        ; Хватит ли памяти: [1 МиБ, bss_end) должно быть внутри
+        ; непрерывной свободной области, начинающейся с 1 МиБ
+        mov     si, msg_hdr_memory
+        sub     eax, KERNEL_LOAD_ADDR   ; байт нужно ядру
+        add     eax, 1023
+        shr     eax, 10                 ; КиБ, с округлением вверх
+        cmp     eax, [BOOT_INFO_ADDR + boot_info.ext_mem_kb]
+        ja      .fail
+
+        pop     fs
+        popad
+        clc
+        ret
+.fail:
+        mov     [error_ptr], si
+        pop     fs
+        popad
+        mov     si, [error_ptr]
+        stc
+        ret
+
+; ============================================================================
+;  print_kernel_info — параметры ядра из заголовка
+; ============================================================================
+print_kernel_info:
+        pushad
+        push    fs
+        push    KERNEL_BUF_ADDR >> 4
+        pop     fs
+        PRINT   msg_kinfo_load
+        mov     eax, [fs:kernel_header.load_addr]
+        call    print_hex32
+        PRINT   msg_kinfo_entry
+        mov     eax, [fs:kernel_header.entry]
+        call    print_hex32
+        PRINT   msg_kinfo_end
+        mov     eax, [fs:kernel_header.image_end]
+        call    print_hex32
+        PRINT   msg_kinfo_bss
+        mov     eax, [fs:kernel_header.bss_end]
+        call    print_hex32
+        call    print_nl
+        pop     fs
+        popad
+        ret
+
+; ============================================================================
+;  Модули
+; ============================================================================
+%include "loader/print.inc"
+%include "loader/cpu.inc"
+%include "loader/a20.inc"
+%include "loader/memory.inc"
+%include "loader/disk.inc"
+%include "loader/fat.inc"
 
 ; ============================================================================
 ;  Данные
 ; ============================================================================
-msg_hello       db 'AsmOS LOADER.SYS: started at 0000:8000', 13, 10, 0
-msg_drive       db '  boot drive : ', 0
-msg_bpb         db 13, 10, '  BPB        : 0000:', 0
-msg_label       db ", label '", 0
-msg_size        db 13, 10, '  file size  : ', 0
-msg_bytes       db ' bytes', 0
-msg_check       db 13, 10, '  self-check : ', 0
-msg_ok          db 'OK, all clusters in place', 0
-msg_bad         db 'FAILED at 0000:', 0
-msg_expected    db ', expected ', 0
-msg_found       db ', found ', 0
-msg_halt        db 13, 10, 'System halted.', 0
+kernel_name     db 'KERNEL  SYS'
+
+msg_banner      db 'AsmOS loader', 13, 10, 0
+msg_cpu         db 'CPU         : ', 0
+msg_cpu_386     db 'Intel 80386 (or compatible)', 0
+msg_cpu_486     db '486 or newer', 0
+msg_a20         db 'A20 line    : ', 0
+msg_a20_on      db 'enabled, ', 0
+msg_mem         db 'Memory      : ', 0
+msg_mem_low     db ' KB conventional, ', 0
+msg_mem_ext     db ' KB extended (contiguous from 1 MB)', 13, 10, 0
+msg_mmap        db 'Memory map  : ', 0
+msg_mmap_count1 db ', ', 0
+msg_mmap_count2 db ' entries', 13, 10, 0
+msg_mmap_header db '    base              length            type', 13, 10, 0
+msg_indent      db '    ', 0
+msg_gap         db '  ', 0
+msg_kernel_file db 'KERNEL.SYS  : ', 0
+msg_bytes       db ' bytes ', 0
+msg_ok          db ' OK', 13, 10, 0
+msg_kinfo_load  db 'Kernel      : load ', 0
+msg_kinfo_entry db ', entry ', 0
+msg_kinfo_end   db ', end ', 0
+msg_kinfo_bss   db ', bss end ', 0
+msg_done        db 'Kernel image is in memory at 0x10000, boot info at 0x500.', 13, 10
+                db 'Next step: switch to protected mode.', 13, 10, 0
+msg_error       db 'ERROR: ', 0
+msg_halted      db 'System halted.', 0
+
+msg_a20_failed  db 'cannot enable A20 line', 0
+msg_mem_failed  db 'BIOS reports no memory information', 0
+msg_kernel_small db 'KERNEL.SYS is too small', 0
+msg_kernel_big  db 'KERNEL.SYS does not fit into 0x10000..0x8FFFF', 0
+msg_hdr_magic   db 'KERNEL.SYS: bad signature', 0
+msg_hdr_version db 'KERNEL.SYS: unsupported header version', 0
+msg_hdr_invalid db 'KERNEL.SYS: invalid header', 0
+msg_hdr_address db 'KERNEL.SYS: not linked at 1 MB', 0
+msg_hdr_size    db 'KERNEL.SYS: image size in header does not match file size', 0
+msg_hdr_entry   db 'KERNEL.SYS: entry point outside of image', 0
+msg_hdr_memory  db 'KERNEL.SYS: not enough memory above 1 MB', 0
+
+; Таблицы строк по номеру. Нулевой элемент — на случай неизвестного кода.
+str_unknown     db 'unknown', 0
+str_a20_already db 'already on', 0
+str_a20_bios    db 'BIOS INT 15h AX=2401h', 0
+str_a20_kbc     db 'keyboard controller 8042', 0
+str_a20_fast    db 'port 92h (fast A20)', 0
+str_mem_e820    db 'BIOS E820h', 0
+str_mem_e801    db 'BIOS E801h (synthesized)', 0
+str_mem_88      db 'BIOS 88h (synthesized)', 0
+str_type_usable db 'usable', 0
+str_type_rsvd   db 'reserved', 0
+str_type_acpi   db 'ACPI reclaimable', 0
+str_type_nvs    db 'ACPI NVS', 0
+str_type_bad    db 'bad memory', 0
+
+a20_method_names  dw str_unknown, str_a20_already, str_a20_bios
+                  dw str_a20_kbc, str_a20_fast
+mem_method_names  dw str_unknown, str_mem_e820, str_mem_e801, str_mem_88
+mmap_type_names   dw str_unknown, str_type_usable, str_type_rsvd
+                  dw str_type_acpi, str_type_nvs, str_type_bad
 
 boot_drive      db 0
 bpb_ptr         dw 0
+error_ptr       dw 0
 
-; ----------------------------------------------------------------------------
-;  Тестовый блок: TEST_DWORDS двойных слов со значениями TEST_MAGIC + i.
-;  Выравнивание на 4 байта — для наглядности дампа, не обязательно.
-; ----------------------------------------------------------------------------
-        align   4
-test_data:
-%assign i 0
-%rep TEST_DWORDS
-        dd      TEST_MAGIC + i
-%assign i i + 1
-%endrep
+; ============================================================================
+;  BSS — неинициализированные данные. В файл не попадают, но место под
+;  них должно быть ниже 0x10000 (там начинается буфер ядра).
+; ============================================================================
+file_end:
 
-loader_end:
-LOADER_SIZE     equ loader_end - $$
+absolute file_end
+        alignb  16
+dir_buf         resb 512                ; сектор корневого каталога
+fat_buf         resb 512                ; кэш: один сектор FAT
+bss_end:
 
-%if LOADER_SIZE > 0x8000
-    %error "LOADER.SYS больше 32 КиБ: VBR его не загрузит"
+; Метки в absolute-блоке NASM не даёт сравнивать с числом напрямую,
+; но разности меток внутри одного блока — обычные числа.
+%if (file_end - start) + (bss_end - file_end) > LOADER_LIMIT - LOADER_ORG
+    %error "LOADER.SYS вместе с BSS выходит за 0x10000"
 %endif
