@@ -11,3 +11,4 @@ start:
 .loop:
         inc     ecx
         jmp     .loop
+        PE_END

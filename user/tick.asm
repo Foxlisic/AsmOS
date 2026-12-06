@@ -26,3 +26,4 @@ start:
         cmp     esi, TICKS
         jb      .loop
         EXIT    0
+        PE_END

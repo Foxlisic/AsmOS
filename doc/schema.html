@@ -1,0 +1,2356 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AsmOS — схема исполнения</title>
+<!--
+  AsmOS: просмотрщик схемы исполнения.
+  Этот файл — шаблон (tools/schema/viewer.html). Итоговый doc/schema.html
+  собирает make schema: на место строки с маркером SCHEMA_DATA подставляются
+  данные из doc/schema.txt. Внешних зависимостей нет, файл открывается
+  в браузере двойным щелчком.
+-->
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a64;
+    --line: #d8d6ce; --arrow: #8a887f; --accent: #2f5fd0;
+    --step: #ffffff;   --step-b: #b9b6ab;
+    --call: #eef2ff;   --call-b: #5b6fd6;
+    --check: #fff7e0;  --check-b: #c99a1e;
+    --fail: #fdecec;   --fail-b: #c94a4a;
+    --next: #e8f6ec;   --next-b: #3a9a5b;
+    --term: #efeeea;   --term-b: #8a887f;
+    --entry: #1d1d1b;  --entry-ink: #ffffff;
+    --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", "DejaVu Sans Mono", Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17171a; --panel: #202024; --ink: #e8e6e1; --muted: #9a988f;
+      --line: #34343a; --arrow: #6f6e68; --accent: #7aa0ff;
+      --step: #232328;   --step-b: #4a4a52;
+      --call: #1f2440;   --call-b: #6f82ea;
+      --check: #2e2715;  --check-b: #c99a1e;
+      --fail: #33191a;   --fail-b: #d86a6a;
+      --next: #16291d;   --next-b: #4fb874;
+      --term: #29292e;   --term-b: #6f6e68;
+      --entry: #e8e6e1;  --entry-ink: #17171a;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans);
+    display: grid; grid-template-rows: auto 1fr auto; min-height: 100vh;
+  }
+
+  /* --- Шапка --- */
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .01em; white-space: nowrap; }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  nav.crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; flex: 1; min-width: 200px; }
+  nav.crumbs a {
+    color: var(--accent); text-decoration: none; padding: 2px 6px; border-radius: 4px; cursor: pointer;
+  }
+  nav.crumbs a:hover { background: var(--call); }
+  nav.crumbs a.current { color: var(--ink); font-weight: 600; cursor: default; }
+  nav.crumbs a.current:hover { background: none; }
+  nav.crumbs .sep { color: var(--muted); }
+  header select, header button {
+    font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 8px;
+  }
+  header button { cursor: pointer; }
+  header button:disabled { opacity: .4; cursor: default; }
+
+  /* --- Рабочая область --- */
+  main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+  #scroll { overflow: auto; min-height: 0; }
+  #canvas { position: relative; margin: 24px auto 40px; }
+  #canvas svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+
+  .node {
+    position: absolute; border: 1.5px solid var(--step-b); background: var(--step);
+    border-radius: 6px; padding: 8px 12px 7px; box-shadow: 0 1px 2px rgba(0,0,0,.05);
+    cursor: pointer; transition: box-shadow .12s, transform .12s;
+  }
+  .node:hover { box-shadow: 0 2px 10px rgba(0,0,0,.12); }
+  .node.selected { outline: 2.5px solid var(--accent); outline-offset: 2px; }
+  .node .text { white-space: pre-line; }
+  .node .meta {
+    margin-top: 4px; font: 11.5px/1.3 var(--mono); color: var(--muted);
+    display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline;
+  }
+  .node .file-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: none; }
+  .node .open {
+    float: right; margin: -1px -4px 0 8px; font-size: 12px; color: var(--accent); font-weight: 600;
+  }
+  .node .open.info { color: var(--muted); font-weight: 400; font-size: 13px; }
+
+  .node.entry { background: var(--entry); color: var(--entry-ink); border-color: var(--entry); border-radius: 18px; text-align: center; cursor: default; }
+  .node.entry .meta { color: inherit; opacity: .75; justify-content: center; }
+  .node.step  { }
+  .node.loop  { border-style: dashed; }
+  .node.loop .text::before { content: "↻ "; color: var(--muted); }
+  /* Вызов — «предопределённый процесс» блок-схем: две вертикальные черты */
+  .node.call  { background-color: var(--call); border-color: var(--call-b); padding-left: 20px; padding-right: 20px;
+                background-image: linear-gradient(var(--call-b), var(--call-b)), linear-gradient(var(--call-b), var(--call-b));
+                background-size: 1.5px 100%; background-repeat: no-repeat;
+                background-position: 8px 0, calc(100% - 8px) 0; }
+  .node.check { background: var(--check); border-color: var(--check-b); border-radius: 22px; }
+  .node.check .text::before { content: "◆ "; color: var(--check-b); }
+  .node.fail  { background: var(--fail); border-color: var(--fail-b); }
+  .node.alt   { background: var(--step); border-color: var(--step-b); border-style: dashed; color: var(--muted); }
+  .node.next  { background: var(--next); border-color: var(--next-b); border-width: 2px; font-weight: 600; }
+  .node.next .text::before { content: "⇒ "; color: var(--next-b); }
+  .node.ret, .node.halt { background: var(--term); border-color: var(--term-b); border-radius: 18px; text-align: center; }
+  .node.halt .text::before { content: "■ "; color: var(--fail-b); }
+  .node.missing { opacity: .55; cursor: default; }
+
+  .edge-label { font: 11px var(--sans); fill: var(--muted); }
+
+  /* --- Панель сведений --- */
+  aside {
+    border-left: 1px solid var(--line); background: var(--panel); overflow: auto;
+    padding: 18px 20px 24px; min-height: 0;
+  }
+  aside h2 { font-size: 16px; margin: 0 0 4px; }
+  aside h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 6px; font-weight: 600; }
+  aside .where { font: 12px var(--mono); color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  aside .desc { white-space: pre-line; margin-top: 10px; }
+  aside .kind { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); margin-bottom: 8px; }
+  aside ul { margin: 0; padding: 0; list-style: none; }
+  aside li { margin: 3px 0; }
+  aside li a { color: var(--accent); cursor: pointer; text-decoration: none; }
+  aside li a:hover { text-decoration: underline; }
+  aside .btn {
+    display: inline-block; margin-top: 12px; padding: 5px 12px; border-radius: 6px; cursor: pointer;
+    background: var(--accent); color: #fff; font-weight: 600; border: 0; font: inherit;
+  }
+  aside .hint { color: var(--muted); font-size: 12.5px; }
+
+  /* --- Легенда --- */
+  footer {
+    border-top: 1px solid var(--line); background: var(--panel); padding: 8px 20px;
+    display: flex; gap: 22px; flex-wrap: wrap; font-size: 12px; color: var(--muted); align-items: center;
+  }
+  footer .lg { display: flex; align-items: center; gap: 6px; }
+  footer .sw { width: 22px; height: 13px; border-radius: 3px; border: 1.5px solid; display: inline-block; }
+  footer .files { display: flex; gap: 14px; flex-wrap: wrap; }
+  footer .files span { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); }
+  footer .files i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+    aside { border-left: 0; border-top: 1px solid var(--line); max-height: 40vh; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AsmOS <span>· схема исполнения</span></h1>
+  <nav class="crumbs" id="crumbs"></nav>
+  <button id="up" title="На уровень выше (Esc)">↑ Выше</button>
+  <select id="index" title="Все процедуры"></select>
+</header>
+
+<main>
+  <div id="scroll"><div id="canvas"></div></div>
+  <aside id="details"></aside>
+</main>
+
+<footer>
+  <div class="lg"><span class="sw" style="background:var(--step);border-color:var(--step-b)"></span>шаг</div>
+  <div class="lg"><span class="sw" style="background:var(--step);border-color:var(--step-b);border-style:dashed"></span>цикл</div>
+  <div class="lg"><span class="sw" style="background:var(--call);border-color:var(--call-b)"></span>вызов — раскрывается</div>
+  <div class="lg"><span class="sw" style="background:var(--check);border-color:var(--check-b);border-radius:7px"></span>проверка</div>
+  <div class="lg"><span class="sw" style="background:var(--fail);border-color:var(--fail-b)"></span>ошибка</div>
+  <div class="lg"><span class="sw" style="background:var(--step);border-color:var(--step-b);border-style:dashed"></span>другой путь</div>
+  <div class="lg"><span class="sw" style="background:var(--next);border-color:var(--next-b)"></span>передача управления</div>
+  <div class="lg"><span class="sw" style="background:var(--term);border-color:var(--term-b);border-radius:7px"></span>возврат / останов</div>
+  <div class="lg">ⓘ есть подробности</div>
+  <div class="files" id="files"></div>
+</footer>
+
+<script>
+// Сгенерировано tools/schema/schema.awk из doc/schema.txt. Не редактировать.
+const SCHEMA = {
+  root: "overview",
+  procs: {
+    "overview": {
+      title: "AsmOS: от включения питания до ядра",
+      file: "",
+      label: "",
+      line: 0,
+      desc: "Четыре стадии загрузки. Каждая загружает следующую и передаёт ей управление.\nЩёлкните стадию, чтобы раскрыть её схему.",
+      nodes: [
+        { kind: "step", text: "BIOS: самотестирование (POST), сектор 0 диска → 0x7C00", desc: "BIOS проверяет сигнатуру 55 AA и передаёт управление на 0000:7C00 (или 07C0:0000), DL = номер диска." },
+        { kind: "call", text: "MBR — сектор 0 диска\nнаходит активный раздел, грузит его первый сектор", target: "mbr" },
+        { kind: "call", text: "VBR — сектор 63, первый сектор раздела FAT16\nнаходит и грузит LOADER.SYS", target: "vbr" },
+        { kind: "call", text: "LOADER.SYS — загрузчик, реальный режим\nпамять, A20, ядро, переход в защищённый режим", target: "loader" },
+        { kind: "call", text: "KERNEL.SYS — ядро, 32-битный защищённый режим", target: "kernel" },
+      ]
+    },
+    "mbr": {
+      title: "MBR: главная загрузочная запись",
+      file: "boot/mbr.asm",
+      label: "start",
+      line: 57,
+      desc: "Сектор 0 диска. BIOS загружает его на 0x7C00. Код — 440 байт, затем подпись диска и таблица разделов.",
+      nodes: [
+        { kind: "step", text: "Сегменты = 0, стек SS:SP = 0000:7C00", label: "start", line: 57 },
+        { kind: "step", text: "Перенести себя 0x7C00 → 0x0600 (512 байт)", label: "start", line: 57, desc: "VBR тоже рассчитан на адрес 0x7C00. Если не уйти оттуда, чтение VBR затрёт исполняющийся код." },
+        { kind: "step", text: "Дальний переход в копию: CS = 0\nзапомнить номер диска из DL", label: "relocated", line: 79 },
+        { kind: "loop", text: "Просмотреть 4 записи таблицы разделов", label: ".scan", line: 91 },
+        { kind: "check", text: "Флаги только 00 или 80, активный не больше одного?", label: ".scan", line: 91, fail: { kind: "fail", text: "«MBR: bad table»", label: "error_bad_table", line: 241 } },
+        { kind: "check", text: "Активный раздел найден?", fail: { kind: "fail", text: "«MBR: no active»", label: "error_no_active", line: 244 } },
+        { kind: "call", text: "Выбрать способ чтения диска: EDD (LBA) или CHS", target: "mbr_detect" },
+        { kind: "call", text: "Прочитать первый сектор раздела в 0x7C00", target: "mbr_read" },
+        { kind: "check", text: "Прочитан без ошибок?", fail: { kind: "fail", text: "«MBR: read error»", label: "error_read", line: 247 } },
+        { kind: "check", text: "Сигнатура 55 AA на месте?", fail: { kind: "fail", text: "«MBR: no OS»", label: "error_no_os", line: 250 } },
+        { kind: "next", text: "Переход на 0000:7C00\nDL = диск, DS:SI → запись раздела", target: "vbr" },
+      ]
+    },
+    "mbr_detect": {
+      title: "detect_disk_access — LBA или CHS",
+      file: "boot/mbr.asm",
+      label: "detect_disk_access",
+      line: 135,
+      desc: "BIOS эпохи 386 умели читать только по CHS. Расширения EDD (чтение по LBA) появились около 1995 года.",
+      nodes: [
+        { kind: "check", text: "INT 13h AH=41h: есть расширения EDD?", label: "detect_disk_access", line: 135, fail: { kind: "alt", text: "Нет — нужна геометрия для CHS (ниже)", label: ".no_edd", line: 148 } },
+        { kind: "step", text: "use_edd = 1" },
+        { kind: "ret", text: "возврат" },
+        { kind: "step", text: "INT 13h AH=08h: геометрию диска — у BIOS", label: ".no_edd", line: 148 },
+        { kind: "check", text: "BIOS ответил?", label: ".no_edd", line: 148, fail: { kind: "fail", text: "«MBR: read error»", label: "error_read", line: 247 } },
+        { kind: "step", text: "Запомнить секторов на дорожку и число головок" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "mbr_read": {
+      title: "read_sector — чтение сектора (MBR)",
+      file: "boot/mbr.asm",
+      label: "read_sector",
+      line: 177,
+      desc: "Вход: EAX = LBA, ES:BX = буфер. Выход: CF = 1 — ошибка после трёх попыток.",
+      nodes: [
+        { kind: "step", text: "Заполнить пакет DAP: LBA и буфер; попыток = 3", label: "read_sector", line: 177 },
+        { kind: "check", text: "Режим EDD?", label: ".attempt", line: 183, fail: { kind: "alt", text: "Нет — CHS (ниже)", label: ".chs", line: 199 } },
+        { kind: "step", text: "INT 13h AH=42h, DS:SI → DAP", label: ".attempt", line: 183 },
+        { kind: "check", text: "Успешно?", fail: { kind: "alt", text: "Повторить (ниже)", label: ".failed", line: 221 } },
+        { kind: "ret", text: "CF = 0" },
+        { kind: "step", text: "LBA → цилиндр, головка, сектор", label: ".chs", line: 199 },
+        { kind: "check", text: "Цилиндр ≤ 1023?", label: ".chs", line: 199, fail: { kind: "fail", text: "CF = 1, без повторов", label: ".error", line: 233 } },
+        { kind: "step", text: "INT 13h AH=02h, 1 сектор" },
+        { kind: "check", text: "Успешно?", fail: { kind: "alt", text: "Повторить (ниже)", label: ".failed", line: 221 } },
+        { kind: "ret", text: "CF = 0" },
+        { kind: "loop", text: "Ошибка: сброс контроллера (AH=00h) и повтор — всего 3 попытки", label: ".failed", line: 221 },
+        { kind: "check", text: "Попытки остались?", fail: { kind: "fail", text: "CF = 1", label: ".error", line: 233 } },
+        { kind: "step", text: "Снова с начала (.attempt)" },
+      ]
+    },
+    "vbr": {
+      title: "VBR: загрузочный сектор FAT16",
+      file: "boot/vbr.asm",
+      label: "start",
+      line: 87,
+      desc: "Сектор 63 — первый сектор раздела. Байты 3..61 — BPB от mkfs.fat, код — 448 байт после него.",
+      nodes: [
+        { kind: "step", text: "Сегменты = 0, стек под 0x7BF8, BP = 0x7C00 (база BPB)", label: "start", line: 87 },
+        { kind: "step", text: "Номер диска из DL — в BPB", label: "start", line: 87 },
+        { kind: "check", text: "INT 13h AH=41h: есть EDD?", label: "start", line: 87, fail: { kind: "alt", text: "Нет: геометрию у BIOS (AH=08h) — в BPB", label: ".no_edd", line: 121 } },
+        { kind: "step", text: "Вычислить по BPB: fat_lba, data_lba", label: ".layout", line: 149, desc: "fat_lba = hidden + reserved; root = fat_lba + fats * fat_size; data_lba = root + root_entries / 16" },
+        { kind: "loop", text: "Читать корневой каталог по сектору, сравнивать имена с «LOADER  SYS»", label: ".read_dir_sector", line: 174 },
+        { kind: "check", text: "LOADER.SYS найден?", fail: { kind: "fail", text: "«No LOADER.SYS»", label: "error_not_found", line: 325 } },
+        { kind: "loop", text: "По цепочке FAT: каждый кластер — по сектору в 0800:0000 и дальше", label: ".load_cluster", line: 206 },
+        { kind: "check", text: "Номер кластера допустим?", label: ".load_cluster", line: 206, fail: { kind: "fail", text: "«Bad FAT»", label: "error_fat", line: 328 } },
+        { kind: "check", text: "Ещё в пределах 32 КиБ?", label: ".load_sector", line: 229, fail: { kind: "fail", text: "«Too big» (или цепочка зациклена)", label: "error_too_big", line: 331 } },
+        { kind: "call", text: "Чтение сектора", target: "vbr_read" },
+        { kind: "next", text: "Переход на 0000:8000\nDL = диск, DS:SI → BPB", target: "loader" },
+      ]
+    },
+    "vbr_read": {
+      title: "read_sector — чтение сектора (VBR)",
+      file: "boot/vbr.asm",
+      label: "read_sector",
+      line: 274,
+      desc: "Вход: EAX = LBA, ES:BX = буфер. При ошибке — «Disk error» и останов. Повторов нет: не хватило места.",
+      nodes: [
+        { kind: "check", text: "Режим EDD?", label: "read_sector", line: 274, fail: { kind: "alt", text: "Нет — CHS: LBA → C/H/S, INT 13h AH=02h" } },
+        { kind: "step", text: "Собрать пакет DAP прямо в стеке, INT 13h AH=42h", label: ".lba", line: 304, desc: "Шесть push кладут поля пакета в обратном порядке; убирается LEA SP, [SI+16] — LEA не трогает флаг CF." },
+        { kind: "check", text: "Успешно?", label: ".check", line: 317, fail: { kind: "fail", text: "«Disk error»", label: "error_read", line: 334 } },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "loader": {
+      title: "LOADER.SYS: загрузчик второй стадии",
+      file: "boot/loader.asm",
+      label: "start",
+      line: 47,
+      desc: "Реальный режим, адрес 0x8000. Готовит всё для защищённого режима и загружает ядро.",
+      nodes: [
+        { kind: "step", text: "Сегменты = 0, стек 0000:7C00; обнулить boot_info (0x500) и карту памяти", label: "start", line: 47 },
+        { kind: "call", text: "Процессор: 386 или 486+", target: "detect_cpu" },
+        { kind: "call", text: "Включить линию A20", target: "enable_a20" },
+        { kind: "check", text: "Включилась?", fail: { kind: "fail", text: "«cannot enable A20 line»", label: "fatal", line: 153 } },
+        { kind: "call", text: "Объём и карта памяти", target: "detect_memory" },
+        { kind: "check", text: "BIOS что-то сообщил?", fail: { kind: "fail", text: "«BIOS reports no memory information»", label: "fatal", line: 153 } },
+        { kind: "call", text: "Чтение диска: EDD или CHS", target: "disk_init" },
+        { kind: "call", text: "Разобрать BPB, проверить FAT16", target: "fat_init" },
+        { kind: "call", text: "Найти KERNEL.SYS в корневом каталоге", target: "fat_find" },
+        { kind: "call", text: "Помещается в буфер 0x10000..0x8FFFF?", target: "check_kernel_size" },
+        { kind: "call", text: "Загрузить KERNEL.SYS в 0x10000", target: "fat_read_file" },
+        { kind: "call", text: "Проверить заголовок ядра и хватит ли памяти", target: "check_kernel_header" },
+        { kind: "call", text: "Переход в защищённый режим", target: "enter_pmode" },
+      ]
+    },
+    "detect_cpu": {
+      title: "detect_cpu — 386 или 486+",
+      file: "boot/loader/cpu.inc.asm",
+      label: "detect_cpu",
+      line: 21,
+      desc: "CPUID у 386 нет. Модель различают по флагу AC (бит 18 EFLAGS): он появился в 486.",
+      nodes: [
+        { kind: "step", text: "Попробовать инвертировать бит AC в EFLAGS", label: "detect_cpu", line: 21 },
+        { kind: "check", text: "Бит изменился?", fail: { kind: "alt", text: "Нет — это 386" } },
+        { kind: "ret", text: "AL = CPU_486 (или CPU_386)" },
+      ]
+    },
+    "enable_a20": {
+      title: "enable_a20 — включение линии A20",
+      file: "boot/loader/a20.inc.asm",
+      label: "enable_a20",
+      line: 106,
+      desc: "Пока A20 выключена, бит 20 адреса всегда 0: обращение к 1 МиБ попадает в 0. Четыре способа по очереди, после каждого — проверка.",
+      nodes: [
+        { kind: "call", text: "Уже включена?", target: "a20_check" },
+        { kind: "step", text: "BIOS: INT 15h AX=2401h" },
+        { kind: "call", text: "Дождаться и проверить", target: "a20_wait" },
+        { kind: "call", text: "Через контроллер клавиатуры 8042", target: "a20_kbc" },
+        { kind: "call", text: "Дождаться и проверить", target: "a20_wait" },
+        { kind: "step", text: "Через порт 92h (fast A20)", label: "a20_fast", line: 262 },
+        { kind: "call", text: "Дождаться и проверить", target: "a20_wait" },
+        { kind: "ret", text: "CF = 0, AL = способ (A20_*); CF = 1 — не включилась" },
+      ]
+    },
+    "a20_check": {
+      title: "a20_check — включена ли A20",
+      file: "boot/loader/a20.inc.asm",
+      label: "a20_check",
+      line: 54,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Записать 00 в 0000:7DFE и FF в FFFF:7E0E (это 0x107DFE)", label: "a20_check", line: 54 },
+        { kind: "check", text: "В 0000:7DFE осталось 00?", fail: { kind: "alt", text: "Там FF — адрес «завернулся»: выключена", label: ".disabled", line: 80 } },
+        { kind: "step", text: "Восстановить оба байта" },
+        { kind: "ret", text: "CF = 0 — включена" },
+      ]
+    },
+    "a20_wait": {
+      title: "a20_wait — дождаться A20",
+      file: "boot/loader/a20.inc.asm",
+      label: "a20_wait",
+      line: 88,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "До 65535 раз: a20_check, пауза ~1 мкс (запись в порт 80h)", label: ".retry", line: 91 },
+        { kind: "ret", text: "CF = 0 — включилась, CF = 1 — нет" },
+      ]
+    },
+    "a20_kbc": {
+      title: "a20_kbc — A20 через 8042",
+      file: "boot/loader/a20.inc.asm",
+      label: "a20_kbc",
+      line: 165,
+      desc: "Бит 1 выходного порта 8042 — A20, бит 0 — сброс процессора. Поэтому: прочитать, установить бит 1, записать обратно.",
+      nodes: [
+        { kind: "step", text: "CLI; команда ADh — отключить клавиатуру", label: "a20_kbc", line: 165 },
+        { kind: "step", text: "Выбросить старые байты из буфера (kbc_flush)" },
+        { kind: "step", text: "Команда D0h — прочитать выходной порт" },
+        { kind: "step", text: "Команда D1h — записать выходной порт с битом 1" },
+        { kind: "step", text: "Команда AEh — включить клавиатуру; STI", label: ".enable_kbd", line: 195, desc: "Перед каждой записью ждём, пока 8042 освободит буфер (не дольше 65535 опросов)." },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "detect_memory": {
+      title: "detect_memory — карта памяти",
+      file: "boot/loader/memory.inc.asm",
+      label: "detect_memory",
+      line: 29,
+      desc: "Результат всегда в формате E820 по адресу 0x600: для E801h и 88h записи составляются из чисел.",
+      nodes: [
+        { kind: "step", text: "INT 12h: обычная память, КиБ", label: "detect_memory", line: 29 },
+        { kind: "call", text: "INT 15h EAX=E820h — полная карта", target: "mem_e820" },
+        { kind: "check", text: "Получилось?", fail: { kind: "alt", text: "Нет — INT 15h AX=E801h, затем AH=88h" } },
+        { kind: "call", text: "Непрерывная память от 1 МиБ", target: "mem_ext_size" },
+        { kind: "ret", text: "boot_info заполнена" },
+      ]
+    },
+    "mem_e820": {
+      title: "mem_e820 — карта через E820h",
+      file: "boot/loader/memory.inc.asm",
+      label: "mem_e820",
+      line: 79,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Вызывать E820h, пока EBX ≠ 0; каждый раз заново EAX, ECX, EDX", label: ".next", line: 83 },
+        { kind: "check", text: "Ответ «SMAP»?", fail: { kind: "alt", text: "Функции нет — CF = 1", label: ".end", line: 110 } },
+        { kind: "check", text: "Длина ≠ 0 и attr.бит0 = 1?", fail: { kind: "alt", text: "Пропустить запись", label: ".skip", line: 106 } },
+        { kind: "ret", text: "CF = 1, если записей 0" },
+      ]
+    },
+    "mem_ext_size": {
+      title: "mem_ext_size — память подряд от 1 МиБ",
+      file: "boot/loader/memory.inc.asm",
+      label: "mem_ext_size",
+      line: 226,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Найти свободную область, содержащую конец текущей, и продлить", label: ".search", line: 233, desc: "E820 нередко дробит одну память на соседние записи — продлеваем, пока продлевается." },
+        { kind: "ret", text: "EAX = КиБ от 1 МиБ" },
+      ]
+    },
+    "disk_init": {
+      title: "disk_init — подготовка к чтению",
+      file: "boot/loader/disk.inc.asm",
+      label: "disk_init",
+      line: 21,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Номер диска и геометрия — из BPB (VBR уже записал туда геометрию BIOS)", label: "disk_init", line: 21 },
+        { kind: "step", text: "INT 13h AH=41h: есть ли EDD" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "disk_read": {
+      title: "disk_read — чтение сектора (загрузчик)",
+      file: "boot/loader/disk.inc.asm",
+      label: "disk_read",
+      line: 49,
+      desc: "Как в MBR: LBA через EDD или CHS, три попытки со сбросом. Ошибка: CF = 1, SI → сообщение.",
+      nodes: [
+        { kind: "check", text: "Режим EDD?", label: ".attempt", line: 56, fail: { kind: "alt", text: "Нет — CHS: LBA → C/H/S, AH=02h", label: ".chs", line: 67 } },
+        { kind: "step", text: "INT 13h AH=42h", label: ".attempt", line: 56 },
+        { kind: "check", text: "Успешно?", fail: { kind: "alt", text: "Сброс и повтор (до 3 раз)", label: ".retry", line: 89 } },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fat_init": {
+      title: "fat_init — разбор BPB",
+      file: "boot/loader/fat.inc.asm",
+      label: "fat_init",
+      line: 24,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Сектор 512 байт?", label: "fat_init", line: 24, fail: { kind: "fail", text: "«FAT: sector size is not 512 bytes»", label: ".bad_sector", line: 88 } },
+        { kind: "step", text: "fat_lba, root_lba, data_lba, число секторов каталога" },
+        { kind: "step", text: "Число кластеров = (всего − служебные) / сектора в кластере", label: ".have_total", line: 64 },
+        { kind: "check", text: "4085 ≤ кластеров ≤ 65524?", fail: { kind: "fail", text: "«FAT: volume is not FAT16»", label: ".not_fat16", line: 91 }, desc: "По спецификации тип FAT определяется только числом кластеров, а не строкой «FAT16» в BPB." },
+        { kind: "ret", text: "кэш FAT пуст, CF = 0" },
+      ]
+    },
+    "fat_find": {
+      title: "fat_find — поиск файла в корневом каталоге",
+      file: "boot/loader/fat.inc.asm",
+      label: "fat_find",
+      line: 108,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Читать каталог по сектору", label: ".read_sector", line: 118 },
+        { kind: "call", text: "Чтение сектора", target: "disk_read" },
+        { kind: "check", text: "Не конец каталога (первый байт ≠ 0)?", label: ".check_entry", line: 125, fail: { kind: "fail", text: "«file not found»", label: ".not_found", line: 147 } },
+        { kind: "step", text: "Пропустить удалённые, метку тома, каталоги, длинные имена", label: ".check_entry", line: 125 },
+        { kind: "check", text: "Имя совпало (11 байт)?", fail: { kind: "alt", text: "Следующая запись", label: ".next_entry", line: 139 } },
+        { kind: "ret", text: "AX = первый кластер, ECX = размер" },
+      ]
+    },
+    "fat_read_file": {
+      title: "fat_read_file — загрузка файла",
+      file: "boot/loader/fat.inc.asm",
+      label: "fat_read_file",
+      line: 222,
+      desc: "Читается ровно ⌈размер / 512⌉ секторов. Конец цепочки обязан совпасть с концом файла.",
+      nodes: [
+        { kind: "step", text: "Секторов = (размер + 511) / 512", label: "fat_read_file", line: 222 },
+        { kind: "check", text: "Кластер в пределах 2..max?", label: ".cluster", line: 234, fail: { kind: "fail", text: "«FAT: invalid cluster number in chain»", label: ".bad_cluster", line: 285 } },
+        { kind: "loop", text: "Сектор в ES:0000, ES += 20h (следующие 512 байт)", label: ".sector", line: 251 },
+        { kind: "call", text: "Чтение сектора", target: "disk_read" },
+        { kind: "call", text: "Следующий кластер из FAT", target: "fat_next" },
+        { kind: "check", text: "Цепочка не кончилась раньше файла?", fail: { kind: "fail", text: "«chain is shorter than file»", label: ".error", line: 287 } },
+        { kind: "check", text: "После последнего сектора — конец цепочки?", label: ".last_sector", line: 274, fail: { kind: "fail", text: "«chain is longer than file»", label: ".error", line: 287 } },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fat_next": {
+      title: "fat_next — элемент FAT",
+      file: "boot/loader/fat.inc.asm",
+      label: "fat_next",
+      line: 172,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Сектор FAT = fat_lba + N / 256, смещение = (N mod 256) * 2", label: "fat_next", line: 172 },
+        { kind: "check", text: "Этот сектор уже в кэше?", fail: { kind: "alt", text: "Нет — прочитать его в fat_buf" } },
+        { kind: "step", text: "AX = FAT[N]", label: ".cached", line: 193 },
+        { kind: "ret", text: "AX = следующий кластер или ≥ FFF8h (конец)" },
+      ]
+    },
+    "check_kernel_size": {
+      title: "check_kernel_size",
+      file: "boot/loader.asm",
+      label: "check_kernel_size",
+      line: 226,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Не меньше заголовка (24 байта)?", label: "check_kernel_size", line: 226, fail: { kind: "fail", text: "«KERNEL.SYS is too small»", label: ".fail", line: 246 } },
+        { kind: "check", text: "Не больше 512 КиБ и ниже конца обычной памяти?", fail: { kind: "fail", text: "«does not fit into 0x10000..0x8FFFF»", label: ".fail", line: 246 } },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "check_kernel_header": {
+      title: "check_kernel_header — заголовок ядра",
+      file: "boot/loader.asm",
+      label: "check_kernel_header",
+      line: 256,
+      desc: "Заголовок читается через FS = 1000h. Формат — include/boot_proto.inc.asm.",
+      nodes: [
+        { kind: "check", text: "Сигнатура «AOSK», версия 1?", label: "check_kernel_header", line: 256, fail: { kind: "fail", text: "«bad signature» / «unsupported header version»", label: ".fail", line: 319 } },
+        { kind: "check", text: "load_addr = 0x100000?", fail: { kind: "fail", text: "«not linked at 1 MB»", label: ".fail", line: 319 } },
+        { kind: "check", text: "image_end − load_addr = размер файла?", fail: { kind: "fail", text: "«image size in header does not match file size»", label: ".fail", line: 319 } },
+        { kind: "check", text: "Точка входа внутри образа?", fail: { kind: "fail", text: "«entry point outside of image»", label: ".fail", line: 319 } },
+        { kind: "check", text: "[1 МиБ, bss_end) помещается в память?", fail: { kind: "fail", text: "«not enough memory above 1 MB»", label: ".fail", line: 319 } },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "enter_pmode": {
+      title: "enter_pmode — в защищённый режим",
+      file: "boot/loader/pmode.inc.asm",
+      label: "enter_pmode",
+      line: 61,
+      desc: "Порядок — по Intel 386 Programmer's Reference, раздел 10.3.",
+      nodes: [
+        { kind: "step", text: "CLI; запретить NMI (бит 7 порта 70h)", label: "enter_pmode", line: 61 },
+        { kind: "step", text: "Замаскировать все линии 8259 (порты 21h и A1h)" },
+        { kind: "step", text: "LGDT: GDT загрузчика (нулевой, код 08h, данные 10h)" },
+        { kind: "step", text: "CR0.PE = 1" },
+        { kind: "step", text: "Сразу дальний переход: CS = 08h, сброс очереди предвыборки" },
+        { kind: "step", text: "32 бита: DS, ES, FS, GS, SS = 10h", label: "pm_entry", line: 95 },
+        { kind: "step", text: "Перенести ядро 0x10000 → 0x100000 (rep movsd)" },
+        { kind: "step", text: "Обнулить BSS ядра" },
+        { kind: "next", text: "Переход на точку входа ядра\nEAX = «AOSB», EBX = 0x500 (boot_info)", target: "kernel" },
+      ]
+    },
+    "kernel": {
+      title: "KERNEL.SYS: инициализация ядра",
+      file: "kernel/kernel.asm",
+      label: "kernel_entry",
+      line: 72,
+      desc: "32-битный защищённый режим, адрес 0x100000. Состояние на входе — include/boot_proto.inc.asm.",
+      nodes: [
+        { kind: "step", text: "Свой стек; CLD; сохранить EAX и EBX", label: "kernel_entry", line: 72 },
+        { kind: "call", text: "Консоль: адаптер, размер экрана, курсор BIOS", target: "con_init" },
+        { kind: "check", text: "EAX = «AOSB»?", fail: { kind: "fail", text: "kpanic «not started by the AsmOS loader»" } },
+        { kind: "check", text: "Сигнатура boot_info на месте?", label: ".magic_ok", line: 86, fail: { kind: "fail", text: "kpanic «Invalid boot_info structure»" } },
+        { kind: "step", text: "copy_boot_info: boot_info и карту памяти — из страницы 0 в BSS", label: ".boot_info_ok", line: 91 },
+        { kind: "call", text: "Физическая память: битовая карта страниц за ядром", target: "pmm_init" },
+        { kind: "call", text: "Своя GDT", target: "gdt_init" },
+        { kind: "call", text: "IDT: 256 шлюзов", target: "idt_init" },
+        { kind: "call", text: "8259: IRQ → векторы 20h..2Fh", target: "pic_init" },
+        { kind: "call", text: "Таймер 8254: 100 Гц, IRQ 0", target: "timer_init" },
+        { kind: "call", text: "Клавиатура: IRQ 1, переключатели, светодиоды", target: "kbd_init" },
+        { kind: "call", text: "Страничная организация: «один в один», страница 0 пуста", target: "paging_init" },
+        { kind: "call", text: "Куча ядра: окно 0x30000000, первые 16 КиБ", target: "kheap_init" },
+        { kind: "call", text: "Процесс 0 (ядро), планировщик на тике таймера, CR0.EM", target: "sched_init" },
+        { kind: "call", text: "Шлюз INT 80h с DPL 3, обработчик #PF", target: "syscall_init" },
+        { kind: "step", text: "Разрешить NMI; STI — прерывания пошли" },
+        { kind: "call", text: "Диски: IDENTIFY, прерывания IRQ 14/15, сторож на тике", target: "ata_init" },
+        { kind: "call", text: "Файловая система: загрузочный раздел FAT16, FAT — в память", target: "fs_init" },
+        { kind: "call", text: "С этого момента в любой момент: прерывание", target: "interrupt" },
+        { kind: "step", text: "[SELFTEST] самопроверка и выход из QEMU" },
+        { kind: "step", text: "print_system_info: сведения из boot_info" },
+        { kind: "next", text: "Монитор ядра — командная строка (процесс 0)", target: "monitor" },
+      ]
+    },
+    "con_init": {
+      title: "con_init — инициализация консоли",
+      file: "kernel/console.inc.asm",
+      label: "con_init",
+      line: 88,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "BDA 463h = 3D4h (цветной адаптер)?", label: "con_init", line: 88, fail: { kind: "alt", text: "Монохромный: видеопамять B0000h, CRTC 3B4h" } },
+        { kind: "step", text: "Размер экрана из BDA (44Ah, 484h); вне 40..132 × 25..60 — 80×25", label: ".size", line: 100 },
+        { kind: "step", text: "Позиция курсора BIOS (450h, 451h)", label: ".rows_ok", line: 122 },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "gdt_init": {
+      title: "gdt_init — своя GDT и TSS",
+      file: "kernel/gdt.inc.asm",
+      label: "gdt_init",
+      line: 81,
+      desc: "Код 08h и данные 10h кольца 0 (как у загрузчика), код 1Bh и данные 23h кольца 3, TSS 28h. С шага 14 таблица — в BSS: LTR пишет в дескриптор TSS бит «занят».",
+      nodes: [
+        { kind: "step", text: "Шаблон kernel_gdt → gdt_table (BSS)", label: "gdt_init", line: 81 },
+        { kind: "step", text: "TSS: SS0 = 10h, ESP0 = вершина kernel_stack, карта ввода-вывода — за пределом" },
+        { kind: "step", text: "Дескриптор TSS (тип 89h) — в запись 5" },
+        { kind: "step", text: "LGDT gdt_ptr" },
+        { kind: "step", text: "Дальний переход: перезагрузить CS" },
+        { kind: "step", text: "DS, ES, FS, GS, SS = 10h; LTR 28h", label: ".reload_cs", line: 108 },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "idt_init": {
+      title: "idt_init — таблица прерываний",
+      file: "kernel/idt.inc.asm",
+      label: "idt_init",
+      line: 168,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "256 шлюзов прерывания (8Eh): адрес isr_stub_N, селектор 08h", label: ".gate", line: 171 },
+        { kind: "step", text: "LIDT" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "pic_init": {
+      title: "pic_init — контроллеры 8259",
+      file: "kernel/pic.inc.asm",
+      label: "pic_init",
+      line: 72,
+      desc: "BIOS направил IRQ 0..7 на векторы 08h..0Fh — в защищённом режиме это исключения процессора.",
+      nodes: [
+        { kind: "step", text: "ICW1 (11h): начать инициализацию обоих", label: "pic_init", line: 72 },
+        { kind: "step", text: "ICW2: базы векторов 20h и 28h" },
+        { kind: "step", text: "ICW3: ведомый на линии 2" },
+        { kind: "step", text: "ICW4: режим 8086" },
+        { kind: "step", text: "Маски: всё закрыто, кроме каскада (IRQ 2)" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "interrupt": {
+      title: "Прерывание: путь от процессора до обработчика",
+      file: "kernel/idt.inc.asm",
+      label: "isr_common",
+      line: 74,
+      desc: "Исключение, IRQ или команда INT. Процессор находит в IDT шлюз и переходит на заглушку isr_stub_N.",
+      nodes: [
+        { kind: "step", text: "Процессор: EFLAGS, CS, EIP (и код ошибки) в стек; IF = 0" },
+        { kind: "step", text: "isr_stub_N: фиктивный код ошибки 0 (если нужно) и номер вектора" },
+        { kind: "step", text: "isr_common: DS..GS, PUSHAD — кадр int_frame; DS = ES = 10h", label: "isr_common", line: 74 },
+        { kind: "call", text: "Диспетчер, EBX → кадр", target: "int_dispatch" },
+        { kind: "check", text: "Возврат в ядро (CS кадра — кольцо 0)?", fail: { kind: "alt", text: "Возврат в программу — точка вытеснения" } },
+        { kind: "call", text: "Только при возврате в кольцо 3: убит? истёк квант?", target: "sched_user_return" },
+        { kind: "step", text: "isr_return: POPAD, сегменты — из кадра (обработчик мог их изменить)", label: "isr_return", line: 100, desc: "Сюда же приходит новый процесс: первый sched_switch на него «возвращается» в proc_first_run (точка вытеснения), а оттуда — на isr_return." },
+        { kind: "ret", text: "IRETD" },
+      ]
+    },
+    "int_dispatch": {
+      title: "int_dispatch — диспетчер прерываний",
+      file: "kernel/idt.inc.asm",
+      label: "int_dispatch",
+      line: 113,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "int_counts[вектор]++", label: "int_dispatch", line: 113 },
+        { kind: "check", text: "Вектор не IRQ (вне 20h..2Fh)?", fail: { kind: "alt", text: "IRQ — ветка ниже", label: ".irq", line: 133 } },
+        { kind: "check", text: "Обработчик зарегистрирован?", fail: { kind: "fail", text: "int_panic: исключение в кольце 3 — proc_fault (программа завершается); в ядре — отчёт и останов", label: ".unhandled", line: 129 } },
+        { kind: "step", text: "call обработчик (EBX → кадр)" },
+        { kind: "ret", text: "возврат в isr_common" },
+        { kind: "check", text: "Не ложное (pic_is_spurious)?", label: ".irq", line: 133, fail: { kind: "alt", text: "spurious_irqs++, выйти без EOI", label: ".spurious", line: 146 } },
+        { kind: "call", text: "Обработчик линии, если зарегистрирован", target: "irq_handlers" },
+        { kind: "step", text: "EOI контроллеру (pic_eoi)", label: ".irq_eoi", line: 143 },
+        { kind: "ret", text: "возврат в isr_common" },
+      ]
+    },
+    "irq_handlers": {
+      title: "Обработчики аппаратных прерываний",
+      file: "",
+      label: "",
+      line: 0,
+      desc: "Диспетчер вызывает обработчик только своей линии — по таблице int_handlers. Регистрирует их irq_set_handler.",
+      nodes: [
+        { kind: "call", text: "IRQ 0 — таймер (timer_init)", target: "timer_irq" },
+        { kind: "call", text: "IRQ 1 — клавиатура (kbd_init)", target: "kbd_irq" },
+        { kind: "call", text: "IRQ 14 / 15 — диск (ata_init)", target: "ata_irq" },
+        { kind: "call", text: "Вектор 14 — #PF (syscall_init)", target: "page_fault" },
+        { kind: "call", text: "Вектор 80h — системный вызов (syscall_init)", target: "syscall_entry" },
+      ]
+    },
+    "kpanic": {
+      title: "kpanic — аварийный останов",
+      file: "kernel/panic.inc.asm",
+      label: "kpanic",
+      line: 29,
+      desc: "Строит в стеке такой же кадр, как прерывание, и печатает его той же подпрограммой, что и отчёт об исключении.",
+      nodes: [
+        { kind: "step", text: "PUSHFD, CLI, CS, адрес возврата, 0, вектор −1, сегменты, PUSHAD", label: "kpanic", line: 29 },
+        { kind: "step", text: "Красная полоса «KERNEL PANIC»", label: "panic_begin", line: 65 },
+        { kind: "step", text: "Сообщение: kvprintf с аргументами самого kpanic" },
+        { kind: "step", text: "Регистры из кадра, CR0, CR2, CR3, сегменты", label: "panic_dump_frame", line: 105 },
+        { kind: "halt", text: "CLI; HLT навсегда", label: ".stop", line: 155 },
+      ]
+    },
+    "timer_init": {
+      title: "timer_init — таймер 8254 на 100 Гц",
+      file: "kernel/timer.inc.asm",
+      label: "timer_init",
+      line: 56,
+      desc: "Вход счётчиков 8254 — 1 193 182 Гц. Делитель 11932 даёт 99,9985 Гц: тик 10 мс.",
+      nodes: [
+        { kind: "step", text: "CLI на время записи делителя (два байта подряд)", label: "timer_init", line: 56 },
+        { kind: "step", text: "Управляющее слово 34h: канал 0, младший+старший байт, режим 2" },
+        { kind: "step", text: "Делитель 11932: младший байт, затем старший — в порт 40h" },
+        { kind: "step", text: "Обработчик IRQ 0 — timer_irq, открыть линию 0" },
+        { kind: "ret", text: "timer_ready = 1" },
+      ]
+    },
+    "timer_irq": {
+      title: "timer_irq — обработчик IRQ 0",
+      file: "kernel/timer.inc.asm",
+      label: "timer_irq",
+      line: 82,
+      desc: "Вызывается диспетчером 100 раз в секунду; EOI посылает диспетчер.",
+      nodes: [
+        { kind: "step", text: "timer_ticks++", label: "timer_irq", line: 82 },
+        { kind: "loop", text: "Подписчики на тик: сторож диска (ata_tick), планировщик (sched_tick)", label: ".hook", line: 87 },
+        { kind: "check", text: "Пора выключать динамик (speaker_off_tick)?", fail: { kind: "alt", text: "Нет — ничего", label: ".done", line: 107 } },
+        { kind: "step", text: "speaker_off: сбросить биты 0 и 1 порта 61h" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "kbd_init": {
+      title: "kbd_init — подготовка клавиатуры",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_init",
+      line: 74,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Выбросить байты, накопленные в 8042 во время загрузки", label: ".flush", line: 79 },
+        { kind: "step", text: "Caps / Num / Scroll Lock — из флагов BIOS (BDA 417h)", label: ".flushed", line: 85 },
+        { kind: "step", text: "Обработчик IRQ 1 — kbd_irq, открыть линию 1" },
+        { kind: "call", text: "Светодиоды — по переключателям", target: "kbd_update_leds" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "kbd_irq": {
+      title: "kbd_irq — обработчик IRQ 1",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_irq",
+      line: 119,
+      desc: "Байт из порта 60h — либо ответ клавиатуры на команду, либо скан-код.",
+      nodes: [
+        { kind: "check", text: "В 8042 есть байт (бит 0 порта 64h)?", label: "kbd_irq", line: 119, fail: { kind: "alt", text: "Нет — ложное срабатывание", label: ".done", line: 165 } },
+        { kind: "step", text: "Прочитать байт из порта 60h" },
+        { kind: "check", text: "Не FAh (подтверждение)?", fail: { kind: "alt", text: "Светодиоды: отправить следующий байт или закончить", label: ".ack", line: 140 } },
+        { kind: "check", text: "Не FEh (повторить)?", fail: { kind: "alt", text: "Отправить последний байт заново", label: ".resend", line: 157 } },
+        { kind: "check", text: "Не EEh (эхо)?", fail: { kind: "alt", text: "Запомнить ответ в kbd_last_reply", label: ".echo", line: 160 } },
+        { kind: "check", text: "Не 00h / FFh (ошибка)?", fail: { kind: "alt", text: "kbd_errors++", label: ".error", line: 163 } },
+        { kind: "call", text: "Скан-код — декодеру", target: "kbd_decode" },
+      ]
+    },
+    "kbd_decode": {
+      title: "kbd_decode — скан-код → событие",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_decode",
+      line: 173,
+      desc: "Не обращается к оборудованию (кроме светодиодов и Ctrl+Alt+Del): тесты подают ему скан-коды напрямую.",
+      nodes: [
+        { kind: "check", text: "Не хвост последовательности Pause?", label: "kbd_decode", line: 173, fail: { kind: "alt", text: "Отсчитать 5 байт; на последнем — событие KEY_PAUSE", label: ".not_e1_tail", line: 181 } },
+        { kind: "check", text: "Не E1h?", label: ".not_e1_tail", line: 181, fail: { kind: "alt", text: "Начало Pause: пропустить ещё 5 байт" } },
+        { kind: "check", text: "Не E0h?", label: ".not_e1", line: 186, fail: { kind: "alt", text: "Префикс: следующий код — с битом 7 (KEY_EXT)" } },
+        { kind: "step", text: "Код = скан-код & 7Fh, отпущена = бит 7", label: ".not_e0", line: 191 },
+        { kind: "check", text: "Не «поддельный Shift» (E0 2A / E0 36)?", fail: { kind: "alt", text: "Пропустить", label: ".done", line: 281 } },
+        { kind: "check", text: "Не Shift / Ctrl / Alt?", label: ".key", line: 207, fail: { kind: "alt", text: "Запомнить: нажат или отпущен", label: ".modifier", line: 253 } },
+        { kind: "check", text: "Не Caps / Num / Scroll Lock (нажатие)?", fail: { kind: "alt", text: "Переключить, обновить светодиоды", label: ".toggle", line: 258 } },
+        { kind: "check", text: "Не Ctrl+Alt+Del?", fail: { kind: "alt", text: "system_reboot", label: ".maybe_reboot", line: 246 } },
+        { kind: "call", text: "Символ по раскладке (только для нажатия)", target: "kbd_translate" },
+        { kind: "step", text: "Событие: символ | код \x3C\x3C 8 | модификаторы \x3C\x3C 16 | отпущена \x3C\x3C 31", label: ".event", line: 264 },
+        { kind: "call", text: "В кольцевой буфер", target: "kbd_push" },
+      ]
+    },
+    "kbd_translate": {
+      title: "kbd_translate — код → символ (US)",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_translate",
+      line: 320,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Обычная клавиша (без E0h)?", label: "kbd_translate", line: 320, fail: { kind: "alt", text: "Только Enter (0Ah) и «/» цифрового блока" } },
+        { kind: "check", text: "Не цифровой блок 47h..53h?", label: ".not_ext", line: 338, fail: { kind: "alt", text: "Цифра, если Num Lock xor Shift; иначе навигация — без символа" } },
+        { kind: "step", text: "Символ из keymap_normal или keymap_shift", label: ".table", line: 363 },
+        { kind: "step", text: "Caps Lock: поменять регистр, если это буква", label: ".caps", line: 370 },
+        { kind: "step", text: "Ctrl + буква → управляющий символ 01h..1Ah", label: ".ctrl", line: 382 },
+        { kind: "ret", text: "AL = символ или 0" },
+      ]
+    },
+    "kbd_push": {
+      title: "kbd_push — в кольцевой буфер",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_push",
+      line: 412,
+      desc: "Пишет только обработчик прерывания (голова), читает только основной код (хвост) — запрет прерываний не нужен.",
+      nodes: [
+        { kind: "check", text: "Не Ctrl+C при программе на переднем плане?", label: "kbd_push", line: 412, fail: { kind: "alt", text: "proc_kill(foreground); события в буфер не кладём" } },
+        { kind: "check", text: "Буфер не полон (голова + 1 ≠ хвост)?", label: ".store", line: 429, fail: { kind: "fail", text: "Событие теряется, kbd_overflows++", label: ".full", line: 442 } },
+        { kind: "step", text: "Положить событие, затем сдвинуть голову" },
+        { kind: "step", text: "sched_wakeup(kbd_buffer): разбудить ждущих клавиатуру" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "kbd_update_leds": {
+      title: "kbd_update_leds — светодиоды",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_update_leds",
+      line: 585,
+      desc: "Конечный автомат: EDh → FAh → байт светодиодов → FAh. Подтверждения обрабатывает kbd_irq.",
+      nodes: [
+        { kind: "step", text: "Байт светодиодов из kbd_locks: Scroll = 1, Num = 2, Caps = 4", label: "kbd_update_leds", line: 585 },
+        { kind: "check", text: "Отправка свободна?", fail: { kind: "alt", text: "Отметить kbd_led_pending — отправим после текущей" } },
+        { kind: "step", text: "Отправить EDh; ждать подтверждения (LED_WAIT_CMD)", label: ".send", line: 608 },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "kbd_wait_event": {
+      title: "kbd_wait_event — ждать событие",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_wait_event",
+      line: 474,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "CLI; есть событие (kbd_poll)?", label: ".again", line: 477 },
+        { kind: "check", text: "Событие есть?", fail: { kind: "alt", text: "kbd_idle_hook (строка состояния); sched_sleep(kbd_buffer, 1 тик или без срока)", label: ".sleep", line: 491 } },
+        { kind: "ret", text: "EAX = событие" },
+      ]
+    },
+    "kbd_readline": {
+      title: "kbd_readline — чтение строки",
+      file: "kernel/keyboard.inc.asm",
+      label: "kbd_readline",
+      line: 519,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "kbd_getchar: следующий символ", label: ".next", line: 525 },
+        { kind: "check", text: "Не Enter?", fail: { kind: "alt", text: "Записать 0 в конец, перевод строки, вернуть длину", label: ".enter", line: 554 } },
+        { kind: "check", text: "Не Backspace / Esc?", fail: { kind: "alt", text: "Стереть символ (или всю строку): \\b, пробел, \\b", label: ".backspace", line: 542 } },
+        { kind: "check", text: "Печатный и есть место?", fail: { kind: "alt", text: "Пропустить" } },
+        { kind: "step", text: "В буфер и на экран" },
+      ]
+    },
+    "system_reboot": {
+      title: "system_reboot — перезагрузка",
+      file: "kernel/keyboard.inc.asm",
+      label: "system_reboot",
+      line: 646,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "CLI; дождаться, пока 8042 примет команду", label: "system_reboot", line: 646 },
+        { kind: "step", text: "Команда FEh в порт 64h: импульс на линию сброса процессора", label: ".ready", line: 654 },
+        { kind: "step", text: "Подождать", label: ".delay", line: 658 },
+        { kind: "halt", text: "Не сработало: пустая IDT и INT3 — тройная ошибка, сброс" },
+      ]
+    },
+    "pmm_init": {
+      title: "pmm_init — битовая карта физических страниц",
+      file: "kernel/pmm.inc.asm",
+      label: "pmm_init",
+      line: 64,
+      desc: "Один бит на страницу 4 КиБ: 1 — занята или её нет, 0 — свободна. Одно двойное слово — 32 страницы (128 КиБ).",
+      nodes: [
+        { kind: "loop", text: "Конец самой верхней usable-области → сколько кадров описывать", label: ".size_loop", line: 73 },
+        { kind: "check", text: "Есть память выше 1 МиБ?", label: ".have_memory", line: 89, fail: { kind: "fail", text: "kpanic «No usable memory above 1 MB»", label: ".no_memory", line: 87 } },
+        { kind: "step", text: "Карта — сразу за bss_end, с границы страницы" },
+        { kind: "check", text: "Карта помещается в память?", label: ".bitmap_fits", line: 112, fail: { kind: "fail", text: "kpanic «Not enough memory for the page bitmap»" } },
+        { kind: "step", text: "REP STOSD: все биты = 1 (всё занято)" },
+        { kind: "loop", text: "Usable-области: BTR для целых страниц внутри, счёт по CF", label: ".free_loop", line: 125 },
+        { kind: "loop", text: "Прочие области: BTS для всех задетых страниц (reserved побеждает)", label: ".mark_loop", line: 139 },
+        { kind: "step", text: "Занять 0..1 МиБ, ядро и саму карту; подсказка = 0" },
+        { kind: "ret", text: "pmm_free_count, pmm_first_frame готовы" },
+      ]
+    },
+    "pmm_alloc_page": {
+      title: "pmm_alloc_page — выделить страницу",
+      file: "kernel/pmm.inc.asm",
+      label: "pmm_alloc_page",
+      line: 278,
+      desc: "Инвариант: все двойные слова карты раньше pmm_hint заполнены целиком.",
+      nodes: [
+        { kind: "step", text: "PUSHFD / CLI: карта не должна меняться посреди поиска", label: "pmm_alloc_page", line: 278 },
+        { kind: "check", text: "Остались слова после подсказки?", fail: { kind: "fail", text: "CF = 1: памяти нет", label: ".none", line: 316 } },
+        { kind: "loop", text: "REPE SCASD с EAX = 0FFFFFFFFh: пропустить полные слова (32 кадра за сравнение)" },
+        { kind: "check", text: "Нашлось неполное слово?", fail: { kind: "fail", text: "CF = 1: памяти нет", label: ".none", line: 316 } },
+        { kind: "step", text: "NOT + BSF: номер первого свободного бита" },
+        { kind: "step", text: "Подсказка = номер этого слова; BTS — занять; pmm_free_count--" },
+        { kind: "ret", text: "EAX = номер кадра × 4096, CF = 0" },
+      ]
+    },
+    "pmm_free_page": {
+      title: "pmm_free_page — вернуть страницу",
+      file: "kernel/pmm.inc.asm",
+      label: "pmm_free_page",
+      line: 372,
+      desc: "",
+      nodes: [
+        { kind: "call", text: "Проверить адрес", target: "pmm_check_free" },
+        { kind: "check", text: "Адрес допустим?", label: ".ok", line: 381, fail: { kind: "fail", text: "kpanic: не выровнен, вне памяти, ядро, двойное освобождение" } },
+        { kind: "step", text: "BTR — освободить; pmm_free_count++" },
+        { kind: "check", text: "Слово раньше подсказки?", fail: { kind: "alt", text: "Нет — подсказка не меняется", label: ".done", line: 390 } },
+        { kind: "step", text: "Подсказка = это слово" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "pmm_check_free": {
+      title: "pmm_check_free — можно ли освободить",
+      file: "kernel/pmm.inc.asm",
+      label: "pmm_check_free",
+      line: 332,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Адрес кратен 4096?", fail: { kind: "fail", text: "ESI → «not page-aligned»", label: ".misaligned", line: 349 } },
+        { kind: "check", text: "Кадр меньше pmm_total_frames?", fail: { kind: "fail", text: "ESI → «beyond the end of memory»", label: ".out_of_range", line: 352 } },
+        { kind: "check", text: "Кадр не ниже pmm_first_frame?", fail: { kind: "fail", text: "ESI → «low memory or the kernel»", label: ".kernel", line: 355 } },
+        { kind: "check", text: "Бит установлен (страница занята)?", fail: { kind: "fail", text: "ESI → «double free»", label: ".double_free", line: 358 } },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "pmm_alloc_pages": {
+      title: "pmm_alloc_pages — несколько страниц подряд",
+      file: "kernel/pmm.inc.asm",
+      label: "pmm_alloc_pages",
+      line: 409,
+      desc: "Первый подходящий участок (first fit), начиная с подсказки.",
+      nodes: [
+        { kind: "check", text: "ECX > 0?", fail: { kind: "fail", text: "CF = 1", label: ".none", line: 482 } },
+        { kind: "loop", text: "Найти свободный кадр: полное слово — пропустить 32 кадра", label: ".find_start", line: 423 },
+        { kind: "loop", text: "Растить участок: пустое слово (0) — сразу +32", label: ".extend", line: 442 },
+        { kind: "check", text: "Кадр свободен?", fail: { kind: "alt", text: "Занят — новый кандидат за ним", label: ".busy", line: 466 } },
+        { kind: "step", text: "pmm_mark_range: занять ровно ECX кадров", label: ".found", line: 470 },
+        { kind: "ret", text: "EAX = адрес первого" },
+      ]
+    },
+    "timer_get_us": {
+      title: "timer_get_us — время в микросекундах",
+      file: "kernel/timer.inc.asm",
+      label: "timer_get_us",
+      line: 170,
+      desc: "мкс = тики × 10000 + (11932 − счётчик) × 10000 / 11932",
+      nodes: [
+        { kind: "step", text: "CLI; защёлкнуть счётчик канала 0 (команда 00h в порт 43h)", label: "timer_get_us", line: 170 },
+        { kind: "step", text: "Прочитать младший и старший байт из порта 40h" },
+        { kind: "check", text: "IRQ 0 висит в IRR и счётчик только начал круг?", fail: { kind: "alt", text: "Нет — тики верны", label: ".compute", line: 193 } },
+        { kind: "step", text: "Тик наступил, но не сосчитан: +1" },
+        { kind: "step", text: "Пересчитать в микросекунды", label: ".compute", line: 193 },
+        { kind: "ret", text: "EAX = мкс (32 бита, ~71 минута)" },
+      ]
+    },
+    "paging_init": {
+      title: "paging_init — включение страничной организации",
+      file: "kernel/paging.inc.asm",
+      label: "paging_init",
+      line: 60,
+      desc: "Пространство ядра 0..1 ГиБ: физическая память «один в один» (до 768 МиБ), выше — куча ядра.",
+      nodes: [
+        { kind: "check", text: "Памяти больше 768 МиБ?", fail: { kind: "alt", text: "Нет — вся память доступна ядру", label: ".fits", line: 74 } },
+        { kind: "step", text: "pmm_mark_range: память выше 768 МиБ не раздавать" },
+        { kind: "step", text: "Каталог страниц — кадр у PMM, обнулить", label: ".fits", line: 74 },
+        { kind: "step", text: "Докуда отображать: вся память, не меньше 1 МиБ, не больше 768 МиБ", label: ".not_below", line: 97 },
+        { kind: "loop", text: "Страницы с 0x1000: vmm_map_page, физический = виртуальный", label: ".map", line: 111 },
+        { kind: "step", text: "Образ ядра (.text, .rodata) — без PG_WRITE", label: ".flags", line: 119 },
+        { kind: "step", text: "CR3 = каталог", label: ".mapped", line: 123 },
+        { kind: "check", text: "Процессор 486+?", fail: { kind: "alt", text: "386 — бита WP нет", label: ".no_wp", line: 139 } },
+        { kind: "step", text: "CR0.WP: «только чтение» и для кольца 0" },
+        { kind: "step", text: "CR0.PG = 1; JMP — сбросить очередь предвыборки", label: ".no_wp", line: 139 },
+        { kind: "ret", text: "paging_enabled = 1" },
+      ]
+    },
+    "vmm_map_page": {
+      title: "vmm_map_page — отобразить страницу",
+      file: "kernel/paging.inc.asm",
+      label: "vmm_map_page",
+      line: 158,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Адреса кратны 4096?", fail: { kind: "fail", text: "CF = 1", label: ".fail", line: 181 } },
+        { kind: "call", text: "Найти запись таблицы, при необходимости завести таблицу", target: "vmm_make_pte" },
+        { kind: "step", text: "PTE = кадр | флаги | P (XCHG — получить старую запись)" },
+        { kind: "check", text: "Старая запись была действительна?", fail: { kind: "alt", text: "Нет — TLB её не помнит", label: ".done", line: 176 } },
+        { kind: "call", text: "Сбросить TLB", target: "vmm_flush_tlb" },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "vmm_make_pte": {
+      title: "vmm_make_pte — запись таблицы (с созданием)",
+      file: "kernel/paging.inc.asm",
+      label: "vmm_make_pte",
+      line: 295,
+      desc: "",
+      nodes: [
+        { kind: "call", text: "Таблица есть?", target: "vmm_find_pte" },
+        { kind: "check", text: "Нашлась?", fail: { kind: "alt", text: "Да — готово", label: ".done", line: 329 } },
+        { kind: "step", text: "Таблица — новый кадр у PMM, обнулить" },
+        { kind: "step", text: "PDE = таблица | P | W (| U для пространства программ)", label: ".kernel_space", line: 315 },
+        { kind: "call", text: "Теперь найдётся", target: "vmm_find_pte" },
+        { kind: "ret", text: "ESI -> PTE" },
+      ]
+    },
+    "vmm_find_pte": {
+      title: "vmm_find_pte — адрес записи таблицы",
+      file: "kernel/paging.inc.asm",
+      label: "vmm_find_pte",
+      line: 263,
+      desc: "Таблица доступна по физическому адресу: память отображена «один в один».",
+      nodes: [
+        { kind: "step", text: "PDE = каталог[адрес >> 22]", label: "vmm_find_pte", line: 263 },
+        { kind: "check", text: "PDE действительна?", fail: { kind: "fail", text: "CF = 1: таблицы нет", label: ".none", line: 279 } },
+        { kind: "ret", text: "ESI = таблица + ((адрес >> 12) & 3FFh) × 4" },
+      ]
+    },
+    "vmm_flush_tlb": {
+      title: "vmm_flush_tlb — сброс TLB",
+      file: "kernel/paging.inc.asm",
+      label: "vmm_flush_tlb",
+      line: 371,
+      desc: "У 386 нет INVLPG: сбросить можно только весь TLB.",
+      nodes: [
+        { kind: "check", text: "Страницы включены и это текущий каталог?", fail: { kind: "alt", text: "Нет — сбрасывать нечего", label: ".done", line: 381 } },
+        { kind: "step", text: "MOV CR3, CR3 — TLB пуст" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "kheap_init": {
+      title: "kheap_init — пустая куча",
+      file: "kernel/heap.inc.asm",
+      label: "kheap_init",
+      line: 84,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "heap_end = KHEAP_START (0x30000000)", label: "kheap_init", line: 84 },
+        { kind: "call", text: "Отобразить KHEAP_INITIAL (16 КиБ): один свободный блок", target: "kheap_grow" },
+        { kind: "check", text: "Получилось?", label: ".ok", line: 92, fail: { kind: "fail", text: "kpanic «no memory for the kernel heap»" } },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "kmalloc": {
+      title: "kmalloc — выделить блок",
+      file: "kernel/heap.inc.asm",
+      label: "kmalloc",
+      line: 103,
+      desc: "Блок: [размер|занят][сигнатура] данные … [размер|занят]. Корзина k — свободные блоки от 2^k до 2^(k+1)−1 байт.",
+      nodes: [
+        { kind: "check", text: "1 ≤ ECX ≤ 256 МиБ?", fail: { kind: "fail", text: "CF = 1", label: ".fail", line: 172 } },
+        { kind: "step", text: "Размер блока = данные + 12, вверх до 8, не меньше 24" },
+        { kind: "step", text: "BSR: класс размера c", label: ".search", line: 120 },
+        { kind: "loop", text: "Корзина c: первый блок не меньше нужного", label: ".scan", line: 123 },
+        { kind: "check", text: "Есть непустая корзина старше c? (маска & −2\x3C\x3Cc, BSF)", label: ".bigger", line: 130, fail: { kind: "alt", text: "Нет — расти", label: ".grow", line: 141 } },
+        { kind: "call", text: "Отобразить недостающие страницы, искать снова", target: "kheap_grow" },
+        { kind: "step", text: "heap_bin_remove: забрать блок из корзины", label: ".found", line: 146 },
+        { kind: "check", text: "Остаток ≥ 24 байт?", fail: { kind: "alt", text: "Нет — отдать блок целиком", label: ".whole", line: 162 } },
+        { kind: "step", text: "Отрезать: наш блок + свободный остаток в его корзину" },
+        { kind: "ret", text: "EAX = блок + 8 (данные), CF = 0" },
+      ]
+    },
+    "kfree": {
+      title: "kfree — вернуть блок",
+      file: "kernel/heap.inc.asm",
+      label: "kfree",
+      line: 206,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "EAX = 0?", fail: { kind: "alt", text: "kfree(NULL) — ничего не делать", label: ".null", line: 252 } },
+        { kind: "step", text: "kheap_check_ptr: сигнатура, размер, метка в конце", label: "kheap_check_ptr", line: 261 },
+        { kind: "check", text: "Да?", label: ".valid", line: 215, fail: { kind: "fail", text: "kpanic: not a heap block / double free / damaged" } },
+        { kind: "step", text: "Сигнатура = 'FREE' сразу (повторный kfree будет пойман)" },
+        { kind: "check", text: "Следующий блок свободен?", fail: { kind: "alt", text: "Нет", label: ".no_next", line: 235 } },
+        { kind: "step", text: "Влить следующий в наш (убрать его из корзины)" },
+        { kind: "check", text: "Предыдущий свободен? (метка прямо перед блоком)", label: ".no_next", line: 235, fail: { kind: "alt", text: "Нет", label: ".no_prev", line: 246 } },
+        { kind: "step", text: "Влиться в предыдущий" },
+        { kind: "call", text: "Последний блок больше 64 КиБ — страницы обратно в PMM", target: "heap_trim" },
+        { kind: "step", text: "heap_set_free, heap_bin_insert" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "kheap_grow": {
+      title: "kheap_grow — расширить кучу",
+      file: "kernel/heap.inc.asm",
+      label: "kheap_grow",
+      line: 315,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Свободный хвост кучи уже есть — нужно только недостающее", label: "kheap_grow", line: 315 },
+        { kind: "check", text: "Хватит свободных кадров и места в окне?", fail: { kind: "fail", text: "CF = 1, куча не меняется", label: ".fail", line: 384 } },
+        { kind: "loop", text: "pmm_alloc_page + vmm_map_page — следующая страница окна", label: ".page", line: 342 },
+        { kind: "step", text: "Новая область — свободный блок, слить с хвостом, в корзину", label: ".mapped", line: 360 },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "heap_trim": {
+      title: "heap_trim — отдать хвост",
+      file: "kernel/heap.inc.asm",
+      label: "heap_trim",
+      line: 398,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Блок последний и больше 64 КиБ?", fail: { kind: "alt", text: "Нет — ничего", label: ".done", line: 433 } },
+        { kind: "step", text: "Новый конец: блок + 24 байта, вверх до страницы, не меньше 16 КиБ кучи" },
+        { kind: "loop", text: "vmm_unmap_page + pmm_free_page с конца", label: ".unmap", line: 418 },
+        { kind: "ret", text: "EAX = новый размер блока" },
+      ]
+    },
+    "event_wait": {
+      title: "event_wait — ждать события",
+      file: "kernel/event.inc.asm",
+      label: "event_wait",
+      line: 190,
+      desc: "Запрос отправлен, ID события получен; результат принесёт прерывание (event_signal).",
+      nodes: [
+        { kind: "check", text: "Прерывания разрешены?", label: ".if_ok", line: 197, fail: { kind: "fail", text: "kpanic: событие не наступит никогда" } },
+        { kind: "step", text: "Срок в тиках (0 — без срока)" },
+        { kind: "loop", text: "CLI; найти событие по ID (ячейка + поколение)", label: ".loop", line: 216 },
+        { kind: "check", text: "Событие наступило?", fail: { kind: "alt", text: "Нет: sched_sleep(ID, остаток срока) — процессор другим процессам", label: ".sleep", line: 227 } },
+        { kind: "step", text: "Забрать результат, освободить ячейку", label: ".signaled", line: 242 },
+        { kind: "ret", text: "EAX = код, CF = код ≠ 0" },
+      ]
+    },
+    "event_signal": {
+      title: "event_signal — событие произошло",
+      file: "kernel/event.inc.asm",
+      label: "event_signal",
+      line: 120,
+      desc: "Вызывается из обработчика прерывания.",
+      nodes: [
+        { kind: "call", text: "Ячейка по ID: совпадает ли поколение", target: "event_find" },
+        { kind: "check", text: "Событие ждёт сигнала?", fail: { kind: "fail", text: "CF = 1: отменено или уже сигналено", label: ".twice", line: 135 } },
+        { kind: "step", text: "Сначала результат, потом состояние SIGNALED" },
+        { kind: "step", text: "sched_wakeup(ID): разбудить ждущего" },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "event_find": {
+      title: "event_find — ячейка по ID",
+      file: "kernel/event.inc.asm",
+      label: "event_find",
+      line: 97,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Ячейка = ID & 63", label: "event_find", line: 97 },
+        { kind: "check", text: "ID в ячейке совпадает и она занята?", fail: { kind: "fail", text: "CF = 1: устаревший или неверный ID", label: ".bad", line: 108 } },
+        { kind: "ret", text: "EDI -> ячейка" },
+      ]
+    },
+    "ata_init": {
+      title: "ata_init — найти диски",
+      file: "kernel/ata.inc.asm",
+      label: "ata_init",
+      line: 151,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "4 устройства: nIEN = 1, ata_identify", label: ".drive", line: 156 },
+        { kind: "step", text: "irq_set_handler(14, 15), timer_add_hook(ata_tick)" },
+        { kind: "loop", text: "Канал с жёстким диском: nIEN = 0, pic_unmask", label: ".channel", line: 190 },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "ata_identify": {
+      title: "ata_identify — команда IDENTIFY",
+      file: "kernel/ata.inc.asm",
+      label: "ata_identify",
+      line: 219,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Шина не «плавает» (FFh)?", fail: { kind: "fail", text: "Канала нет", label: ".done", line: 346 } },
+        { kind: "step", text: "Выбрать master/slave, 400 нс; команда ECh", label: ".master", line: 235 },
+        { kind: "check", text: "Состояние не 0?", fail: { kind: "fail", text: "Устройства нет", label: ".done", line: 346 } },
+        { kind: "loop", text: "Ждать снятия BSY (до 2 с по тикам)", label: ".busy", line: 262 },
+        { kind: "check", text: "Подпись 14h/EBh в регистрах цилиндра?", label: ".not_busy", line: 270, fail: { kind: "fail", text: "ATAPI (CD-ROM): пока не поддержан", label: ".done", line: 346 } },
+        { kind: "loop", text: "Ждать DRQ", label: ".drq", line: 286 },
+        { kind: "step", text: "REP INSW: 256 слов ответа", label: ".read", line: 296 },
+        { kind: "step", text: "Слово 49 — LBA; 60..61 — размер; 1/3/6 — геометрия; 27..46 — название" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "ata_submit": {
+      title: "ata_read / ata_write — запрос в очередь",
+      file: "kernel/ata.inc.asm",
+      label: "ata_submit",
+      line: 385,
+      desc: "Возвращает номер события сразу; работу делают IRQ 14/15.",
+      nodes: [
+        { kind: "check", text: "Диск есть, 1..256 секторов, не за концом диска?", fail: { kind: "fail", text: "CF = 1: ATA_E_NODRIVE / RANGE", label: ".no_drive", line: 447 } },
+        { kind: "check", text: "Место в очереди и событие есть?", fail: { kind: "fail", text: "CF = 1: ATA_E_BUSY", label: ".busy", line: 443 } },
+        { kind: "step", text: "event_alloc; заполнить запрос в хвосте очереди" },
+        { kind: "check", text: "Драйвер простаивал?", fail: { kind: "alt", text: "Нет — запрос дождётся очереди", label: ".queued", line: 434 } },
+        { kind: "call", text: "Запустить", target: "ata_start" },
+        { kind: "ret", text: "EAX = ID события" },
+      ]
+    },
+    "ata_start": {
+      title: "ata_start — запустить первый запрос",
+      file: "kernel/ata.inc.asm",
+      label: "ata_start",
+      line: 490,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Канал свободен (нет BSY, DRQ)?", fail: { kind: "fail", text: "Нет — попробует сторож", label: ".done", line: 550 } },
+        { kind: "check", text: "Диск понимает LBA?", fail: { kind: "alt", text: "Нет — ata_lba_to_chs", label: ".chs", line: 515 } },
+        { kind: "step", text: "Регистры: устройство, число секторов, адрес; команда 20h/30h", label: ".device", line: 517 },
+        { kind: "step", text: "Срок ответа; фаза RUN" },
+        { kind: "check", text: "Запись?", fail: { kind: "alt", text: "Чтение: дальше — IRQ на каждый сектор", label: ".done", line: 550 } },
+        { kind: "step", text: "ata_write_first: дождаться DRQ, отдать первый сектор (REP OUTSW)" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "ata_irq": {
+      title: "IRQ 14 / 15 — диск готов",
+      file: "kernel/ata.inc.asm",
+      label: "ata_irq",
+      line: 657,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Прочитать состояние (+7): снимает запрос прерывания", label: "ata_irq", line: 657 },
+        { kind: "check", text: "Ждём прерывания от этого канала?", fail: { kind: "fail", text: "ata_unexpected++", label: ".unexpected", line: 728 } },
+        { kind: "check", text: "ERR или DF?", fail: { kind: "fail", text: "ata_complete(ATA_E_DEVICE + регистры)", label: ".error", line: 709 } },
+        { kind: "check", text: "Чтение?", fail: { kind: "alt", text: "Запись или FLUSH", label: ".write", line: 692 } },
+        { kind: "step", text: "REP INSW — сектор в буфер; последний — ata_complete(ATA_OK)", label: ".read", line: 683 },
+        { kind: "step", text: "Сектор записан: ещё есть — REP OUTSW; последний — FLUSH CACHE", label: ".write", line: 692 },
+        { kind: "step", text: "Ответ на FLUSH — ata_complete(ATA_OK)", label: ".flush", line: 700 },
+        { kind: "ret", text: "EOI пошлёт диспетчер" },
+      ]
+    },
+    "ata_complete": {
+      title: "ata_complete — запрос завершён",
+      file: "kernel/ata.inc.asm",
+      label: "ata_complete",
+      line: 752,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "ata_dequeue: event_signal(событие, код), убрать из очереди", label: "ata_complete", line: 752 },
+        { kind: "call", text: "Сразу — следующий запрос", target: "ata_start" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "ata_tick": {
+      title: "ata_tick — сторож на каждом тике",
+      file: "kernel/ata.inc.asm",
+      label: "ata_tick",
+      line: 806,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Есть работа?", fail: { kind: "alt", text: "IDLE — ничего", label: ".done", line: 865 } },
+        { kind: "step", text: "WAIT: ata_start ещё раз; канал занят дольше срока — таймаут", label: ".start", line: 821 },
+        { kind: "check", text: "RUN / WRITE_DRQ: срок истёк?", fail: { kind: "fail", text: "ATA_E_TIMEOUT; SRST; фаза RESET", label: ".timeout", line: 829 } },
+        { kind: "step", text: "RESET: BSY снят (или срок вышел) — WAIT, ata_start", label: ".reset", line: 853 },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "fs_init": {
+      title: "fs_init — смонтировать раздел",
+      file: "kernel/fat.inc.asm",
+      label: "fs_init",
+      line: 143,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Прочитать загрузочный сектор раздела (boot_info.part_lba)", label: "fs_init", line: 143 },
+        { kind: "check", text: "BPB разумен: 512 байт в секторе, кластер — степень двойки…", fail: { kind: "fail", text: "Сообщение, том не смонтирован", label: ".bad", line: 285 } },
+        { kind: "step", text: "FAT, корень, данные: где лежат; кластеров данных", label: ".total", line: 207 },
+        { kind: "check", text: "Кластеров 4085..65524 — FAT16?", fail: { kind: "fail", text: "Не FAT16", label: ".bad", line: 285 } },
+        { kind: "step", text: "Метка и серийный номер тома", label: ".no_label", line: 237 },
+        { kind: "loop", text: "Копия FAT целиком — в кучу (цепочки потом без диска)", label: ".fat_chunk", line: 260 },
+        { kind: "ret", text: "fs_mounted = 1" },
+      ]
+    },
+    "fs_open": {
+      title: "fs_open — открыть по пути",
+      file: "kernel/fat.inc.asm",
+      label: "fs_open",
+      line: 942,
+      desc: "FILE_ID = (поколение \x3C\x3C 5) | ячейка. Имена — без учёта регистра, длинные и короткие.",
+      nodes: [
+        { kind: "check", text: "Путь от корня (или база = 0)?", fail: { kind: "alt", text: "Нет — fs_reopen: копия каталога-основы", label: ".walk", line: 963 } },
+        { kind: "call", text: "Начать с корня", target: "fs_open_root" },
+        { kind: "loop", text: "Следующий компонент пути; «.» — пропустить, «..» в корне — пропустить", label: ".component", line: 965 },
+        { kind: "check", text: "Текущий — каталог?", label: ".lookup", line: 997, fail: { kind: "fail", text: "FS_E_NOTDIR", label: ".notdir", line: 1024 } },
+        { kind: "call", text: "Найти имя: курсор на элемент", target: "fs_dir_find_h" },
+        { kind: "check", text: "Нашли?", fail: { kind: "fail", text: "FS_E_NOTFOUND", label: ".notfound", line: 1027 } },
+        { kind: "call", text: "Открыть элемент; родителя закрыть", target: "fs_open_at" },
+        { kind: "step", text: "Путь кончился", label: ".done", line: 1015 },
+        { kind: "ret", text: "EAX = FILE_ID" },
+      ]
+    },
+    "fs_open_root": {
+      title: "fs_open_root — корень",
+      file: "kernel/fat.inc.asm",
+      label: "fs_open_root",
+      line: 1062,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "fs_alloc: дескриптор в куче, ячейка, поколение", label: "fs_open_root", line: 1062 },
+        { kind: "call", text: "Прочитать каталог, построить указатель", target: "fs_build_index" },
+        { kind: "ret", text: "EAX = FILE_ID" },
+      ]
+    },
+    "fs_open_at": {
+      title: "fs_open_at — элемент под курсором",
+      file: "kernel/fat.inc.asm",
+      label: "fs_open_at",
+      line: 1144,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Курсор внутри каталога?", fail: { kind: "fail", text: "FS_E_EMPTY", label: ".empty", line: 1179 } },
+        { kind: "call", text: "Новый дескриптор: поля записи, имена", target: "fs_fill" },
+        { kind: "check", text: "Это каталог?", fail: { kind: "alt", text: "Файл: позиция 0", label: ".opened", line: 1168 } },
+        { kind: "call", text: "Указатель нового каталога", target: "fs_build_index" },
+        { kind: "ret", text: "EAX = FILE_ID" },
+      ]
+    },
+    "fs_build_index": {
+      title: "fs_build_index — указатель каталога",
+      file: "kernel/fat.inc.asm",
+      label: "fs_build_index",
+      line: 613,
+      desc: "Видимые элементы: файлы, подкаталоги и «..». Элемент — номер короткой записи и первой записи длинного имени.",
+      nodes: [
+        { kind: "step", text: "Записей не больше, чем вмещают корень или цепочка кластеров", label: "fs_build_index", line: 613 },
+        { kind: "loop", text: "fs_raw: очередная 32-байтная запись", label: ".entry", line: 645 },
+        { kind: "check", text: "00h — конец каталога?", fail: { kind: "fail", text: "Дальше записей нет", label: ".done", line: 680 } },
+        { kind: "step", text: "E5h — удалена; 0Fh — длинное имя (запомнить начало); метка тома и «.» — пропустить" },
+        { kind: "step", text: "Короткая запись: элемент в указатель", label: ".visible", line: 670 },
+        { kind: "ret", text: "count, курсор = 0" },
+      ]
+    },
+    "fs_fill": {
+      title: "fs_fill — сведения об элементе",
+      file: "kernel/fat.inc.asm",
+      label: "fs_fill",
+      line: 703,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Короткая запись: атрибуты, даты, кластер, размер", label: "fs_fill", line: 703 },
+        { kind: "step", text: "fs_format_short: «NAME.EXT» и имя с флагами строчных букв", label: ".size", line: 740 },
+        { kind: "step", text: "Контрольная сумма короткого имени" },
+        { kind: "call", text: "Есть длинное имя — собрать", target: "fs_read_lfn" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "fs_read_lfn": {
+      title: "fs_read_lfn — длинное имя",
+      file: "kernel/fat.inc.asm",
+      label: "fs_read_lfn",
+      line: 780,
+      desc: "Части лежат в обратном порядке, по 13 символов UCS-2; старше FFh — '?'.",
+      nodes: [
+        { kind: "loop", text: "Запись j: атрибут 0Fh, сумма = короткой, номер = n − j", label: ".part", line: 800 },
+        { kind: "check", text: "Всё сходится?", fail: { kind: "fail", text: "Имя остаётся коротким", label: ".bad", line: 847 } },
+        { kind: "loop", text: "13 символов части — на место (номер − 1) × 13", label: ".char", line: 821 },
+        { kind: "step", text: "Имя цело — в дескриптор" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "fs_read": {
+      title: "fs_read — чтение файла",
+      file: "kernel/fat.inc.asm",
+      label: "fs_read",
+      line: 1518,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Это файл?", fail: { kind: "fail", text: "FS_E_ISDIR", label: ".isdir", line: 1623 } },
+        { kind: "step", text: "Не дальше конца файла", label: ".count", line: 1534 },
+        { kind: "loop", text: "Кластер под позицией: fs_seek_cluster", label: ".chunk", line: 1536 },
+        { kind: "check", text: "Позиция на границе сектора и нужен целый сектор?", fail: { kind: "alt", text: "Часть сектора: через буфер дескриптора", label: ".partial", line: 1581 } },
+        { kind: "step", text: "Целые секторы до конца кластера — ata_read_sync прямо в буфер" },
+        { kind: "step", text: "Сдвинуть позицию", label: ".advance", line: 1599 },
+        { kind: "ret", text: "EAX = прочитано" },
+      ]
+    },
+    "fs_seek_cluster": {
+      title: "fs_seek_cluster — кластер N цепочки",
+      file: "kernel/fat.inc.asm",
+      label: "fs_seek_cluster",
+      line: 563,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Запомненный кластер не дальше нужного?", fail: { kind: "alt", text: "Нет — от первого", label: ".from_first", line: 571 } },
+        { kind: "loop", text: "fat_next по копии FAT до нужного номера", label: ".step", line: 580 },
+        { kind: "check", text: "Цепочка не кончилась раньше?", fail: { kind: "fail", text: "FS_E_RANGE / FS_E_CORRUPT", label: ".short", line: 594 } },
+        { kind: "ret", text: "EAX = кластер" },
+      ]
+    },
+    "fs_dir_find_h": {
+      title: "fs_dir_find — найти имя",
+      file: "kernel/fat.inc.asm",
+      label: "fs_dir_find_h",
+      line: 1434,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "fs_fill каждого элемента", label: ".next", line: 1437 },
+        { kind: "check", text: "Совпадает длинное или короткое имя (без регистра)?", fail: { kind: "alt", text: "Нет — дальше", label: ".skip", line: 1451 } },
+        { kind: "step", text: "Курсор на найденном", label: ".found", line: 1454 },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fs_write": {
+      title: "fs_write — запись в файл",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_write",
+      line: 1477,
+      desc: "Каждая операция доводится до диска: данные, FAT (обе копии), запись каталога.",
+      nodes: [
+        { kind: "check", text: "Файл, не «только чтение»?", fail: { kind: "fail", text: "FS_E_ISDIR / FS_E_DENIED", label: ".denied", line: 1637 } },
+        { kind: "loop", text: "Кластер под позицией", label: ".chunk", line: 1493 },
+        { kind: "check", text: "Кластер есть?", fail: { kind: "alt", text: "Нет — fat_alloc и связать с концом цепочки", label: ".first_cluster", line: 1520 } },
+        { kind: "check", text: "Граница сектора и нужен целый сектор?", label: ".have_cluster", line: 1526, fail: { kind: "alt", text: "Часть: прочитать сектор, изменить, отметить", label: ".partial", line: 1568 } },
+        { kind: "step", text: "Целые секторы до конца кластера — прямо из буфера вызывающего" },
+        { kind: "step", text: "Позиция дальше; за концом — файл вырос", label: ".advance", line: 1589 },
+        { kind: "call", text: ".commit: буфер, FAT, затем fs_update_entry (размер, кластер, дата)", target: "fat_flush" },
+        { kind: "ret", text: "EAX = записано (меньше — диск заполнился)" },
+      ]
+    },
+    "fat_alloc": {
+      title: "fat_alloc — свободный кластер",
+      file: "kernel/fatw.inc.asm",
+      label: "fat_alloc",
+      line: 191,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "От подсказки: за последним выделенным", label: "fat_alloc", line: 191 },
+        { kind: "loop", text: "REPNE SCASW с AX = 0: свободный элемент FAT", label: ".scan", line: 232 },
+        { kind: "check", text: "Нашёлся?", fail: { kind: "fail", text: "Нет — с начала таблицы; и там нет — FS_E_DISKFULL", label: ".found", line: 220 } },
+        { kind: "step", text: "fat_set(кластер, FFFFh); подсказка дальше", label: ".found", line: 220 },
+        { kind: "ret", text: "EAX = кластер" },
+      ]
+    },
+    "fat_flush": {
+      title: "fat_flush — FAT на диск",
+      file: "kernel/fatw.inc.asm",
+      label: "fat_flush",
+      line: 133,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Изменённые секторы FAT (битовая карта fs_fat_dirty)", label: ".scan", line: 136 },
+        { kind: "step", text: "Подряд идущие — одним запросом", label: ".run", line: 143 },
+        { kind: "loop", text: "В каждую копию FAT", label: ".copy", line: 161 },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fs_create": {
+      title: "fs_create — новый файл",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_create",
+      line: 1157,
+      desc: "",
+      nodes: [
+        { kind: "call", text: "Каталог-родитель и последний компонент пути", target: "fs_open_parent" },
+        { kind: "call", text: "Запись в родителе (без кластеров, размер 0)", target: "fs_new_entry" },
+        { kind: "call", text: "Открыть созданный файл", target: "fs_open_at" },
+        { kind: "ret", text: "EAX = FILE_ID" },
+      ]
+    },
+    "fs_open_parent": {
+      title: "fs_open_parent — родитель по пути",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_open_parent",
+      line: 1032,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Найти последний разделитель", label: ".scan", line: 1040 },
+        { kind: "check", text: "Путь не пуст и не кончается разделителем?", fail: { kind: "fail", text: "FS_E_BADNAME", label: ".badname", line: 1111 } },
+        { kind: "step", text: "Часть до разделителя — fs_open; разделителя нет — основа", label: ".prefix", line: 1072 },
+        { kind: "ret", text: "EAX = родитель, ESI -> имя" },
+      ]
+    },
+    "fs_new_entry": {
+      title: "fs_new_entry — запись нового элемента",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_new_entry",
+      line: 1123,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Такого имени ещё нет?", fail: { kind: "fail", text: "FS_E_EXISTS", label: ".exists", line: 1144 } },
+        { kind: "call", text: "Короткое имя, флаги регистра, длинное имя", target: "fs_make_names" },
+        { kind: "call", text: "Место под записи подряд (подкаталог может вырасти)", target: "fs_find_free" },
+        { kind: "call", text: "Записи длинного имени, затем короткая", target: "fs_put_entry" },
+        { kind: "step", text: "fs_refresh_dirs: открытые копии каталога видят новое" },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fs_make_names": {
+      title: "fs_make_names — имена",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_make_names",
+      line: 335,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Символы: не \\ / : * ? \" \x3C > |, длина 1..255", label: ".check", line: 339 },
+        { kind: "step", text: "Нет точки или пробела в конце", label: ".checked", line: 357 },
+        { kind: "check", text: "Годится как 8.3 (заглавными или строчными)?", fail: { kind: "alt", text: "Да — только короткая запись", label: ".done", line: 386 } },
+        { kind: "step", text: "Иначе: записей длинного имени = ⌈длина / 13⌉" },
+        { kind: "step", text: "fs_make_basis: ОСНОВА (6) и РАСШИРЕНИЕ (3)" },
+        { kind: "step", text: "fs_unique_tail: ОСНОВА~N, первое свободное N" },
+        { kind: "ret", text: "fs_new_*" },
+      ]
+    },
+    "fs_find_free": {
+      title: "fs_find_free — место в каталоге",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_find_free",
+      line: 672,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Запись свободна (00h или E5h)? — участок растёт", label: ".entry", line: 680 },
+        { kind: "check", text: "Каталог кончился?", fail: { kind: "alt", text: "Нет", label: ".have", line: 691 } },
+        { kind: "check", text: "Это корень?", fail: { kind: "fail", text: "FS_E_DIRFULL", label: ".dirfull", line: 716 } },
+        { kind: "call", text: "Подкаталог: обнулённый кластер в цепочку", target: "fs_grow_dir" },
+        { kind: "step", text: "Участок нужной длины", label: ".found", line: 706 },
+        { kind: "ret", text: "EAX = первая запись" },
+      ]
+    },
+    "fs_grow_dir": {
+      title: "fs_grow_dir — каталог растёт",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_grow_dir",
+      line: 729,
+      desc: "",
+      nodes: [
+        { kind: "call", text: "Новый кластер", target: "fat_alloc" },
+        { kind: "step", text: "fs_zero_cluster: обнулить на диске (иначе мусор — «записи»)" },
+        { kind: "loop", text: "Последний кластер цепочки", label: ".walk", line: 739 },
+        { kind: "call", text: "Связать и записать FAT", target: "fat_flush" },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fs_put_entry": {
+      title: "fs_put_entry — записать элемент",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_put_entry",
+      line: 770,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Записи длинного имени: номер части, сумма, 13 символов UCS-2", label: ".lfn", line: 777 },
+        { kind: "step", text: "Короткая запись: имя, атрибуты, даты RTC, кластер, размер", label: ".short", line: 819 },
+        { kind: "step", text: "fs_buf_flush — сектор(ы) каталога на диск" },
+        { kind: "ret", text: "EAX = номер короткой записи" },
+      ]
+    },
+    "fs_mkdir": {
+      title: "fs_mkdir — новый каталог",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_mkdir",
+      line: 1200,
+      desc: "Сначала кластер и FAT, потом запись в родителе: сбой оставит потерянный кластер, а не битую запись.",
+      nodes: [
+        { kind: "call", text: "Родитель и имя", target: "fs_open_parent" },
+        { kind: "call", text: "Кластер каталога", target: "fat_alloc" },
+        { kind: "loop", text: "Записи «.» (он сам) и «..» (родитель)", label: ".dots", line: 1222 },
+        { kind: "call", text: "Кластер на диск, FAT на диск", target: "fat_flush" },
+        { kind: "call", text: "Запись в родителе", target: "fs_new_entry" },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fs_remove": {
+      title: "fs_remove — удалить",
+      file: "kernel/fatw.inc.asm",
+      label: "fs_remove",
+      line: 1330,
+      desc: "Сначала записи каталога (E5h), потом FAT: сбой оставит потерянные кластеры, а не запись на свободные.",
+      nodes: [
+        { kind: "call", text: "Родитель и имя", target: "fs_open_parent" },
+        { kind: "check", text: "Не «.» и не «..»?", label: ".find", line: 1342, fail: { kind: "fail", text: "FS_E_DENIED", label: ".denied", line: 1401 } },
+        { kind: "check", text: "Найден, не «только чтение», не открыт?", fail: { kind: "fail", text: "FS_E_NOTFOUND / DENIED / BUSY", label: ".busy", line: 1404 } },
+        { kind: "check", text: "Каталог пуст (только «..»)?", fail: { kind: "fail", text: "FS_E_NOTEMPTY", label: ".notempty", line: 1407 } },
+        { kind: "loop", text: "Короткая запись и записи длинного имени — E5h", label: ".mark", line: 1375 },
+        { kind: "call", text: "Освободить цепочку, FAT на диск", target: "fat_flush" },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "fs_check": {
+      title: "fs_check — проверка тома",
+      file: "kernel/fsck.inc.asm",
+      label: "fs_check",
+      line: 32,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Битовая карта кластеров: кому принадлежат", label: "fs_check", line: 32 },
+        { kind: "call", text: "Обойти дерево от корня", target: "fsck_dir" },
+        { kind: "loop", text: "Занят в FAT, но ничей — потерянный (fix — освободить)", label: ".lost", line: 61 },
+        { kind: "loop", text: "Каждая копия FAT на диске == копии в памяти", label: ".copy", line: 95 },
+        { kind: "ret", text: "CF = 1 — есть ошибки" },
+      ]
+    },
+    "fsck_dir": {
+      title: "fsck_dir — каталог рекурсивно",
+      file: "kernel/fsck.inc.asm",
+      label: "fsck_dir",
+      line: 147,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Каждый элемент: fs_dir_info", label: ".entry", line: 157 },
+        { kind: "step", text: "«..» — на родителя?", label: ".not_parent", line: 181 },
+        { kind: "step", text: "Файл: длина цепочки = ⌈размер / кластер⌉" },
+        { kind: "step", text: "Подкаталог: цепочка не пуста", label: ".dir", line: 200 },
+        { kind: "call", text: "Внутрь (глубина до 16)", target: "fsck_dir" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "monitor": {
+      title: "monitor — монитор ядра",
+      file: "kernel/monitor.inc.asm",
+      label: "monitor",
+      line: 31,
+      desc: "Постоянный инструмент самодиагностики ядра (doc/monitor.md). Команды — таблица monitor_commands: имя, подпрограмма, описание.",
+      nodes: [
+        { kind: "step", text: "kbd_idle_hook = status_update (часы и переключатели в углу экрана)", label: "monitor", line: 31 },
+        { kind: "step", text: "Приглашение «> »", label: ".loop", line: 35 },
+        { kind: "call", text: "Прочитать строку", target: "kbd_readline" },
+        { kind: "step", text: "Пропустить пробелы; пустая строка — снова" },
+        { kind: "loop", text: "Искать первое слово в таблице команд (match_word)", label: ".find", line: 53 },
+        { kind: "check", text: "Команда найдена?", fail: { kind: "fail", text: "«Unknown command»", label: ".unknown", line: 75 } },
+        { kind: "step", text: "Взять fs_lock (кроме run), вызвать подпрограмму команды (ESI → аргументы), отпустить", label: ".found", line: 61 },
+        { kind: "call", text: "run — запустить программу", target: "cmd_run" },
+        { kind: "call", text: "Например, memtest", target: "cmd_memtest" },
+        { kind: "call", text: "или membench", target: "cmd_membench" },
+        { kind: "call", text: "или vm", target: "cmd_vm" },
+        { kind: "call", text: "или heaptest", target: "cmd_heaptest" },
+        { kind: "call", text: "или sector", target: "cmd_sector" },
+        { kind: "call", text: "или walk", target: "cmd_walk" },
+        { kind: "call", text: "или cp", target: "cmd_cp" },
+      ]
+    },
+    "cmd_cp": {
+      title: "cp — копировать файл",
+      file: "kernel/fscmd.inc.asm",
+      label: "cmd_cp",
+      line: 749,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Два пути (можно в кавычках)", label: "cmd_cp", line: 749 },
+        { kind: "step", text: "Куда: открыть или создать; fs_truncate", label: ".dst_open", line: 771 },
+        { kind: "loop", text: "fs_read 8 КиБ — fs_write", label: ".chunk", line: 782 },
+        { kind: "ret", text: "Сколько байт и за сколько мс" },
+      ]
+    },
+    "cmd_walk": {
+      title: "walk — ходить по каталогу",
+      file: "kernel/fscmd.inc.asm",
+      label: "cmd_walk",
+      line: 464,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Открыть каталог (путь или текущий)", label: ".start", line: 472 },
+        { kind: "step", text: "fs_dir_info под курсором — строка элемента", label: ".show", line: 474 },
+        { kind: "loop", text: "Клавиша: ↓/↑ — fs_dir_next / fs_dir_prev, Home/End — fs_dir_seek", label: ".key", line: 488 },
+        { kind: "step", text: "Backspace — fs_dir_find(«..»), затем как Enter", label: ".up", line: 541 },
+        { kind: "call", text: "Enter: каталог — войти (старый закрыть), файл — показать stat", target: "fs_open_at" },
+        { kind: "step", text: "Esc — закрыть каталог", label: ".close", line: 570 },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "cmd_sector": {
+      title: "sector — чтение сектора по шагам",
+      file: "kernel/disktest.inc.asm",
+      label: "cmd_sector",
+      line: 109,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "kmalloc(512) — буфер", label: ".offset_ok", line: 120 },
+        { kind: "call", text: "ata_read: запрос в очередь, ID события", target: "ata_submit" },
+        { kind: "call", text: "Ждать события", target: "event_wait" },
+        { kind: "step", text: "Время ответа; dump_256 — половина сектора" },
+        { kind: "ret", text: "kfree(буфер)" },
+      ]
+    },
+    "cmd_heaptest": {
+      title: "heaptest — нагрузка на кучу",
+      file: "kernel/heaptest.inc.asm",
+      label: "cmd_heaptest",
+      line: 162,
+      desc: "",
+      nodes: [
+        { kind: "call", text: "N случайных kmalloc/kfree на 64 ячейках", target: "heap_stress" },
+        { kind: "ret", text: "Время, счётчики, проверка кучи, возврат страниц" },
+      ]
+    },
+    "heap_stress": {
+      title: "heap_stress — случайные kmalloc/kfree",
+      file: "kernel/heaptest.inc.asm",
+      label: "heap_stress",
+      line: 29,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Случайная ячейка: пуста — kmalloc и заполнить байтом, занята — проверить и kfree", label: ".op", line: 45 },
+        { kind: "step", text: "Каждые 256 операций — kheap_check", label: ".after", line: 85 },
+        { kind: "loop", text: "Освободить оставшиеся блоки", label: ".free_all", line: 97 },
+        { kind: "ret", text: "CF = 0 — всё сошлось" },
+      ]
+    },
+    "cmd_vm": {
+      title: "vm — отображения каталога ядра",
+      file: "kernel/monitor.inc.asm",
+      label: "cmd_vm",
+      line: 432,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Сколько таблиц страниц", label: ".count", line: 436 },
+        { kind: "loop", text: "Каждая запись каталога; нет таблицы — закрыть участок", label: ".dir", line: 451 },
+        { kind: "loop", text: "Каждая PTE: vm_add_page продолжает или начинает участок", label: ".page", line: 457 },
+        { kind: "step", text: "vm_flush_run: строка «виртуальные — физические — права — размер»" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "cmd_memtest": {
+      title: "memtest — проверка свободной памяти",
+      file: "kernel/monitor.inc.asm",
+      label: "cmd_memtest",
+      line: 324,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "pmm_alloc_page до отказа; страницы — в список через первое слово", label: ".grab", line: 334 },
+        { kind: "call", text: "Проход 1: в каждое слово — его адрес; затем проверка", target: "memtest_pass" },
+        { kind: "call", text: "Проход 2: инверсия адреса; затем проверка", target: "memtest_pass" },
+        { kind: "loop", text: "Вернуть все страницы по списку", label: ".release", line: 351 },
+        { kind: "ret", text: "Время, число ошибок, сверка счётчика свободных" },
+      ]
+    },
+    "memtest_pass": {
+      title: "memtest_pass — запись и проверка",
+      file: "kernel/monitor.inc.asm",
+      label: "memtest_pass",
+      line: 381,
+      desc: "",
+      nodes: [
+        { kind: "loop", text: "Записать образец во все страницы (кроме слова-ссылки)", label: ".write_page", line: 384 },
+        { kind: "loop", text: "Прочитать и сравнить; ошибки — memtest_report", label: ".verify_page", line: 398 },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "cmd_membench": {
+      title: "membench — сравнение способов поиска",
+      file: "kernel/membench.inc.asm",
+      label: "cmd_membench",
+      line: 218,
+      desc: "K выделений одним и тем же способом из одного и того же состояния карты.",
+      nodes: [
+        { kind: "step", text: "Выделить страницы под снимок карты", label: "cmd_membench", line: 218 },
+        { kind: "step", text: "bench_save: снимок карты, счётчика и подсказки", label: ".have_buffer", line: 229 },
+        { kind: "loop", text: "Для каждого способа: bench_restore, bench_run (K выделений, timer_get_us)", label: ".method", line: 248 },
+        { kind: "step", text: "Сравнить сумму адресов с первым способом" },
+        { kind: "step", text: "bench_cleanup: вернуть карту, освободить снимок", label: ".finish", line: 292 },
+        { kind: "ret", text: "Таблица: время, нс на страницу, ускорение" },
+      ]
+    },
+    "sched_init": {
+      title: "sched_init — процесс 0 и планировщик",
+      file: "kernel/sched.inc.asm",
+      label: "sched_init",
+      line: 88,
+      desc: "Процесс 0 — само ядро: монитор и самопроверка, кольцо 0, каталог ядра, стек kernel_stack.",
+      nodes: [
+        { kind: "step", text: "proc0: pid 0, RUNNING, каталог ядра, дескрипторы 0..2 — клавиатура и консоль", label: "sched_init", line: 88 },
+        { kind: "step", text: "procs[0] = cur_proc = proc0; next_pid = 1" },
+        { kind: "step", text: "timer_add_hook(sched_tick)" },
+        { kind: "step", text: "CR0.EM = 1: команды FPU — #NM (состояние FPU не сохраняется)" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "schedule": {
+      title: "schedule — отдать процессор",
+      file: "kernel/sched.inc.asm",
+      label: "schedule",
+      line: 126,
+      desc: "Круговой обход таблицы: следующий готовый после текущего, сам текущий — последним.",
+      nodes: [
+        { kind: "step", text: "PUSHFD, CLI; sched_reap: убрать зомби без родителя", label: "schedule", line: 126 },
+        { kind: "check", text: "Текущий ещё RUNNING?", fail: { kind: "alt", text: "Спит или завершился — остаётся как есть", label: ".pick", line: 139 } },
+        { kind: "step", text: "Текущий → READY" },
+        { kind: "loop", text: "Следующий слот по кругу: READY?", label: ".next", line: 143 },
+        { kind: "check", text: "Готовый нашёлся?", fail: { kind: "alt", text: "Никого: STI; HLT до прерывания; снова искать" } },
+        { kind: "step", text: "Выбранный → RUNNING, квант 5 тиков", label: ".found", line: 161 },
+        { kind: "check", text: "Это другой процесс?", fail: { kind: "alt", text: "Тот же — продолжаем", label: ".same", line: 172 } },
+        { kind: "call", text: "Переключиться", target: "sched_switch" },
+        { kind: "step", text: "(вернулись — нас снова выбрали) sched_reap" },
+        { kind: "ret", text: "POPFD — IF как был" },
+      ]
+    },
+    "sched_switch": {
+      title: "sched_switch — программное переключение",
+      file: "kernel/sched.inc.asm",
+      label: "sched_switch",
+      line: 184,
+      desc: "Аппаратное переключение задач не используется. Всё состояние кольца 3 — в кадре прерывания на стеке ядра процесса.",
+      nodes: [
+        { kind: "step", text: "PUSH EBP, EBX, ESI, EDI; сохранить ESP в старом proc", label: "sched_switch", line: 184 },
+        { kind: "step", text: "cur_proc = новый" },
+        { kind: "check", text: "Каталог другой?", fail: { kind: "alt", text: "Не трогать CR3 (TLB не сбрасывается)", label: ".same_dir", line: 196 } },
+        { kind: "step", text: "CR3 = каталог нового процесса" },
+        { kind: "step", text: "TSS.ESP0 = вершина стека ядра нового", label: ".same_dir", line: 196 },
+        { kind: "step", text: "ESP = сохранённый ESP нового; POP EDI, ESI, EBX, EBP" },
+        { kind: "ret", text: "RET — туда, где новый когда-то вызвал sched_switch (новый — в proc_first_run)" },
+      ]
+    },
+    "sched_sleep": {
+      title: "sched_sleep — уснуть на канале",
+      file: "kernel/sched.inc.asm",
+      label: "sched_sleep",
+      line: 213,
+      desc: "Канал — любое число: ID события, адрес буфера клавиатуры, адрес процесса, адрес блокировки.",
+      nodes: [
+        { kind: "step", text: "CLI; запомнить канал и срок (тик пробуждения)", label: "sched_sleep", line: 213 },
+        { kind: "step", text: "Состояние BLOCKED", label: ".no_timeout", line: 228 },
+        { kind: "call", text: "Отдать процессор", target: "schedule" },
+        { kind: "ret", text: "EAX = WAKE_SIGNAL или WAKE_TIMEOUT" },
+      ]
+    },
+    "sched_wakeup": {
+      title: "sched_wakeup — разбудить канал",
+      file: "kernel/sched.inc.asm",
+      label: "sched_wakeup",
+      line: 241,
+      desc: "Можно из обработчика прерывания.",
+      nodes: [
+        { kind: "loop", text: "Все процессы: BLOCKED на этом канале?", label: ".next", line: 247 },
+        { kind: "step", text: "→ READY, WAKE_SIGNAL; need_resched = 1" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "sched_tick": {
+      title: "sched_tick — тик таймера (IRQ 0)",
+      file: "kernel/sched.inc.asm",
+      label: "sched_tick",
+      line: 272,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Процессор занят (текущий RUNNING)?", label: "sched_tick", line: 272, fail: { kind: "alt", text: "sched_idle_ticks++", label: ".idle", line: 281 } },
+        { kind: "step", text: "ticks++ процессу; квант−−; кончился — need_resched = 1" },
+        { kind: "loop", text: "Спящие со сроком: срок вышел?", label: ".next", line: 285 },
+        { kind: "step", text: "→ READY, WAKE_TIMEOUT; need_resched = 1" },
+        { kind: "ret", text: "возврат (переключение — при возврате процесса в кольцо 3)" },
+      ]
+    },
+    "sched_user_return": {
+      title: "sched_user_return — точка вытеснения",
+      file: "kernel/sched.inc.asm",
+      label: "sched_user_return",
+      line: 312,
+      desc: "Ядро не вытесняемое: процесс меняется только здесь (на пути в кольцо 3) или когда сам засыпает.",
+      nodes: [
+        { kind: "check", text: "Процесс не убит?", label: "sched_user_return", line: 312, fail: { kind: "fail", text: "proc_exit(−1)" } },
+        { kind: "check", text: "need_resched = 0?", label: ".resched", line: 318, fail: { kind: "alt", text: "schedule, потом проверить снова" } },
+        { kind: "ret", text: "возврат к IRETD" },
+      ]
+    },
+    "proc_spawn": {
+      title: "proc_spawn — создать процесс",
+      file: "kernel/sched.inc.asm",
+      label: "proc_spawn",
+      line: 352,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "prog_find: программа по имени (kernel/progs.inc.asm)", label: "proc_spawn", line: 352 },
+        { kind: "check", text: "Найдена?", fail: { kind: "fail", text: "E_NOPROC", label: ".noproc", line: 488 } },
+        { kind: "loop", text: "Свободный слот в таблице procs (1..31)", label: ".slot", line: 361 },
+        { kind: "step", text: "proc — kzalloc", label: ".have_slot", line: 368 },
+        { kind: "step", text: "Каталог: записи 0..255 (ядро) — копия каталога ядра, 256..1023 — пусто" },
+        { kind: "loop", text: "Образ — постранично в новые кадры с USER_BASE (U/S, R/W)", label: ".image", line: 393 },
+        { kind: "step", text: "brk = конец образа; страница стека под USER_STACK_TOP" },
+        { kind: "step", text: "Стек ядра: 2 страницы подряд (pmm_alloc_pages)" },
+        { kind: "step", text: "На нём кадр прерывания: EIP = USER_BASE, CS = 1Bh, EFLAGS = IF, ESP = USER_STACK_TOP, SS = DS = 23h" },
+        { kind: "step", text: "Под ним кадр sched_switch: 4 нуля и адрес proc_first_run" },
+        { kind: "step", text: "Дескрипторы 0..2, имя, родитель; pid; READY; в таблицу" },
+        { kind: "ret", text: "EAX = pid" },
+      ]
+    },
+    "proc_exit": {
+      title: "proc_exit — завершить текущий процесс",
+      file: "kernel/sched.inc.asm",
+      label: "proc_exit",
+      line: 647,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "exit_code; STI", label: "proc_exit", line: 647 },
+        { kind: "loop", text: "fs_lock: закрыть открытые файлы", label: ".fd", line: 657 },
+        { kind: "step", text: "proc_free_user: кадры и таблицы программы — в PMM" },
+        { kind: "loop", text: "Потомки — сироты: родитель 0, autoreap", label: ".child", line: 673 },
+        { kind: "step", text: "Был на переднем плане — клавиатура монитору" },
+        { kind: "step", text: "Фоновый (autoreap) — сообщить код возврата" },
+        { kind: "step", text: "ZOMBIE; sched_wakeup(адрес proc) — будит родителя", label: ".zombie", line: 697 },
+        { kind: "call", text: "Навсегда", target: "schedule" },
+      ]
+    },
+    "proc_wait": {
+      title: "proc_wait — дождаться потомка",
+      file: "kernel/sched.inc.asm",
+      label: "proc_wait",
+      line: 710,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Процесс есть?", label: "proc_wait", line: 710, fail: { kind: "fail", text: "E_NOPROC", label: ".noproc", line: 746 } },
+        { kind: "check", text: "Он наш потомок?", fail: { kind: "fail", text: "E_NOTCHILD", label: ".notchild", line: 743 } },
+        { kind: "loop", text: "CLI; уже ZOMBIE?", label: ".check", line: 720 },
+        { kind: "check", text: "Нас не убивают?", fail: { kind: "fail", text: "E_INTR", label: ".intr", line: 739 } },
+        { kind: "step", text: "sched_sleep(адрес потомка)" },
+        { kind: "step", text: "Забрать код; proc_free: каталог, стек ядра, proc", label: ".zombie", line: 730 },
+        { kind: "ret", text: "EAX = код возврата" },
+      ]
+    },
+    "proc_kill": {
+      title: "proc_kill — убить процесс",
+      file: "kernel/sched.inc.asm",
+      label: "proc_kill",
+      line: 761,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Не процесс 0?", label: "proc_kill", line: 761, fail: { kind: "fail", text: "E_DENIED", label: ".denied", line: 782 } },
+        { kind: "step", text: "killed = 1" },
+        { kind: "check", text: "Спит?", fail: { kind: "alt", text: "Завершится сам на пути в кольцо 3", label: ".done", line: 777 } },
+        { kind: "step", text: "Разбудить: → READY" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "page_fault": {
+      title: "page_fault — обработчик #PF",
+      file: "kernel/sched.inc.asm",
+      label: "page_fault",
+      line: 863,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Адрес в пространстве ядра (\x3C 1 ГиБ)?", label: "page_fault", line: 863, fail: { kind: "alt", text: "Пространство программы — ниже", label: ".user_space", line: 881 } },
+        { kind: "check", text: "В каталоге процесса записи нет, а в каталоге ядра есть?", fail: { kind: "fail", text: "Настоящая ошибка", label: ".fatal", line: 888 } },
+        { kind: "step", text: "Скопировать запись каталога ядра (куча выросла после создания процесса)" },
+        { kind: "ret", text: "Повторить команду" },
+        { kind: "check", text: "Страницы нет и адрес в области стека (1 МиБ под USER_STACK_TOP)?", label: ".user_space", line: 881, fail: { kind: "fail", text: "Настоящая ошибка", label: ".fatal", line: 888 } },
+        { kind: "step", text: "user_grow_stack: обнулённая страница" },
+        { kind: "ret", text: "Повторить команду" },
+        { kind: "check", text: "Ошибка в кольце 3?", label: ".fatal", line: 888, fail: { kind: "alt", text: "int_panic — ошибка ядра" } },
+        { kind: "call", text: "Завершить программу", target: "proc_fault" },
+      ]
+    },
+    "proc_fault": {
+      title: "proc_fault — исключение в программе",
+      file: "kernel/sched.inc.asm",
+      label: "proc_fault",
+      line: 836,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "«[pid имя] killed: #XX at EIP …, address …»", label: "proc_fault", line: 836 },
+        { kind: "step", text: "Код возврата 80h + вектор" },
+        { kind: "next", text: "proc_exit", target: "proc_exit" },
+      ]
+    },
+    "fs_lock_acquire": {
+      title: "fs_lock — блокировка файловой системы",
+      file: "kernel/sched.inc.asm",
+      label: "fs_lock_acquire",
+      line: 934,
+      desc: "Процесс может уснуть посреди операции fs (ждёт диск), а её буферы общие.",
+      nodes: [
+        { kind: "loop", text: "CLI; владелец есть?", label: ".again", line: 939 },
+        { kind: "step", text: "Да — sched_sleep(fs_lock_owner)" },
+        { kind: "step", text: "Нет — владелец = текущий процесс", label: ".take", line: 946 },
+        { kind: "ret", text: "fs_lock_release: владелец = 0, sched_wakeup" },
+      ]
+    },
+    "syscall_init": {
+      title: "syscall_init — шлюз и #PF",
+      file: "kernel/syscall.inc.asm",
+      label: "syscall_init",
+      line: 43,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Обработчик вектора 80h — syscall_entry", label: "syscall_init", line: 43 },
+        { kind: "step", text: "Тип шлюза 80h — EEh (DPL 3): INT 80h разрешена кольцу 3" },
+        { kind: "step", text: "Обработчик вектора 14 — page_fault" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+    "syscall_entry": {
+      title: "syscall_entry — INT 80h",
+      file: "kernel/syscall.inc.asm",
+      label: "syscall_entry",
+      line: 61,
+      desc: "Процессор уже на стеке ядра процесса (TSS.ESP0); кадр — как у любого прерывания.",
+      nodes: [
+        { kind: "check", text: "EAX \x3C SYS_COUNT?", label: "syscall_entry", line: 61, fail: { kind: "fail", text: "EAX = −E_BADCALL", label: ".bad", line: 81 } },
+        { kind: "step", text: "Аргументы из кадра: EBX, ECX, EDX, ESI, EDI" },
+        { kind: "step", text: "STI: вызов может ждать" },
+        { kind: "call", text: "call sys_table[EAX], например write", target: "sys_write" },
+        { kind: "call", text: "или read", target: "sys_read" },
+        { kind: "step", text: "CF = 1 — результат = −код" },
+        { kind: "step", text: "Результат — в EAX кадра", label: ".ok", line: 78 },
+        { kind: "ret", text: "возврат в isr_common (там — точка вытеснения)" },
+      ]
+    },
+    "user_check": {
+      title: "user_check — проверка указателя программы",
+      file: "kernel/syscall.inc.asm",
+      label: "user_check",
+      line: 97,
+      desc: "",
+      nodes: [
+        { kind: "check", text: "Буфер целиком в [USER_BASE, USER_STACK_TOP)?", label: "user_check", line: 97, fail: { kind: "fail", text: "CF = 1", label: ".fail", line: 133 } },
+        { kind: "loop", text: "Каждая страница: vmm_translate по каталогу процесса", label: ".page", line: 112 },
+        { kind: "check", text: "Отображена?", fail: { kind: "alt", text: "user_grow_stack: в области стека — отобразить; иначе CF = 1" } },
+        { kind: "check", text: "U/S и (если ядро пишет) R/W?", label: ".present", line: 118, fail: { kind: "fail", text: "CF = 1", label: ".fail", line: 133 } },
+        { kind: "ret", text: "CF = 0" },
+      ]
+    },
+    "sys_write": {
+      title: "sys_write — запись",
+      file: "kernel/syscall.inc.asm",
+      label: "sys_write",
+      line: 282,
+      desc: "",
+      nodes: [
+        { kind: "call", text: "fd_get, проверить буфер", target: "user_check" },
+        { kind: "check", text: "Консоль?", fail: { kind: "alt", text: "Файл: fs_lock; порциями по 4 КиБ программа → sys_bounce → fs_write" } },
+        { kind: "step", text: "con_putc по байту", label: ".console", line: 338 },
+        { kind: "ret", text: "EAX = записано" },
+      ]
+    },
+    "sys_read": {
+      title: "sys_read — чтение",
+      file: "kernel/syscall.inc.asm",
+      label: "sys_read",
+      line: 366,
+      desc: "Диск пишет данные из обработчика IRQ — возможно, при чужом CR3. Поэтому файл читается в буфер ядра, а в буфер программы копирует сам процесс.",
+      nodes: [
+        { kind: "call", text: "fd_get, проверить буфер (запись)", target: "user_check" },
+        { kind: "check", text: "Клавиатура?", fail: { kind: "alt", text: "Файл: fs_lock; fs_read → sys_bounce → программа" } },
+        { kind: "loop", text: "CLI; kbd_poll: символы нажатий — в буфер", label: ".kbd_next", line: 430 },
+        { kind: "check", text: "Хоть один символ есть?", label: ".kbd_empty", line: 443, fail: { kind: "alt", text: "Убит — E_INTR; не передний план — E_DENIED; иначе sched_sleep(kbd_buffer)" } },
+        { kind: "ret", text: "EAX = прочитано" },
+      ]
+    },
+    "cmd_run": {
+      title: "run — запустить программу",
+      file: "kernel/proccmd.inc.asm",
+      label: "cmd_run",
+      line: 32,
+      desc: "",
+      nodes: [
+        { kind: "step", text: "Имя программы; «&» — в фоне", label: "cmd_run", line: 32 },
+        { kind: "call", text: "Создать процесс (родитель — ядро; фоновый — autoreap)", target: "proc_spawn" },
+        { kind: "check", text: "Без &?", fail: { kind: "alt", text: "«[pid] started in background», монитор работает дальше" } },
+        { kind: "step", text: "foreground = pid: клавиатура и Ctrl+C — программе", label: ".foreground", line: 66 },
+        { kind: "call", text: "Монитор спит, пока программа работает", target: "proc_wait" },
+        { kind: "step", text: "foreground = 0; «[pid] exited with code N»" },
+        { kind: "ret", text: "возврат" },
+      ]
+    },
+  }
+};
+</script>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+//  Подготовка данных
+// ---------------------------------------------------------------------------
+const PROCS = SCHEMA.procs;
+const IDS = Object.keys(PROCS);
+
+// Цвет для каждого файла — по порядку появления. Оттенки идут с шагом
+// «золотого угла» (137,5°): соседние по номеру файлы получают далёкие
+// цвета, и повторов не бывает при любом числе файлов.
+const FILES = [];
+for (const id of IDS) {
+  const f = PROCS[id].file;
+  if (f && !FILES.includes(f)) FILES.push(f);
+}
+const fileColor = f => {
+  const i = FILES.indexOf(f);
+  return i < 0 ? "transparent" : `hsl(${(i * 137.508 + 10) % 360}, 62%, 50%)`;
+};
+
+// Кто вызывает каждую процедуру (обратные ссылки)
+const CALLERS = {};
+for (const id of IDS) CALLERS[id] = [];
+for (const id of IDS) {
+  for (const n of PROCS[id].nodes) {
+    if (n.target && CALLERS[n.target] && !CALLERS[n.target].includes(id)) CALLERS[n.target].push(id);
+  }
+}
+
+const KIND_NAMES = {
+  entry: "вход", step: "шаг", loop: "цикл", call: "вызов процедуры", check: "проверка",
+  fail: "ошибка", alt: "другой путь", next: "передача управления", ret: "возврат", halt: "останов"
+};
+
+// ---------------------------------------------------------------------------
+//  Навигация: путь от корня хранится в адресной строке (#mbr/detect_disk_access)
+// ---------------------------------------------------------------------------
+let path = [];
+
+function readHash() {
+  const h = decodeURIComponent(location.hash.replace(/^#/, ""));
+  const p = h ? h.split("/").filter(id => PROCS[id]) : [];
+  return p.length ? p : [SCHEMA.root];
+}
+
+function go(newPath) {
+  location.hash = newPath.map(encodeURIComponent).join("/");
+}
+
+function openProc(id) {
+  if (!PROCS[id]) return;
+  const i = path.indexOf(id);           // уже в пути — вернуться к нему
+  go(i >= 0 ? path.slice(0, i + 1) : path.concat(id));
+}
+
+window.addEventListener("hashchange", () => { path = readHash(); render(); });
+document.addEventListener("keydown", e => {
+  if ((e.key === "Escape" || e.key === "Backspace") && path.length > 1 &&
+      !(e.target instanceof HTMLSelectElement)) {
+    e.preventDefault(); go(path.slice(0, -1));
+  }
+});
+document.getElementById("up").onclick = () => { if (path.length > 1) go(path.slice(0, -1)); };
+
+// Список всех процедур, сгруппированный по файлам
+const index = document.getElementById("index");
+index.innerHTML = '<option value="">Все процедуры…</option>';
+const groups = {};
+for (const id of IDS) (groups[PROCS[id].file || "обзор"] ||= []).push(id);
+for (const [file, ids] of Object.entries(groups)) {
+  const og = document.createElement("optgroup");
+  og.label = file;
+  for (const id of ids) {
+    const o = document.createElement("option");
+    o.value = id; o.textContent = PROCS[id].title;
+    og.appendChild(o);
+  }
+  index.appendChild(og);
+}
+index.onchange = () => {
+  const id = index.value; index.value = "";
+  if (!id) return;
+  // Путь до процедуры: по первым вызывающим вверх до корня
+  const chain = [id];
+  const seen = new Set(chain);
+  while (chain[0] !== SCHEMA.root) {
+    const c = (CALLERS[chain[0]] || []).find(x => !seen.has(x));
+    if (!c) break;
+    chain.unshift(c); seen.add(c);
+  }
+  if (chain[0] !== SCHEMA.root) chain.unshift(SCHEMA.root);  // не дошли до корня
+  go(chain);
+};
+
+// Легенда файлов: только те, что встречаются на текущей схеме
+function renderFileLegend(id) {
+  const p = PROCS[id];
+  const used = [];
+  const add = f => { if (f && !used.includes(f)) used.push(f); };
+  add(p.file);
+  for (const n of p.nodes) add(n.target ? PROCS[n.target] && PROCS[n.target].file : p.file);
+  document.getElementById("files").innerHTML = used.map(f =>
+    `<span><i style="background:${fileColor(f)}"></i>${f}</span>`).join("");
+}
+
+// ---------------------------------------------------------------------------
+//  Отрисовка
+// ---------------------------------------------------------------------------
+const W_MAIN = 360;     // ширина узла основного потока
+const W_FAIL = 250;     // ширина узла ошибки
+const GAP_Y = 30;       // расстояние между узлами
+const GAP_X = 64;       // от основного потока до ветки ошибки
+const PAD = 24;
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const base = f => f.split("/").pop();
+
+function where(file, label, line) {
+  if (!file) return "";
+  return `<span class="file-dot" style="background:${fileColor(file)}"></span>` +
+         (label ? `<span>${esc(label)}</span>` : "") +
+         `<span>${esc(base(file))}:${line}</span>`;
+}
+
+function makeNode(cls, html, w) {
+  const d = document.createElement("div");
+  d.className = "node " + cls;
+  d.style.width = w + "px";
+  d.innerHTML = html;
+  return d;
+}
+
+function render() {
+  const id = path[path.length - 1];
+  const proc = PROCS[id];
+
+  // Хлебные крошки
+  const crumbs = document.getElementById("crumbs");
+  crumbs.innerHTML = path.map((p, i) => {
+    const cur = i === path.length - 1;
+    return (i ? '<span class="sep">›</span>' : "") +
+      `<a class="${cur ? "current" : ""}" data-i="${i}">${esc(PROCS[p].title)}</a>`;
+  }).join("");
+  crumbs.querySelectorAll("a:not(.current)").forEach(a =>
+    a.onclick = () => go(path.slice(0, +a.dataset.i + 1)));
+  document.getElementById("up").disabled = path.length <= 1;
+  document.title = proc.title + " — AsmOS";
+
+  const canvas = document.getElementById("canvas");
+  canvas.innerHTML = "";
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  canvas.appendChild(svg);
+
+  // Узлы: сначала создаём, потом измеряем высоту и расставляем
+  const items = [];
+  const entry = makeNode("entry",
+    `<div class="text"><b>${esc(proc.title)}</b></div>` +
+    (proc.file ? `<div class="meta">${where(proc.file, proc.label, proc.line)}</div>` : ""), W_MAIN);
+  items.push({ el: entry, kind: "entry", data: null });
+
+  proc.nodes.forEach(n => {
+    const target = n.target ? PROCS[n.target] : null;
+    let meta = "";
+    if (n.label) meta = where(proc.file, n.label, n.line);
+    if (target) meta = where(target.file, target.label, target.line) || `<span>${esc(n.target)}</span>`;
+    const open = target ? '<span class="open">▸</span>'
+               : n.desc ? '<span class="open info" title="Есть подробности">ⓘ</span>' : "";
+    const el = makeNode(n.kind,
+      `${open}<div class="text">${esc(n.text)}</div>` + (meta ? `<div class="meta">${meta}</div>` : ""), W_MAIN);
+    const item = { el, kind: n.kind, data: n };
+    if (n.kind === "check") {
+      const f = n.fail;
+      item.fail = makeNode(f.kind === "alt" ? "alt" : "fail",
+        `<div class="text">${esc(f.text)}</div>` +
+        (f.label ? `<div class="meta">${where(proc.file, f.label, f.line)}</div>` : ""), W_FAIL);
+      item.fail.onclick = ev => { ev.stopPropagation(); select(item.fail, { kind: f.kind === "alt" ? "alt" : "fail", text: f.text, label: f.label, line: f.line }); };
+      canvas.appendChild(item.fail);
+    }
+    el.onclick = () => {
+      if (target) openProc(n.target);
+      else select(el, n);
+    };
+    items.push(item);
+  });
+  items.forEach(it => canvas.appendChild(it.el));
+
+  // Раскладка: основной поток — столбцом сверху вниз, ошибки — справа
+  const hasFail = items.some(it => it.fail);
+  const width = PAD * 2 + W_MAIN + (hasFail ? GAP_X + W_FAIL : 0);
+  const x0 = PAD;
+  let y = PAD;
+  let sideBottom = -Infinity;           // низ последнего бокового блока
+  for (const it of items) {
+    const h = it.el.offsetHeight;
+    if (it.fail) {
+      // Боковой блок центрируется по проверке, но не может начаться выше
+      // конца предыдущего — иначе высокие блоки налезут друг на друга.
+      // Если не помещается, опускаем саму проверку.
+      const fh = it.fail.offsetHeight;
+      let fy = y + h / 2 - fh / 2;
+      const minFy = sideBottom + 12;
+      if (fy < minFy) { y += minFy - fy; fy = minFy; }
+      it.fail.style.left = (x0 + W_MAIN + GAP_X) + "px";
+      it.fail.style.top = fy + "px";
+      it.fy = fy; it.fh = fh;
+      sideBottom = fy + fh;
+    }
+    it.x = x0; it.y = y; it.h = h;
+    it.el.style.left = x0 + "px";
+    it.el.style.top = y + "px";
+    y += h + GAP_Y;
+  }
+  y = Math.max(y, sideBottom + GAP_Y);
+  const height = y - GAP_Y + PAD;
+  canvas.style.width = width + "px";
+  canvas.style.height = height + "px";
+  svg.setAttribute("width", width);
+  svg.setAttribute("height", height);
+
+  // Стрелки
+  const NS = "http://www.w3.org/2000/svg";
+  svg.innerHTML =
+    '<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+    '<path d="M0,0 L10,5 L0,10 z" fill="var(--arrow)"/></marker></defs>';
+  const line = (x1, y1, x2, y2) => {
+    const l = document.createElementNS(NS, "line");
+    l.setAttribute("x1", x1); l.setAttribute("y1", y1);
+    l.setAttribute("x2", x2); l.setAttribute("y2", y2);
+    l.setAttribute("stroke", "var(--arrow)"); l.setAttribute("stroke-width", "1.5");
+    l.setAttribute("marker-end", "url(#ah)");
+    svg.appendChild(l);
+  };
+  const label = (x, y, text, anchor) => {
+    const t = document.createElementNS(NS, "text");
+    t.setAttribute("x", x); t.setAttribute("y", y);
+    t.setAttribute("class", "edge-label");
+    if (anchor) t.setAttribute("text-anchor", anchor);
+    t.textContent = text;
+    svg.appendChild(t);
+  };
+  const cx = x0 + W_MAIN / 2;
+  for (let i = 0; i < items.length - 1; i++) {
+    const a = items[i], b = items[i + 1];
+    if (["ret", "halt", "next"].includes(a.kind)) continue;   // дальше потока нет
+    line(cx, a.y + a.h, cx, b.y - 1);
+    if (a.kind === "check") label(cx + 6, a.y + a.h + 16, "да");
+  }
+  for (const it of items) {
+    if (!it.fail) continue;
+    const my = it.y + it.h / 2;
+    line(x0 + W_MAIN, my, x0 + W_MAIN + GAP_X - 1, my);
+    label(x0 + W_MAIN + GAP_X / 2, my - 6, "нет", "middle");
+  }
+
+  showProcDetails(id);
+  renderFileLegend(id);
+  document.getElementById("scroll").scrollTop = 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Панель сведений
+// ---------------------------------------------------------------------------
+const details = document.getElementById("details");
+let selectedEl = null;
+
+function procLink(id) {
+  return `<a data-proc="${esc(id)}">${esc(PROCS[id].title)}</a>`;
+}
+
+function bindLinks() {
+  details.querySelectorAll("a[data-proc]").forEach(a => a.onclick = () => openProc(a.dataset.proc));
+}
+
+function showProcDetails(id) {
+  if (selectedEl) selectedEl.classList.remove("selected");
+  selectedEl = null;
+  const p = PROCS[id];
+  const calls = [...new Set(p.nodes.filter(n => n.target).map(n => n.target))];
+  let html = `<span class="kind">процедура</span><h2>${esc(p.title)}</h2>`;
+  if (p.file) html += `<div class="where">${where(p.file, p.label, p.line)}</div>`;
+  if (p.desc) html += `<div class="desc">${esc(p.desc)}</div>`;
+  if (CALLERS[id].length) html += `<h3>Вызывается из</h3><ul>${CALLERS[id].map(c => `<li>${procLink(c)}</li>`).join("")}</ul>`;
+  if (calls.length) html += `<h3>Вызывает</h3><ul>${calls.map(c => `<li>${procLink(c)}</li>`).join("")}</ul>`;
+  html += `<h3>Как читать</h3><div class="hint">Щелчок по шагу — подробности здесь. Щелчок по вызову (▸) — раскрыть его схему. Esc — на уровень выше.</div>`;
+  details.innerHTML = html;
+  bindLinks();
+}
+
+function select(el, n) {
+  if (selectedEl) selectedEl.classList.remove("selected");
+  selectedEl = el;
+  el.classList.add("selected");
+  const p = PROCS[path[path.length - 1]];
+  let html = `<span class="kind">${KIND_NAMES[n.kind] || n.kind}</span><h2>${esc(n.text)}</h2>`;
+  if (n.label) html += `<div class="where">${where(p.file, n.label, n.line)}</div>`;
+  if (n.kind === "check" && n.fail) {
+    html += `<h3>${n.fail.kind === "alt" ? "Если нет" : "Если нет — ошибка"}</h3><div>${esc(n.fail.text)}</div>`;
+    if (n.fail.label) html += `<div class="where">${where(p.file, n.fail.label, n.fail.line)}</div>`;
+  }
+  if (n.desc) html += `<div class="desc">${esc(n.desc)}</div>`;
+  html += `<div><button class="btn" id="back">К описанию процедуры</button></div>`;
+  details.innerHTML = html;
+  document.getElementById("back").onclick = () => showProcDetails(path[path.length - 1]);
+}
+
+// ---------------------------------------------------------------------------
+path = readHash();
+render();
+</script>
+</body>
+</html>

@@ -32,3 +32,4 @@ sum:
 .done:
         add     esp, 1020
         ret
+        PE_END

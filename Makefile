@@ -1,7 +1,7 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 14: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
-#          + программы кольца 3 (user/*.asm), встроенные в ядро
+#  Шаг 15: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #
 #  Используются только стандартные инструменты:
 #    nasm, dd, sfdisk (util-linux), mkfs.fat (dosfstools),
@@ -144,13 +144,13 @@ $(LDR_BIN): boot/loader.asm $(LOADER_INC) $(COMMON_INC) | $(BUILD)
 # встраиваются в ядро (incbin в kernel/progs.inc.asm) и запускаются по
 # имени: run hello. user/*.inc.asm — общие подпрограммы, не программы.
 USER_SRC  := $(filter-out %.inc.asm,$(wildcard user/*.asm))
-USER_BIN  := $(patsubst user/%.asm,$(BUILD)/user/%.bin,$(USER_SRC))
+USER_BIN  := $(patsubst user/%.asm,$(BUILD)/user/%.exe,$(USER_SRC))
 USER_INC  := $(wildcard user/*.inc.asm)
 
 $(BUILD)/user:
 	mkdir -p $@
 
-$(BUILD)/user/%.bin: user/%.asm $(USER_INC) include/syscall.inc.asm | $(BUILD)/user
+$(BUILD)/user/%.exe: user/%.asm $(USER_INC) include/syscall.inc.asm include/pe.inc.asm | $(BUILD)/user
 	$(NASM) -f bin -w+all -I include/ -I user/ $< -o $@
 
 $(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) | $(BUILD)
@@ -192,9 +192,13 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 # файловой системы. Метка $(FILES) — пустой файл, его время изменения
 # говорит make, когда копирование выполнялось в последний раз.
 #   -o  перезаписывать существующий файл без вопросов
-$(FILES): $(DISK_IMG) $(TESTFILES) $(LDR_BIN) $(KRN_BIN)
+$(FILES): $(DISK_IMG) $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
+	mmd -i $(FATVOL) ::BIN 2>/dev/null || true
+	for f in $(USER_BIN); do \
+	    mcopy -o -i $(FATVOL) $$f ::BIN/$$(basename $$f | tr a-z A-Z); \
+	done
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"
 

@@ -56,3 +56,4 @@ start:
 .fail3: EXIT    3
 .fail4: EXIT    4
 .fail5: EXIT    5
+        PE_END

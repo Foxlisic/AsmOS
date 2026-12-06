@@ -31,3 +31,4 @@ start:
         call    print_int
         PRINT   `\n`
         EXIT    1
+        PE_END

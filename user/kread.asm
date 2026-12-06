@@ -10,3 +10,4 @@ start:
         mov     eax, [0x100000]
         PRINT   `kread: got it?!\n`
         EXIT    0
+        PE_END

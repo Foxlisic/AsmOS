@@ -38,8 +38,8 @@
 # ============================================================================
 #  Обзор
 # ============================================================================
-proc overview - - "AsmOS: от включения питания до ядра"
-| Четыре стадии загрузки. Каждая загружает следующую и передаёт ей управление.
+proc overview - - "AsmOS: от включения питания до программ"
+| Четыре стадии загрузки (каждая загружает следующую и передаёт ей управление) и пространство программ кольца 3.
 | Щёлкните стадию, чтобы раскрыть её схему.
 step  - "BIOS: самотестирование (POST), сектор 0 диска → 0x7C00"
 | BIOS проверяет сигнатуру 55 AA и передаёт управление на 0000:7C00 (или 07C0:0000), DL = номер диска.
@@ -47,6 +47,7 @@ call  mbr     "MBR — сектор 0 диска\nнаходит активны�
 call  vbr     "VBR — сектор 63, первый сектор раздела FAT16\nнаходит и грузит LOADER.SYS"
 call  loader  "LOADER.SYS — загрузчик, реальный режим\nпамять, A20, ядро, переход в защищённый режим"
 call  kernel  "KERNEL.SYS — ядро, 32-битный защищённый режим"
+call  user    "USER — программы кольца 3 (файлы PE)\nвстроенные в ядро и в /BIN на диске"
 end
 
 
@@ -781,6 +782,7 @@ end
 
 proc fs_open kernel/fat.inc.asm fs_open "fs_open — открыть по пути"
 | FILE_ID = (поколение << 5) | ячейка. Имена — без учёта регистра, длинные и короткие.
+call  fs_device_prefix "«/hd0/…» — отбросить префикс диска 0; «/hdN/…» — FS_E_NODEV"
 check -          "Путь от корня (или база = 0)?" else=.walk "Нет — fs_reopen: копия каталога-основы"
 call  fs_open_root "Начать с корня"
 loop  .component "Следующий компонент пути; «.» — пропустить, «..» в корне — пропустить"
@@ -1145,17 +1147,21 @@ ret   "возврат к IRETD"
 end
 
 proc proc_spawn kernel/sched.inc.asm proc_spawn "proc_spawn — создать процесс"
-step  proc_spawn "prog_find: программа по имени (kernel/progs.inc.asm)"
-check -          "Найдена?" fail=.noproc "E_NOPROC"
+| После exec_open процесс уже не засыпает: таблицу процессов никто не изменит посередине.
+call  exec_open  "Найти образ: встроенный или файл (единственный шаг, где можно уснуть)"
+check -          "Найден?" fail=.fail_code "E_NOPROC / код fs"
+call  pe_check   "Проверить заголовки PE"
+check -          "Годится для AsmOS?" fail=.noexec "E_NOEXEC"
 loop  .slot      "Свободный слот в таблице procs (1..31)"
 step  .have_slot "proc — kzalloc"
 step  -          "Каталог: записи 0..255 (ядро) — копия каталога ядра, 256..1023 — пусто"
-loop  .image     "Образ — постранично в новые кадры с USER_BASE (U/S, R/W)"
-step  -          "brk = конец образа; страница стека под USER_STACK_TOP"
+call  pe_map     "Заголовки и секции — в кадры с USER_BASE; brk = конец образа"
+step  -          "Страница стека под USER_STACK_TOP"
 step  -          "Стек ядра: 2 страницы подряд (pmm_alloc_pages)"
-step  -          "На нём кадр прерывания: EIP = USER_BASE, CS = 1Bh, EFLAGS = IF, ESP = USER_STACK_TOP, SS = DS = 23h"
+step  -          "На нём кадр прерывания: EIP = точка входа PE, CS = 1Bh, EFLAGS = IF, ESP = USER_STACK_TOP, SS = DS = 23h"
 step  -          "Под ним кадр sched_switch: 4 нуля и адрес proc_first_run"
 step  -          "Дескрипторы 0..2, имя, родитель; pid; READY; в таблицу"
+step  -          "exec_close: буфер файла — в кучу"
 ret   "EAX = pid"
 end
 
@@ -1261,11 +1267,213 @@ ret   "EAX = прочитано"
 end
 
 proc cmd_run kernel/proccmd.inc.asm cmd_run "run — запустить программу"
-step  cmd_run    "Имя программы; «&» — в фоне"
-call  proc_spawn "Создать процесс (родитель — ядро; фоновый — autoreap)"
+step  cmd_run    "Имя или путь (можно в кавычках); «&» — в фоне"
+call  proc_spawn "Создать процесс: путь — от текущего каталога монитора (родитель — ядро; фоновый — autoreap)"
 check -          "Без &?" else=- "«[pid] started in background», монитор работает дальше"
 step  .foreground "foreground = pid: клавиатура и Ctrl+C — программе"
 call  proc_wait  "Монитор спит, пока программа работает"
 step  -          "foreground = 0; «[pid] exited with code N»"
 ret   "возврат"
+end
+
+proc fs_device_prefix kernel/fat.inc.asm fs_device_prefix "fs_device_prefix — префикс диска"
+check fs_device_prefix "Путь абсолютный и начинается с «/hd» + цифры + разделитель?" else=.none "Нет — путь как есть («/hdd», «/hd0x» — обычные имена)"
+step  .digit     "Номер диска"
+check .digits_end "Номер 0?" fail=.nodev "FS_E_NODEV"
+step  -          "Отбросить «/hd0»; остался пустой путь — «/»"
+ret   "ESI -> путь без префикса"
+end
+
+# ============================================================================
+#  Загрузка программ — kernel/exec.inc.asm (шаг 15)
+# ============================================================================
+proc exec_open kernel/exec.inc.asm exec_open "exec_open — найти образ программы"
+check exec_open  "В имени нет «/»?" else=.file "Только файл"
+step  -          "prog_find: встроенная программа с таким именем? (таблица prog_table)"
+check -          "Нашлась?" else=.file "Нет — искать файл"
+step  -          "Образ — прямо в памяти ядра (INCBIN), буфер не наш"
+ret   "EAX -> образ, ECX = размер, EDX = 0"
+step  .file      "fs_lock (если ещё не наш)"
+call  exec_find_file "Открыть файл, перебирая варианты пути"
+call  exec_read_file "Прочитать целиком в кучу ядра, закрыть"
+step  .unlock    "Отпустить fs_lock; имя процесса — последний компонент пути"
+ret   "EAX -> образ, ECX = размер, EDX = 1"
+end
+
+proc exec_find_file kernel/exec.inc.asm exec_find_file "exec_find_file — варианты пути"
+step  exec_find_file "1. Путь как есть (относительный — от каталога-основы)"
+check -          "Открылся?" else=- "Ошибка, но не «нет файла» — вернуть её"
+step  -          "2. Путь + «.EXE», если в последнем компоненте нет точки"
+step  .no_ext    "3. Имя без «/»: /BIN/имя, /BIN/имя.EXE"
+check -          "Хоть один открылся?" fail=.noproc "E_NOPROC"
+ret   "EAX = FILE_ID"
+end
+
+proc exec_read_file kernel/exec.inc.asm exec_read_file "exec_read_file — файл в память"
+step  exec_read_file "fs_info: тип и размер"
+check -          "Обычный файл, не пустой, не больше 1 МиБ?" fail=.close_err "E_NOEXEC (причина — в pe_check_reason)"
+step  -          "kmalloc; fs_read в буфер ядра (IRQ диска пишет туда при любом CR3)"
+check -          "Прочитано столько, сколько сказано?" fail=.short "FS_E_IO"
+ret   "fs_close; EAX -> буфер, ECX = размер"
+end
+
+proc pe_check kernel/exec.inc.asm pe_check "pe_check — можно ли загрузить образ"
+| Файл может быть каким угодно: каждое поле, по которому считаются адреса, проверяется на выход за файл и за образ.
+check pe_check   "Не меньше 64 байт и «MZ»?" fail=.fail "«no MZ signature»"
+check -          "e_lfanew внутри файла и там «PE\0\0»?" fail=.fail "«no PE signature»"
+check -          "COFF: i386, EXECUTABLE, не DLL, Optional Header PE32, 1..16 секций?" fail=.fail "причина — в pe_check_reason"
+check -          "Таблица секций — в файле и в заголовках?" fail=.fail "«section table out of …»"
+check -          "ImageBase = 0x40000000, SectionAlignment = 4096, FileAlignment 512..4096, подсистема NATIVE?" fail=.fail "релокаций нет — только по базе"
+check -          "SizeOfHeaders ≤ страницы, SizeOfImage кратен странице и ≤ 16 МиБ?" fail=.fail "«image too large» и т. п."
+check -          "Таблица импорта пуста?" fail=.fail "«imports are not supported»"
+loop  .section   "Секции: RVA кратен странице, по возрастанию, внутри SizeOfImage; данные — внутри файла (без переполнения)"
+loop  .entry     "Точка входа — внутри секции с MEM_EXECUTE?"
+check -          "Нашлась?" fail=.fail "«entry point not in an executable section»"
+ret   "CF = 0; EBX -> Optional Header, EDI -> секции, EDX = их число"
+end
+
+proc pe_map kernel/exec.inc.asm pe_map "pe_map — образ в адресное пространство"
+| Как у Windows: заголовки — по ImageBase, секции — по своим RVA. Права — по флагам секции.
+step  pe_map     "Страница по базе 0x40000000 — копия заголовков, только чтение"
+loop  .section   "Каждая непустая секция"
+step  -          "Права: MEM_WRITE — запись, иначе только чтение (NX на 386 нет)"
+loop  .page      "Страница: proc_map_page (кадр обнулён), скопировать свою часть данных из файла"
+step  -          "Хвост за данными файла и вся .bss — нули"
+step  .next      "brk_start = brk = база + SizeOfImage"
+ret   "EAX = база + AddressOfEntryPoint"
+end
+
+# ============================================================================
+#  USER — программы кольца 3, user/*.asm (шаги 14–15)
+# ============================================================================
+proc user - - "USER — программы кольца 3"
+| Каждая программа — файл PE32 (include/pe.inc.asm). Встроенные лежат в ядре (INCBIN, kernel/progs.inc.asm) — так было исторически на шаге 14 и так осталось; все они же и программы только для диска лежат в /BIN.
+| Запуск: run имя (монитор) или SYS_SPAWN (из программы). Ядро: proc_spawn → exec_open → pe_check → pe_map → IRETD на точку входа.
+call  user_lib   "lib.inc.asm — заголовки PE и библиотека (в каждой программе)"
+call  user_hello "hello — первая программа"
+call  user_tick  "tick — фоновый счётчик (SYS_SLEEP)"
+call  user_spin  "spin — бесконечный цикл (вытеснение)"
+call  user_keys  "keys — эхо клавиатуры (SYS_READ)"
+call  user_memhog "memhog — куча (SYS_SBRK)"
+call  user_stack "stack — рост стека по #PF"
+call  user_files "files — файлы из программы"
+call  user_systest "systest — проверка системных вызовов"
+call  user_faults "nullptr, kread, cli — ошибки программ"
+call  user_sections "sections — секции PE (только на диске)"
+call  user_wrcode "wrcode — запись в код (только на диске)"
+end
+
+proc user_lib user/lib.inc.asm pe_mz "lib.inc.asm — начало каждой программы"
+| Компоновщика нет: NASM в формате -f bin раскладывает секции (.pehdr, .text, .data, .bss) по смещениям в файле и адресам в памяти, а заголовки MZ/PE строят макросы.
+step  pe_mz      "Заголовок MZ: «MZ», e_lfanew = 0x80"
+step  pe_dos_msg "Заглушка DOS: «This is an AsmOS program.» и выход"
+step  -          "«PE\0\0», COFF: i386, 3 секции, без релокаций"
+step  -          "Optional Header PE32: точка входа — метка start, база 0x40000000, подсистема NATIVE"
+step  -          "Таблица секций: .text (чтение, исполнение), .data (запись), .bss (запись, нули)"
+step  -          "PE_END в конце программы: метки концов секций, выравнивание до 512"
+call  user_print "print — строка на консоль"
+call  user_print_uint "print_uint — число"
+end
+
+proc user_print user/lib.inc.asm print "print — строка ASCIIZ на консоль"
+step  print      "Длина: REPNE SCASB до нуля"
+step  -          "SYS_WRITE(STDOUT, строка, длина)"
+ret   "регистры сохраняются"
+end
+
+proc user_print_uint user/lib.inc.asm print_uint "print_uint — десятичное число"
+loop  .digit     "Делить на 10, цифры — в буфер на стеке с конца"
+step  -          "print"
+ret   "регистры сохраняются"
+end
+
+proc user_hello user/hello.asm start "hello — первая программа кольца 3"
+step  start      "PRINT «Hello from ring 3! I am process »"
+step  -          "SYS_GETPID; print_uint"
+halt  -          "SYS_EXIT(0)"
+end
+
+proc user_tick user/tick.asm start "tick — фоновый счётчик"
+step  start      "SYS_GETPID — свой номер"
+loop  .loop      "«[tick pid] n»; SYS_SLEEP(500 мс) — 10 раз"
+halt  -          "SYS_EXIT(0)"
+end
+
+proc user_spin user/spin.asm start "spin — бесконечный цикл"
+| Ни одного системного вызова: процессор отдаёт только по таймеру (квант 50 мс). Завершить: Ctrl+C или kill.
+loop  .loop      "INC ECX; JMP"
+end
+
+proc user_keys user/keys.asm start "keys — эхо клавиатуры"
+loop  .loop      "SYS_READ(STDIN, 16 байт): ждёт хотя бы один символ"
+check -          "Прочитано (≥ 0)?" fail=.error "«read error» (фоновый процесс: −E_DENIED), SYS_EXIT(1)"
+step  -          "SYS_WRITE(STDOUT, прочитанное)"
+check -          "Среди символов нет «q»?" else=- "«bye», SYS_EXIT(0)"
+end
+
+proc user_memhog user/memhog.asm start "memhog — куча программы"
+step  start      "SYS_SBRK(0) — текущий конец кучи"
+loop  .grow      "SYS_SBRK(+256 КиБ) × 4"
+loop  .fill      "В каждое слово — его адрес"
+loop  .verify    "Сверить"
+step  -          "SYS_SBRK(−1 МиБ); конец — снова начальный; ниже начала — −E_INVAL"
+halt  -          "SYS_EXIT(0) или номер проверки"
+end
+
+proc user_stack user/stack.asm start "stack — рост стека"
+step  start      "sum(300): 300 уровней по 1 КиБ"
+call  user_stack_sum "Рекурсия"
+check -          "Сумма = 300·301/2?" else=- "SYS_EXIT(1)"
+halt  -          "SYS_EXIT(0)"
+end
+
+proc user_stack_sum user/stack.asm sum "sum — уровень рекурсии"
+step  sum        "SUB ESP, 1020 — новая страница стека: #PF, ядро её отображает"
+check -          "n > 0?" else=.done "0"
+step  -          "sum(n − 1) + n"
+ret   "EAX"
+end
+
+proc user_files user/files.asm start "files — файлы из программы"
+step  start      "SYS_SBRK: буфер 8 КиБ; образец i mod 251"
+step  -          "SYS_OPEN(/PTEST.TXT, O_WRITE), SYS_WRITE 6000 байт"
+step  -          "SYS_OPEN(O_APPEND), ещё 100 байт"
+step  -          "SYS_OPEN(O_READ), SYS_READ 8192 → 6100, сверить"
+step  -          "SYS_SEEK(4096), 4 байта"
+step  -          "SYS_REMOVE открытого — −FS_E_BUSY; SYS_MKDIR / SYS_REMOVE /PDIR"
+step  -          "SYS_REMOVE файла; открыть снова — −FS_E_NOTFOUND"
+halt  -          "SYS_EXIT(0) или номер шага (fail)"
+end
+
+proc user_systest user/systest.asm start "systest — проверка системных вызовов"
+| Код возврата — номер первой неудавшейся проверки (CHECK n), 0 — все прошли.
+step  start      "getpid, write, неизвестный вызов, дескрипторы вне таблицы и закрытые"
+step  -          "Указатели в память ядра и за конец пространства — −E_FAULT"
+step  -          "open: путь в ядре, нет файла, неверный режим"
+step  -          "kill(0) — −E_DENIED, wait(9999), spawn(nosuch)"
+step  -          "spawn(hello) и wait — код 0; дважды wait — −E_NOPROC"
+step  -          "sleep 100 мс по SYS_TIME; yield; close(STDERR)"
+step  -          "Буфер в нетронутом стеке — законен; ниже 1 МиБ стека — нет"
+halt  -          "SYS_EXIT(0)"
+end
+
+proc user_faults user/nullptr.asm start "nullptr, kread, cli — ошибки программ"
+| Ядро завершает программу с кодом 0x80 + номер исключения; система работает дальше.
+step  start      "nullptr: запись по адресу 0 — #PF, 0x8E"
+step  -          "kread (user/kread.asm): чтение 0x100000 (страница ядра без U/S) — #PF, 0x8E"
+step  -          "cli (user/cli.asm): CLI при IOPL = 0 — #GP, 0x8D"
+end
+
+proc user_sections user/sections.asm start "sections — секции PE"
+| Только на диске (/BIN/SECTIONS.EXE): проверяет загрузку файла и раскладку образа.
+step  start      "1. По базе — заголовки файла: «MZ», «PE\0\0»"
+step  -          "2. .data — значения из файла, запись разрешена"
+step  -          "3. .bss — 64 КиБ нулей, запись разрешена"
+step  -          "4. SYS_SBRK(0) — сразу за образом (SizeOfImage)"
+halt  -          "SYS_EXIT(0) или номер проверки (fail)"
+end
+
+proc user_wrcode user/wrcode.asm start "wrcode — запись в собственный код"
+| Только на диске. .text без IMAGE_SCN_MEM_WRITE отображена только для чтения.
+step  start      "MOV [start], 90h — #PF, код 0x8E"
 end

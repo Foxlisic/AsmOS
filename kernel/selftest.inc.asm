@@ -93,6 +93,7 @@ selftest:
         call    selftest_fs
         call    selftest_fsw
         call    selftest_procs
+        call    selftest_exec
         KPRINTF `Total: %u passed, %u failed\n`, \
                 dword [selftest_passed], dword [selftest_failed]
         mov     eax, [selftest_failed]

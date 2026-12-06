@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 14
+;  AsmOS — шаг 15
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -36,6 +36,7 @@
 %include "keys.inc.asm"
 %include "fat16.inc.asm"
 %include "syscall.inc.asm"
+%include "pe.inc.asm"
 
         cpu     386
         bits    32
@@ -388,6 +389,7 @@ print_system_info:
 %include "kernel/sched.inc.asm"
 %include "kernel/syscall.inc.asm"
 %include "kernel/progs.inc.asm"
+%include "kernel/exec.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
@@ -397,6 +399,7 @@ print_system_info:
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
   %include "kernel/proctest.inc.asm"
+  %include "kernel/exectest.inc.asm"
 %endif
 
 ; ============================================================================

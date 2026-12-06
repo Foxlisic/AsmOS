@@ -3,7 +3,8 @@
 ;  kernel/proccmd.inc.asm — команды монитора для процессов
 ;
 ;    progs             встроенные программы
-;    run <prog> [&]    запустить; без & — ждать завершения (программа на
+;    run <prog> [&]    запустить встроенную программу или файл .EXE
+;                      (путь или имя из /BIN); без & — ждать завершения (программа на
 ;                      переднем плане: клавиатура у неё, Ctrl+C её убивает),
 ;                      с & — в фоне, монитор работает дальше
 ;    ps                таблица процессов
@@ -28,16 +29,24 @@ cmd_progs:
 .done:
         ret
 
-; run <prog> [&]
+; run <программа> [&] — встроенная или файл PE (см. exec_open)
+RUN_PATH_MAX    equ 256
+
 cmd_run:
         cmp     byte [esi], 0
         je      .usage
-        ; Имя — до пробела; за ним, может быть, «&»
-        mov     edi, run_name
-        mov     ecx, PROC_NAME_LEN - 1
+        ; Имя или путь — до пробела (путь с пробелами — в кавычках);
+        ; за ним, может быть, «&»
+        mov     edi, run_path
+        mov     ecx, RUN_PATH_MAX - 1
+        mov     ah, ' '                 ; AH = чем кончается имя
+        cmp     byte [esi], '"'
+        jne     .name
+        inc     esi
+        mov     ah, '"'
 .name:
         lodsb
-        cmp     al, ' '
+        cmp     al, ah
         je      .name_end
         test    al, al
         jz      .name_end0
@@ -54,14 +63,15 @@ cmd_run:
         jne     .spawn
         inc     ebp
 .spawn:
-        mov     esi, run_name
+        mov     esi, run_path
+        mov     eax, [mon_cwd]          ; относительный путь — от текущего
         xor     edx, edx                ; родитель — ядро
         mov     ecx, ebp                ; фоновый — ядро уберёт само
         call    proc_spawn
         jc      .error
         test    ebp, ebp
         jz      .foreground
-        KPRINTF `[%u] %s started in background\n`, eax, run_name
+        KPRINTF `[%u] %s started in background\n`, eax, run_path
         ret
 .foreground:
         mov     [foreground], eax       ; клавиатура — программе
@@ -73,14 +83,24 @@ cmd_run:
         ret
 .error:
         cmp     eax, E_NOPROC
+        jne     .noexec
+        KPRINTF `No such program. Type 'progs' or 'ls /bin'.\n`
+        ret
+.noexec:
+        cmp     eax, E_NOEXEC
         jne     .nomem
-        KPRINTF `No such program. Type 'progs'.\n`
+        KPRINTF `Not an AsmOS program: %s\n`, dword [pe_check_reason]
         ret
 .nomem:
+        cmp     eax, E_NOMEM
+        jne     .fs
         KPRINTF `Not enough memory\n`
         ret
+.fs:
+        call    fscmd_error             ; код файловой системы
+        ret
 .usage:
-        KPRINTF `Usage: run <program> [&]\n`
+        KPRINTF `Usage: run <program or path> [&]\n`
         ret
 
 ; ----------------------------------------------------------------------------
@@ -172,6 +192,6 @@ str_ps_zombie   db 'zombie', 0
 str_ps_dying    db 'dying', 0
 
         section .bss
-run_name        resb PROC_NAME_LEN
+run_path        resb RUN_PATH_MAX
 
         section .text

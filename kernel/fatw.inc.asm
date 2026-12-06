@@ -1034,6 +1034,19 @@ fs_open_parent:
         push    edx
         push    edi
         mov     edx, eax                ; основа
+        ; «/hd0» целиком — корень диска, а не имя «hd0» в корне: ни создать,
+        ; ни удалить. «/hdN» — нет диска. Префикс в остальных путях
+        ; отбросит fs_open, открывая родителя
+        push    esi
+        call    fs_device_prefix
+        mov     edi, esi
+        pop     esi
+        jc      .fail
+        cmp     edi, fs_root_path
+        jne     .no_device
+        mov     eax, FS_E_DENIED
+        jmp     .fail
+.no_device:
         ; Длина и последний разделитель
         xor     ecx, ecx
         or      edi, -1                 ; позиция последнего разделителя

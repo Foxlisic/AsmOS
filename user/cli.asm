@@ -10,3 +10,4 @@ start:
         cli
         PRINT   `cli: interrupts are off?!\n`
         EXIT    0
+        PE_END

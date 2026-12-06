@@ -27,6 +27,7 @@
   %%name: db %1, 0
         __?SECT?__
         mov     esi, %%name
+        xor     eax, eax
         xor     edx, edx
         xor     ecx, ecx
         call    proc_spawn
@@ -129,6 +130,7 @@ selftest_procs:
 
         ; --- Чужого потомка не ждут; сирот убирает ядро ---
         mov     esi, st_spin
+        xor     eax, eax
         mov     edx, 999                ; «родитель» — не мы
         mov     ecx, 1                  ; ждать его некому
         call    proc_spawn
@@ -238,6 +240,7 @@ selftest_procs:
 
 ; st_run: ESI -> имя -> EAX = код возврата (0xDEADDEAD — не запустилась)
 st_run:
+        xor     eax, eax
         xor     edx, edx
         xor     ecx, ecx
         call    proc_spawn

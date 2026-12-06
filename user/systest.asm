@@ -167,3 +167,4 @@ msg_len equ     $ - msg
 nofile  db      `/NO/SUCH.TXT`, 0
 noprog  db      `nosuch`, 0
 hello   db      `hello`, 0
+        PE_END

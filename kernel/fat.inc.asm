@@ -58,7 +58,8 @@ FS_E_DISKFULL   equ 15                  ; запись: нет свободны�
 FS_E_NOTEMPTY   equ 16                  ; удаление: каталог не пуст
 FS_E_BUSY       equ 17                  ; удаление: файл или каталог открыт
 FS_E_DENIED     equ 18                  ; запись: «только чтение», «..», корень
-FS_E_LAST       equ FS_E_DENIED
+FS_E_NODEV      equ 19                  ; путь: нет такого диска (/hdN/)
+FS_E_LAST       equ FS_E_NODEV
 
 ; Поля записи каталога сверх include/fat16.inc.asm
 DIR_NTRES       equ 12                  ; флаги строчных букв (Windows NT)
@@ -938,6 +939,8 @@ fs_case:
 ;  «.» — этот каталог, «..» — родитель. Имена сравниваются без учёта
 ;  регистра — и с длинным именем, и с коротким: «/DOCS/ALONGF~1.TXT»
 ;  и «/docs/a long file name.txt» — один и тот же файл.
+;  Префикс устройства: «/hd0/...» — то же, что «/...» (диск 0, с которого
+;  загрузилась система); «/hdN/...» с другим N — FS_E_NODEV.
 ; ----------------------------------------------------------------------------
 fs_open:
         push    ebx
@@ -947,6 +950,8 @@ fs_open:
         push    edi
         cmp     byte [fs_mounted], 0
         je      .novolume
+        call    fs_device_prefix        ; «/hd0» — отбросить
+        jc      .fail
         mov     cl, [esi]
         cmp     cl, '/'
         je      .from_root
@@ -1042,6 +1047,72 @@ fs_open:
         pop     edx
         pop     ecx
         pop     ebx
+        stc
+        ret
+
+; ----------------------------------------------------------------------------
+;  fs_device_prefix — префикс устройства в абсолютном пути
+;  Вход: ESI -> путь
+;  Выход: CF = 0 — ESI -> путь без префикса (не было префикса — тот же);
+;         CF = 1 — EAX = FS_E_NODEV
+;  «/hd0», «/HD0/docs» — диск 0: префикс отбрасывается («/hd0» -> «/»).
+;  Пока том один, и это всегда загрузочный раздел диска 0; когда томов
+;  станет больше, здесь будет выбор тома. «/hdd», «/hd0x» — обычные имена.
+; ----------------------------------------------------------------------------
+fs_device_prefix:
+        push    ecx
+        push    edx
+        push    edi
+        mov     cl, [esi]
+        call    fs_is_separator
+        jne     .none                   ; относительный путь
+        test    cl, cl
+        jz      .none
+        mov     al, [esi + 1]
+        or      al, 0x20                ; без учёта регистра
+        cmp     al, 'h'
+        jne     .none
+        mov     al, [esi + 2]
+        or      al, 0x20
+        cmp     al, 'd'
+        jne     .none
+        lea     edi, [esi + 3]
+        xor     edx, edx                ; номер диска
+        mov     cl, [edi]
+        sub     cl, '0'
+        cmp     cl, 9
+        ja      .none                   ; «/hd» без цифр — обычное имя
+.digit:
+        movzx   ecx, byte [edi]
+        sub     ecx, '0'
+        cmp     ecx, 9
+        ja      .digits_end
+        imul    edx, 10
+        add     edx, ecx
+        and     edx, 0xFFFF             ; длинное число — всё равно не 0
+        inc     edi
+        jmp     .digit
+.digits_end:
+        mov     cl, [edi]
+        call    fs_is_separator
+        jne     .none                   ; «/hd0x» — обычное имя
+        test    edx, edx
+        jnz     .nodev
+        mov     esi, edi                ; «/hd0/a» -> «/a»
+        cmp     byte [esi], 0
+        jne     .none
+        mov     esi, fs_root_path       ; «/hd0» -> «/»
+.none:
+        pop     edi
+        pop     edx
+        pop     ecx
+        clc
+        ret
+.nodev:
+        mov     eax, FS_E_NODEV
+        pop     edi
+        pop     edx
+        pop     ecx
         stc
         ret
 
@@ -1711,7 +1782,7 @@ fs_error_names:
         dd      str_fs_notdir, str_fs_isdir, str_fs_nohandles, str_fs_nomem
         dd      str_fs_io, str_fs_corrupt, str_fs_range, str_fs_empty
         dd      str_fs_exists, str_fs_badname, str_fs_dirfull, str_fs_diskfull
-        dd      str_fs_notempty, str_fs_busy, str_fs_denied
+        dd      str_fs_notempty, str_fs_busy, str_fs_denied, str_fs_nodev
 str_fs_ok       db 'no error', 0
 str_fs_badid    db 'bad file ID', 0
 str_fs_novolume db 'no volume mounted', 0
@@ -1731,6 +1802,8 @@ str_fs_diskfull db 'disk is full', 0
 str_fs_notempty db 'directory is not empty', 0
 str_fs_busy     db 'file or directory is open', 0
 str_fs_denied   db 'access denied', 0
+str_fs_nodev    db 'no such disk', 0
+fs_root_path    db '/', 0
 
         section .bss
         alignb  4

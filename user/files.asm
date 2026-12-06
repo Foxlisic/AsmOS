@@ -151,3 +151,4 @@ fail:
 
 path    db      `/PTEST.TXT`, 0
 dir     db      `/PDIR`, 0
+        PE_END

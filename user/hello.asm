@@ -10,3 +10,4 @@ start:
         call    print_uint
         PRINT   `.\n`
         EXIT    0
+        PE_END

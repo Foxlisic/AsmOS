@@ -260,7 +260,7 @@ sys_wait:
         mov     eax, ebx
         jmp     proc_wait
 
-; SYS_SPAWN: EBX -> имя программы
+; SYS_SPAWN: EBX -> имя встроенной программы или путь к файлу (от корня)
 sys_spawn:
         sub     esp, SYS_PATH_MAX
         mov     esi, ebx
@@ -271,6 +271,7 @@ sys_spawn:
         mov     edx, [cur_proc]
         mov     edx, [edx + proc.pid]
         xor     ecx, ecx                ; родитель будет ждать
+        xor     eax, eax                ; путь — от корня
         call    proc_spawn
 .done:
         lea     esp, [esp + SYS_PATH_MAX] ; LEA флагов не меняет

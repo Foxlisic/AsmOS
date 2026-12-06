@@ -31,7 +31,7 @@ endstruc
   %rep %0
 prog_name_%1    db      %str(%1), 0
         align   4
-prog_image_%1:  incbin  %str(build/user/%1.bin)
+prog_image_%1:  incbin  %str(build/user/%1.exe)
 prog_end_%1:
     %rotate 1
   %endrep

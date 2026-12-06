@@ -11,3 +11,4 @@ start:
         mov     dword [ebx], 0xDEAD
         PRINT   `nullptr: still alive?!\n`
         EXIT    0
+        PE_END

@@ -335,27 +335,47 @@ sched_yield:
 ; ============================================================================
 
 ; ----------------------------------------------------------------------------
-;  proc_spawn — запустить встроенную программу
-;  Вход: ESI -> имя программы, EDX = pid родителя, ECX = 1 — уберёт ядро
-;        (родитель ждать не будет)
-;  Выход: CF = 0 — EAX = pid; CF = 1 — EAX = E_NOPROC / E_NOMEM
+;  proc_spawn — запустить программу
+;  Вход: ESI -> имя встроенной программы или путь к файлу PE,
+;        EAX = FILE_ID каталога для относительного пути (0 — корень),
+;        EDX = pid родителя, ECX = 1 — уберёт ядро (родитель ждать не будет)
+;  Выход: CF = 0 — EAX = pid; CF = 1 — EAX = E_NOPROC (нет программы),
+;         E_NOEXEC (не PE для AsmOS), E_NOMEM или код файловой системы
 ;
-;  1. Найти программу (kernel/progs.inc.asm) и свободное место в таблице.
-;  2. Каталог страниц: копия записей ядра 0..255, остальное пусто.
-;  3. Программа — в кадры, отображённые с USER_BASE (кольцо 3, запись).
-;  4. Стек: одна страница под USER_STACK_TOP, остальное — по требованию.
-;  5. Стек ядра, а на нём — кадр прерывания, как будто процесс вошёл в
-;     ядро из своей первой команды, и кадр sched_switch с адресом
+;  1. Найти и прочитать образ (exec_open): встроенный или файл. Это
+;     единственный шаг, на котором процесс может уснуть (чтение диска);
+;     всё дальше выполняется без сна — таблицу процессов никто не
+;     изменит посередине.
+;  2. Проверить заголовки PE (pe_check).
+;  3. Свободное место в таблице, структура proc.
+;  4. Каталог страниц: копия записей ядра 0..255, остальное пусто.
+;  5. Заголовки и секции — в кадры с USER_BASE (pe_map).
+;  6. Стек: одна страница под USER_STACK_TOP, остальное — по требованию.
+;  7. Стек ядра, а на нём — кадр прерывания, как будто процесс вошёл в
+;     ядро из своей точки входа, и кадр sched_switch с адресом
 ;     возврата proc_first_run. Первый же sched_switch на этот процесс
 ;     «вернётся» туда, а оттуда через isr_return — IRETD в кольцо 3.
 ; ----------------------------------------------------------------------------
+SP_NAME         equ 0                   ; локальные переменные proc_spawn
+SP_BUF          equ 4                   ; (на стеке над кадром PUSHAD)
+SP_SIZE         equ 8
+SP_OWNED        equ 12
+SP_REGS         equ 16                  ; кадр PUSHAD
+SP_EAX          equ SP_REGS + 28
+SP_ECX          equ SP_REGS + 24
+SP_EDX          equ SP_REGS + 20
+
 proc_spawn:
         pushad
-        mov     [spawn_parent], edx
-        mov     [spawn_autoreap], ecx
-        call    prog_find               ; ESI -> имя -> EBX -> описание
-        jc      .noproc
-        mov     [spawn_prog], ebx
+        call    exec_open               ; EAX = образ, ECX, EDX, EBX
+        jc      .fail_code
+        push    edx                     ; SP_OWNED
+        push    ecx                     ; SP_SIZE
+        push    eax                     ; SP_BUF
+        push    ebx                     ; SP_NAME
+        mov     esi, eax
+        call    pe_check
+        jc      .noexec
         ; --- Место в таблице ---
         mov     ecx, 1                  ; 0 — процесс ядра
 .slot:
@@ -366,7 +386,6 @@ proc_spawn:
         jb      .slot
         jmp     .nomem
 .have_slot:
-        mov     [spawn_slot], ecx
         push    ecx
         mov     ecx, proc_size
         call    kzalloc
@@ -385,32 +404,11 @@ proc_spawn:
         mov     ecx, PG_ENTRIES - (KERNEL_SPACE_END >> PG_DIR_SHIFT)
         xor     eax, eax
         rep     stosd                   ; пространство программы пусто
-        ; --- Образ программы ---
-        mov     ebx, [spawn_prog]
-        mov     esi, [ebx + prog_desc.start]
-        mov     edx, [ebx + prog_desc.size]
-        mov     edi, USER_BASE
-.image:
-        call    proc_map_zero           ; EDI = адрес -> EAX = кадр
+        ; --- Образ: заголовки и секции ---
+        mov     esi, [esp + SP_BUF]
+        call    pe_map                  ; EAX = точка входа
         jc      .free
-        push    edi
-        push    esi
-        mov     edi, eax                ; кадр — «один в один»
-        mov     ecx, PAGE_SIZE
-        cmp     ecx, edx
-        jbe     .copy
-        mov     ecx, edx
-.copy:
-        sub     edx, ecx
-        rep     movsb
-        pop     esi
-        pop     edi
-        add     esi, PAGE_SIZE
-        add     edi, PAGE_SIZE
-        test    edx, edx
-        jg      .image
-        mov     [ebp + proc.brk_start], edi
-        mov     [ebp + proc.brk], edi
+        mov     esi, eax                ; ESI = точка входа
         ; --- Стек программы: первая страница ---
         mov     edi, USER_STACK_TOP - PAGE_SIZE
         call    proc_map_zero
@@ -422,7 +420,7 @@ proc_spawn:
         mov     [ebp + proc.kstack], eax
         add     eax, PROC_KSTACK_PAGES * PAGE_SIZE
         mov     [ebp + proc.kstack_top], eax
-        ; Кадр прерывания: регистры 0, EIP = начало программы
+        ; Кадр прерывания: регистры 0, EIP = точка входа
         mov     edi, eax
         sub     edi, int_frame_size
         push    edi
@@ -434,7 +432,7 @@ proc_spawn:
         mov     dword [edi + int_frame.fs], USER_DS
         mov     dword [edi + int_frame.es], USER_DS
         mov     dword [edi + int_frame.ds], USER_DS
-        mov     dword [edi + int_frame.eip], USER_BASE
+        mov     [edi + int_frame.eip], esi
         mov     dword [edi + int_frame.cs], USER_CS
         mov     dword [edi + int_frame.eflags], EFLAGS_IF | 2 ; бит 1 всегда 1
         mov     dword [edi + int_frame.user_esp], USER_STACK_TOP
@@ -451,8 +449,7 @@ proc_spawn:
         mov     dword [ebp + proc.fds + 0], FD_KEYBOARD
         mov     dword [ebp + proc.fds + 4], FD_CONSOLE
         mov     dword [ebp + proc.fds + 8], FD_CONSOLE
-        mov     esi, [spawn_prog]
-        mov     esi, [esi + prog_desc.name]
+        mov     esi, [esp + SP_NAME]
         lea     edi, [ebp + proc.name]
         mov     ecx, PROC_NAME_LEN - 1
 .name:
@@ -460,20 +457,22 @@ proc_spawn:
         stosb
         test    al, al
         loopnz  .name
-        mov     eax, [spawn_parent]
+        mov     eax, [esp + SP_EDX]
         mov     [ebp + proc.parent], eax
-        mov     eax, [spawn_autoreap]
+        mov     eax, [esp + SP_ECX]
         mov     [ebp + proc.autoreap], eax
         pushfd
         cli
         mov     eax, [next_pid]
         inc     dword [next_pid]
         mov     [ebp + proc.pid], eax
-        mov     [esp + 4 + 28], eax     ; результат (EAX в кадре PUSHAD)
+        mov     [esp + 4 + SP_EAX], eax ; результат (над ним — PUSHFD)
         mov     dword [ebp + proc.state], P_READY
         mov     ecx, [ebp + proc.slot]
         mov     [procs + ecx * 4], ebp  ; с этого момента его видит
         popfd                           ; планировщик
+        call    .release
+        add     esp, SP_REGS
         popad
         clc
         ret
@@ -481,14 +480,28 @@ proc_spawn:
         mov     ebx, ebp
         call    proc_free
 .nomem:
-        popad
         mov     eax, E_NOMEM
+        jmp     .fail
+.noexec:
+        mov     eax, E_NOEXEC
+.fail:
+        call    .release
+        add     esp, SP_REGS
+.fail_code:
+        mov     [esp + 28], eax
+        popad
         stc
         ret
-.noproc:
-        popad
-        mov     eax, E_NOPROC
-        stc
+; Отдать буфер с образом файла (встроенный образ — не наш). Вызывается
+; из proc_spawn: локальные переменные — над адресом возврата
+.release:
+        push    eax
+        push    edx
+        mov     eax, [esp + 12 + SP_BUF]
+        mov     edx, [esp + 12 + SP_OWNED]
+        call    exec_close
+        pop     edx
+        pop     eax
         ret
 
 ; proc_first_run — сюда «возвращается» первый sched_switch на новый
@@ -500,8 +513,16 @@ proc_first_run:
 
 ; proc_map_zero: EBP -> proc, EDI = адрес в пространстве программы.
 ; Отобразить туда обнулённый кадр (кольцо 3, запись).
+; proc_map_page: то же, права — в ECX (PG_USER, PG_WRITE).
 ; Выход: CF = 0 — EAX = кадр; CF = 1 — нет памяти
 proc_map_zero:
+        push    ecx
+        mov     ecx, PG_WRITE | PG_USER
+        call    proc_map_page
+        pop     ecx
+        ret
+
+proc_map_page:
         push    ebx
         push    ecx
         push    edx
@@ -516,7 +537,7 @@ proc_map_zero:
         pop     edx                     ; кадр
         mov     ebx, [ebp + proc.page_dir]
         mov     eax, [esp]              ; адрес
-        mov     ecx, PG_WRITE | PG_USER
+        mov     ecx, [esp + 8]          ; права
         call    vmm_map_page
         jc      .unmap
         mov     eax, edx
@@ -971,10 +992,6 @@ sched_idle_ticks    resd 1
 sched_idle_loops    resd 1
 pf_kernel_syncs     resd 1
 pf_stack_pages      resd 1
-spawn_parent        resd 1              ; рабочие переменные proc_spawn
-spawn_autoreap      resd 1
-spawn_prog          resd 1
-spawn_slot          resd 1
 need_resched        resb 1
         alignb  4
 proc0               resb proc_size      ; процесс ядра
