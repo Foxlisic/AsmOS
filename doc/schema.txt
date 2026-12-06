@@ -309,7 +309,9 @@ call  pic_init   "8259: IRQ → векторы 20h..2Fh"
 call  timer_init "Таймер 8254: 100 Гц, IRQ 0"
 call  kbd_init   "Клавиатура: IRQ 1, переключатели, светодиоды"
 call  paging_init "Страничная организация: «один в один», страница 0 пуста"
+call  kheap_init "Куча ядра: окно 0x30000000, первые 16 КиБ"
 step  -          "Разрешить NMI; STI — прерывания пошли"
+call  ata_init   "Диски: IDENTIFY, прерывания IRQ 14/15, сторож на тике"
 call  interrupt  "С этого момента в любой момент: прерывание"
 step  -          "[SELFTEST] самопроверка и выход из QEMU"
 step  -          "print_system_info: сведения из boot_info"
@@ -554,11 +556,11 @@ end
 #  Страничная организация — kernel/paging.inc.asm
 # ============================================================================
 proc paging_init kernel/paging.inc.asm paging_init "paging_init — включение страничной организации"
-| Пространство ядра 0..1 ГиБ: вся физическая память «один в один», виртуальный адрес = физическому.
-check -          "Памяти больше 1 ГиБ?" else=.fits "Нет — вся память доступна ядру"
-step  -          "pmm_mark_range: память выше 1 ГиБ не раздавать"
+| Пространство ядра 0..1 ГиБ: физическая память «один в один» (до 768 МиБ), выше — куча ядра.
+check -          "Памяти больше 768 МиБ?" else=.fits "Нет — вся память доступна ядру"
+step  -          "pmm_mark_range: память выше 768 МиБ не раздавать"
 step  .fits      "Каталог страниц — кадр у PMM, обнулить"
-step  .not_below "Докуда отображать: вся память, не меньше 1 МиБ, не больше 1 ГиБ"
+step  .not_below "Докуда отображать: вся память, не меньше 1 МиБ, не больше 768 МиБ"
 loop  .map       "Страницы с 0x1000: vmm_map_page, физический = виртуальный"
 step  .flags     "Образ ядра (.text, .rodata) — без PG_WRITE"
 step  .mapped    "CR3 = каталог"
@@ -601,6 +603,153 @@ ret   "возврат"
 end
 
 # ============================================================================
+#  Куча ядра — kernel/heap.inc.asm
+# ============================================================================
+proc kheap_init kernel/heap.inc.asm kheap_init "kheap_init — пустая куча"
+step  kheap_init "heap_end = KHEAP_START (0x30000000)"
+call  kheap_grow "Отобразить KHEAP_INITIAL (16 КиБ): один свободный блок"
+check .ok        "Получилось?" fail=- "kpanic «no memory for the kernel heap»"
+ret   "возврат"
+end
+
+proc kmalloc kernel/heap.inc.asm kmalloc "kmalloc — выделить блок"
+| Блок: [размер|занят][сигнатура] данные … [размер|занят]. Корзина k — свободные блоки от 2^k до 2^(k+1)−1 байт.
+check -          "1 ≤ ECX ≤ 256 МиБ?" fail=.fail "CF = 1"
+step  -          "Размер блока = данные + 12, вверх до 8, не меньше 24"
+step  .search    "BSR: класс размера c"
+loop  .scan      "Корзина c: первый блок не меньше нужного"
+check .bigger    "Есть непустая корзина старше c? (маска & −2<<c, BSF)" else=.grow "Нет — расти"
+call  kheap_grow "Отобразить недостающие страницы, искать снова"
+step  .found     "heap_bin_remove: забрать блок из корзины"
+check -          "Остаток ≥ 24 байт?" else=.whole "Нет — отдать блок целиком"
+step  -          "Отрезать: наш блок + свободный остаток в его корзину"
+ret   "EAX = блок + 8 (данные), CF = 0"
+end
+
+proc kfree kernel/heap.inc.asm kfree "kfree — вернуть блок"
+check -          "EAX = 0?" else=.null "kfree(NULL) — ничего не делать"
+step  kheap_check_ptr "kheap_check_ptr: сигнатура, размер, метка в конце"
+check .valid     "Да?" fail=- "kpanic: not a heap block / double free / damaged"
+step  -          "Сигнатура = 'FREE' сразу (повторный kfree будет пойман)"
+check -          "Следующий блок свободен?" else=.no_next "Нет"
+step  -          "Влить следующий в наш (убрать его из корзины)"
+check .no_next   "Предыдущий свободен? (метка прямо перед блоком)" else=.no_prev "Нет"
+step  -          "Влиться в предыдущий"
+call  heap_trim  "Последний блок больше 64 КиБ — страницы обратно в PMM"
+step  -          "heap_set_free, heap_bin_insert"
+ret   "возврат"
+end
+
+proc kheap_grow kernel/heap.inc.asm kheap_grow "kheap_grow — расширить кучу"
+step  kheap_grow "Свободный хвост кучи уже есть — нужно только недостающее"
+check -          "Хватит свободных кадров и места в окне?" fail=.fail "CF = 1, куча не меняется"
+loop  .page      "pmm_alloc_page + vmm_map_page — следующая страница окна"
+step  .mapped    "Новая область — свободный блок, слить с хвостом, в корзину"
+ret   "CF = 0"
+end
+
+proc heap_trim kernel/heap.inc.asm heap_trim "heap_trim — отдать хвост"
+check -          "Блок последний и больше 64 КиБ?" else=.done "Нет — ничего"
+step  -          "Новый конец: блок + 24 байта, вверх до страницы, не меньше 16 КиБ кучи"
+loop  .unmap     "vmm_unmap_page + pmm_free_page с конца"
+ret   "EAX = новый размер блока"
+end
+
+# ============================================================================
+#  События — kernel/event.inc.asm
+# ============================================================================
+proc event_wait kernel/event.inc.asm event_wait "event_wait — ждать события"
+| Запрос отправлен, ID события получен; результат принесёт прерывание (event_signal).
+check .if_ok     "Прерывания разрешены?" fail=- "kpanic: событие не наступит никогда"
+step  -          "Срок в тиках (0 — без срока)"
+loop  .loop      "CLI; найти событие по ID (ячейка + поколение)"
+check -          "Событие наступило?" else=.sleep "Нет"
+step  .signaled  "Забрать результат, освободить ячейку"
+ret   "EAX = код, CF = код ≠ 0"
+end
+
+proc event_signal kernel/event.inc.asm event_signal "event_signal — событие произошло"
+| Вызывается из обработчика прерывания.
+call  event_find "Ячейка по ID: совпадает ли поколение"
+check -          "Событие ждёт сигнала?" fail=.twice "CF = 1: отменено или уже сигналено"
+step  -          "Сначала результат, потом состояние SIGNALED"
+ret   "CF = 0"
+end
+
+proc event_find kernel/event.inc.asm event_find "event_find — ячейка по ID"
+step  event_find "Ячейка = ID & 63"
+check -          "ID в ячейке совпадает и она занята?" fail=.bad "CF = 1: устаревший или неверный ID"
+ret   "EDI -> ячейка"
+end
+
+# ============================================================================
+#  Диск ATA PIO — kernel/ata.inc.asm
+# ============================================================================
+proc ata_init kernel/ata.inc.asm ata_init "ata_init — найти диски"
+loop  .drive     "4 устройства: nIEN = 1, ata_identify"
+step  -          "irq_set_handler(14, 15), timer_add_hook(ata_tick)"
+loop  .channel   "Канал с жёстким диском: nIEN = 0, pic_unmask"
+ret   "возврат"
+end
+
+proc ata_identify kernel/ata.inc.asm ata_identify "ata_identify — команда IDENTIFY"
+check -          "Шина не «плавает» (FFh)?" fail=.done "Канала нет"
+step  .master    "Выбрать master/slave, 400 нс; команда ECh"
+check -          "Состояние не 0?" fail=.done "Устройства нет"
+loop  .busy      "Ждать снятия BSY (до 2 с по тикам)"
+check .not_busy  "Подпись 14h/EBh в регистрах цилиндра?" fail=.done "ATAPI (CD-ROM): пока не поддержан"
+loop  .drq       "Ждать DRQ"
+step  .read      "REP INSW: 256 слов ответа"
+step  -          "Слово 49 — LBA; 60..61 — размер; 1/3/6 — геометрия; 27..46 — название"
+ret   "возврат"
+end
+
+proc ata_submit kernel/ata.inc.asm ata_submit "ata_read / ata_write — запрос в очередь"
+| Возвращает номер события сразу; работу делают IRQ 14/15.
+check -          "Диск есть, 1..256 секторов, не за концом диска?" fail=.no_drive "CF = 1: ATA_E_NODRIVE / RANGE"
+check -          "Место в очереди и событие есть?" fail=.busy "CF = 1: ATA_E_BUSY"
+step  -          "event_alloc; заполнить запрос в хвосте очереди"
+check -          "Драйвер простаивал?" else=.queued "Нет — запрос дождётся очереди"
+call  ata_start  "Запустить"
+ret   "EAX = ID события"
+end
+
+proc ata_start kernel/ata.inc.asm ata_start "ata_start — запустить первый запрос"
+check -          "Канал свободен (нет BSY, DRQ)?" fail=.done "Нет — попробует сторож"
+check -          "Диск понимает LBA?" else=.chs "Нет — ata_lba_to_chs"
+step  .device    "Регистры: устройство, число секторов, адрес; команда 20h/30h"
+step  -          "Срок ответа; фаза RUN"
+check -          "Запись?" else=.done "Чтение: дальше — IRQ на каждый сектор"
+step  -          "ata_write_first: дождаться DRQ, отдать первый сектор (REP OUTSW)"
+ret   "возврат"
+end
+
+proc ata_irq kernel/ata.inc.asm ata_irq "IRQ 14 / 15 — диск готов"
+step  ata_irq    "Прочитать состояние (+7): снимает запрос прерывания"
+check -          "Ждём прерывания от этого канала?" fail=.unexpected "ata_unexpected++"
+check -          "ERR или DF?" fail=.error "ata_complete(ATA_E_DEVICE + регистры)"
+check -          "Чтение?" else=.write "Запись или FLUSH"
+step  .read      "REP INSW — сектор в буфер; последний — ata_complete(ATA_OK)"
+step  .write     "Сектор записан: ещё есть — REP OUTSW; последний — FLUSH CACHE"
+step  .flush     "Ответ на FLUSH — ata_complete(ATA_OK)"
+ret   "EOI пошлёт диспетчер"
+end
+
+proc ata_complete kernel/ata.inc.asm ata_complete "ata_complete — запрос завершён"
+step  ata_complete "ata_dequeue: event_signal(событие, код), убрать из очереди"
+call  ata_start  "Сразу — следующий запрос"
+ret   "возврат"
+end
+
+proc ata_tick kernel/ata.inc.asm ata_tick "ata_tick — сторож на каждом тике"
+check -          "Есть работа?" else=.done "IDLE — ничего"
+step  .start     "WAIT: ata_start ещё раз; канал занят дольше срока — таймаут"
+check -          "RUN / WRITE_DRQ: срок истёк?" fail=.timeout "ATA_E_TIMEOUT; SRST; фаза RESET"
+step  .reset     "RESET: BSY снят (или срок вышел) — WAIT, ata_start"
+ret   "возврат"
+end
+
+# ============================================================================
 #  Монитор ядра — kernel/monitor.inc.asm
 # ============================================================================
 proc monitor kernel/monitor.inc.asm monitor "monitor — монитор ядра"
@@ -615,6 +764,28 @@ step  .found     "Вызвать подпрограмму команды (ESI �
 call  cmd_memtest  "Например, memtest"
 call  cmd_membench "или membench"
 call  cmd_vm       "или vm"
+call  cmd_heaptest "или heaptest"
+call  cmd_sector   "или sector"
+end
+
+proc cmd_sector kernel/disktest.inc.asm cmd_sector "sector — чтение сектора по шагам"
+step  .offset_ok "kmalloc(512) — буфер"
+call  ata_submit "ata_read: запрос в очередь, ID события"
+call  event_wait "Ждать события"
+step  -          "Время ответа; dump_256 — половина сектора"
+ret   "kfree(буфер)"
+end
+
+proc cmd_heaptest kernel/heaptest.inc.asm cmd_heaptest "heaptest — нагрузка на кучу"
+call  heap_stress  "N случайных kmalloc/kfree на 64 ячейках"
+ret   "Время, счётчики, проверка кучи, возврат страниц"
+end
+
+proc heap_stress kernel/heaptest.inc.asm heap_stress "heap_stress — случайные kmalloc/kfree"
+loop  .op        "Случайная ячейка: пуста — kmalloc и заполнить байтом, занята — проверить и kfree"
+step  .after     "Каждые 256 операций — kheap_check"
+loop  .free_all  "Освободить оставшиеся блоки"
+ret   "CF = 0 — всё сошлось"
 end
 
 proc cmd_vm kernel/monitor.inc.asm cmd_vm "vm — отображения каталога ядра"

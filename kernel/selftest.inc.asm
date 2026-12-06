@@ -14,7 +14,12 @@
 ;      исчерпание всей памяти, совпадение всех способов поиска;
 ;    - страничная организация: отображение «один в один», ловушка
 ;      нулевого указателя, отображение, замена, снятие, сброс TLB,
-;      защита кода ядра от записи.
+;      защита кода ядра от записи;
+;    - куча ядра: выделение, слияние, рост и возврат страниц, проверки
+;      неверных указателей, случайная нагрузка;
+;    - события: сигнал, проверка, ожидание, срок, устаревшие номера;
+;    - диск ATA: чтение по прерываниям, очередь, CHS, запись с
+;      восстановлением, отказы, сторож зависшего диска.
 ;
 ;  Результат сообщается двумя путями:
 ;    - на экран (и в отладочную консоль QEMU, если есть -DDEBUGCON);
@@ -78,6 +83,9 @@ selftest:
         call    selftest_keyboard
         call    selftest_pmm
         call    selftest_paging
+        call    selftest_heap
+        call    selftest_events
+        call    selftest_ata
         KPRINTF `Total: %u passed, %u failed\n`, \
                 dword [selftest_passed], dword [selftest_failed]
         mov     eax, [selftest_failed]
@@ -526,6 +534,8 @@ st_handler_skip2:
 ;  Тесты менеджера физической памяти
 ; ============================================================================
 ST_BENCH_ALLOCS     equ 500
+DISK_SECTORS_EXPECTED equ 32 * 16 * 63  ; геометрия образа из Makefile
+ST_ATA_FAKE_IO      equ 0x1E8           ; третий канал IDE: в QEMU пуст
 
 selftest_pmm:
         KPRINTF `Self-test: physical memory\n`
@@ -926,6 +936,696 @@ selftest_paging:
         call    int_set_handler
         ret
 
+; ============================================================================
+;  Тесты кучи ядра
+; ============================================================================
+ST_HEAP_BIG     equ 100000              ; больше начальной кучи
+ST_HEAP_STRESS  equ 4000
+
+; ST_HEAP_OK "описание" — kheap_check не нашёл ошибок
+%macro ST_HEAP_OK 1
+        call    kheap_check
+        setnc   al
+        cmp     al, 1
+        ST_CHECK %1
+%endmacro
+
+; ST_HEAP_FREE_BLOCKS n, "описание" — после kheap_check свободных блоков n
+%macro ST_HEAP_FREE_BLOCKS 2
+        call    kheap_check
+        jc      %%bad
+        cmp     dword [heap_stat_free_blocks], %1
+        jmp     %%done
+%%bad:
+        or      esp, esp
+%%done:
+        ST_CHECK %2
+%endmacro
+
+selftest_heap:
+        KPRINTF `Self-test: kernel heap\n`
+        mov     ebp, [pmm_free_count]
+
+        ; --- Исходное состояние ---
+        ST_HEAP_FREE_BLOCKS 1, "heap is consistent: one free block"
+        cmp     dword [heap_end], KHEAP_START + KHEAP_INITIAL
+        ST_CHECK "initial heap size"
+
+        ; --- Простые выделения ---
+        mov     ecx, 1
+        call    kmalloc
+        mov     esi, eax                ; ESI = A (1 байт)
+        jc      .a_bad
+        call    st_heap_ptr_ok
+.a_bad:
+        ST_CHECK "kmalloc(1) returns an aligned heap address"
+        mov     ecx, 100
+        call    kmalloc
+        mov     edi, eax                ; EDI = B (100 байт)
+        jc      .b_bad
+        call    st_heap_ptr_ok
+        jnz     .b_bad
+        cmp     edi, esi
+        je      .b_bad                  ; совпали: ZF = 1 — исправим ниже
+        cmp     eax, eax
+        jmp     .b_done
+.b_bad:
+        or      esp, esp
+.b_done:
+        ST_CHECK "kmalloc(100) returns another block"
+        mov     byte [esi], 0xAA        ; заполнить оба блока целиком
+        push    edi
+        mov     al, 0xBB
+        mov     ecx, 100
+        rep     stosb
+        pop     edi
+        ST_HEAP_OK "writing whole blocks keeps the heap intact"
+        cmp     byte [esi], 0xAA
+        ST_CHECK "blocks do not overlap"
+
+        xor     ecx, ecx
+        call    kmalloc
+        setc    al
+        cmp     al, 1
+        ST_CHECK "kmalloc(0) fails"
+        mov     ecx, KHEAP_MAX_ALLOC + 1
+        call    kmalloc
+        setc    al
+        cmp     al, 1
+        ST_CHECK "kmalloc(more than the heap window) fails"
+        mov     ecx, [pmm_free_count]   ; в окно кучи помещается, но
+        add     ecx, 16                 ; свободных кадров столько нет
+        shl     ecx, PAGE_SHIFT
+        call    kmalloc
+        setc    al
+        cmp     al, 1
+        ST_CHECK "kmalloc(more than free memory) fails"
+        cmp     dword [heap_end], KHEAP_START + KHEAP_INITIAL
+        ST_CHECK "failed kmalloc does not grow the heap"
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "failed kmalloc takes no pages"
+
+        ; --- Повторное использование и kzalloc ---
+        mov     eax, esi
+        call    kfree
+        mov     ecx, 1
+        call    kmalloc
+        cmp     eax, esi
+        ST_CHECK "freed block is reused"
+        call    kfree
+        mov     eax, edi                ; B был заполнен 0xBB
+        call    kfree
+        mov     ecx, 100
+        call    kzalloc
+        mov     ebx, eax
+        push    edi
+        mov     edi, eax
+        xor     eax, eax
+        mov     ecx, 100
+        repe    scasb
+        pop     edi
+        ST_CHECK "kzalloc returns zeroed memory"
+        mov     eax, ebx
+        call    kfree
+        ST_HEAP_FREE_BLOCKS 1, "everything freed: one free block again"
+
+        ; --- Слияние соседей ---
+        mov     ecx, 200
+        call    kmalloc
+        mov     esi, eax                ; P
+        call    kmalloc
+        mov     edi, eax                ; Q
+        call    kmalloc
+        mov     ebx, eax                ; R — отделяет P+Q от хвоста
+        mov     eax, esi
+        call    kfree
+        mov     eax, edi
+        call    kfree                   ; Q сливается с P
+        ST_HEAP_FREE_BLOCKS 2, "freed neighbours merge (P+Q, tail)"
+        mov     ecx, 400                ; в одиночку ни P, ни Q не хватит
+        call    kmalloc
+        cmp     eax, esi
+        ST_CHECK "merged block satisfies a bigger request"
+        call    kfree
+        mov     eax, ebx
+        call    kfree                   ; R сливается с P+Q и хвостом
+        ST_HEAP_FREE_BLOCKS 1, "freeing the middle block merges both sides"
+
+        ; --- Рост кучи и возврат страниц ---
+        mov     ecx, ST_HEAP_BIG
+        call    kmalloc
+        mov     esi, eax
+        jc      .grow_bad
+        call    st_heap_ptr_ok
+        jnz     .grow_bad
+        mov     eax, [heap_end]
+        cmp     eax, KHEAP_START + KHEAP_INITIAL
+        ja      .grow_ok
+.grow_bad:
+        or      esp, esp
+        jmp     .grow_done
+.grow_ok:
+        cmp     eax, eax
+.grow_done:
+        ST_CHECK "big kmalloc grows the heap"
+        push    edi
+        mov     edi, esi
+        mov     al, 0x5A
+        mov     ecx, ST_HEAP_BIG
+        rep     stosb                   ; все новые страницы отображены
+        pop     edi
+        ST_HEAP_OK "whole big block is writable"
+        mov     eax, esi
+        call    kfree
+        cmp     dword [heap_end], KHEAP_START + KHEAP_INITIAL
+        ST_CHECK "freeing it shrinks the heap back"
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "heap pages are returned to the PMM"
+
+        ; --- Неверные указатели ---
+        mov     ecx, 16
+        call    kmalloc
+        mov     esi, eax
+        inc     eax
+        call    st_heap_rejected
+        ST_CHECK "unaligned pointer is rejected"
+        mov     eax, KERNEL_LOAD_ADDR
+        call    st_heap_rejected
+        ST_CHECK "pointer outside the heap is rejected"
+        lea     eax, [esi + 8]          ; внутри блока, но не его начало
+        call    st_heap_rejected
+        ST_CHECK "pointer into the middle of a block is rejected"
+        ; Выход за границу: 16 байт данных -> блок 32 байта, метка блока —
+        ; в слове по смещению 20 от начала данных
+        mov     ebx, [esi + 20]
+        mov     dword [esi + 20], 0x41414141
+        mov     eax, esi
+        call    st_heap_rejected
+        ST_CHECK "buffer overrun into the footer is detected by kfree"
+        push    esi                     ; kheap_check кладёт в ESI причину
+        call    kheap_check
+        pop     esi
+        setc    al
+        cmp     al, 1
+        ST_CHECK "buffer overrun is detected by kheap_check"
+        mov     [esi + 20], ebx         ; починить
+        mov     eax, esi
+        call    kfree
+        mov     eax, esi
+        push    esi
+        call    kheap_check_ptr
+        setc    al
+        cmp     al, 1
+        jne     .df_done
+        cmp     esi, str_heap_double_free
+.df_done:
+        pop     esi
+        ST_CHECK "double free is detected"
+        xor     eax, eax
+        call    kfree                   ; kfree(0) — ничего не делает
+        ST_HEAP_FREE_BLOCKS 1, "kfree(NULL) is harmless"
+
+        ; --- Случайная нагрузка ---
+        mov     ecx, ST_HEAP_STRESS
+        mov     eax, 12345              ; зерно постоянное: прогон повторяем
+        call    heap_stress
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "random kmalloc/kfree stress keeps blocks and heap intact"
+        ST_HEAP_FREE_BLOCKS 1, "after the stress test the heap is one free block"
+        call    heap_pages_balance
+        ST_CHECK "after the stress test heap pages match the PMM"
+        mov     eax, [heap_end]
+        sub     eax, KHEAP_START
+        cmp     eax, KHEAP_TRIM + PAGE_SIZE
+        setb    al
+        cmp     al, 1
+        ST_CHECK "free tail above the trim threshold is returned"
+        ret
+
+; ============================================================================
+;  Тесты событий
+; ============================================================================
+selftest_events:
+        KPRINTF `Self-test: events\n`
+        mov     ebp, [events_used]
+
+        call    event_alloc
+        mov     esi, eax                ; ESI = событие
+        jc      .alloc_bad
+        test    eax, eax
+        jz      .alloc_bad
+        cmp     eax, eax
+        jmp     .alloc_done
+.alloc_bad:
+        or      esp, esp
+.alloc_done:
+        ST_CHECK "event_alloc returns a non-zero ID"
+        call    event_test
+        jc      .pending_bad
+        jz      .pending_bad
+        cmp     eax, eax
+        jmp     .pending_done
+.pending_bad:
+        or      esp, esp
+.pending_done:
+        ST_CHECK "new event is pending"
+        mov     edx, 0x55
+        call    event_signal
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "event_signal succeeds"
+        mov     eax, esi
+        mov     edx, 0x66
+        call    event_signal            ; второй раз — не принимается
+        setc    al
+        cmp     al, 1
+        ST_CHECK "second signal is refused"
+        mov     eax, esi
+        call    event_test
+        jc      .sig_bad
+        jnz     .sig_bad
+        cmp     edx, 0x55
+        jmp     .sig_done
+.sig_bad:
+        or      esp, esp
+.sig_done:
+        ST_CHECK "event_test sees the signal and its result"
+        mov     eax, esi
+        xor     edx, edx
+        call    event_wait
+        jnc     .wait_bad               ; код не 0 — CF = 1
+        cmp     eax, 0x55
+        jmp     .wait_done
+.wait_bad:
+        or      esp, esp
+.wait_done:
+        ST_CHECK "event_wait returns the result at once"
+        mov     eax, esi
+        call    event_test
+        setc    al
+        cmp     al, 1
+        ST_CHECK "event is freed after event_wait"
+
+        ; Срок ожидания: 30 мс без сигнала
+        call    event_alloc
+        mov     esi, eax
+        call    timer_get_us
+        mov     ebx, eax
+        mov     eax, esi
+        mov     edx, 30
+        call    event_wait
+        jnc     .timeout_bad
+        cmp     eax, EVENT_E_TIMEOUT
+        jne     .timeout_bad
+        call    timer_get_us
+        sub     eax, ebx
+        cmp     eax, 29000
+        jb      .timeout_bad
+        cmp     eax, 51000
+        ja      .timeout_bad
+        cmp     eax, eax
+        jmp     .timeout_done
+.timeout_bad:
+        or      esp, esp
+.timeout_done:
+        ST_CHECK "event_wait(30 ms) times out after 30..50 ms"
+        mov     eax, esi
+        call    event_test
+        jc      .kept_bad
+        jz      .kept_bad
+        cmp     eax, eax
+        jmp     .kept_done
+.kept_bad:
+        or      esp, esp
+.kept_done:
+        ST_CHECK "event survives a timeout"
+        mov     eax, esi
+        call    event_free
+        mov     eax, esi
+        xor     edx, edx
+        call    event_signal
+        setc    al
+        cmp     al, 1
+        ST_CHECK "signal after event_free is ignored"
+
+        ; Устаревший номер: ячейка отдана новому событию
+        call    event_alloc
+        mov     esi, eax
+        call    event_free
+        call    event_alloc
+        mov     edi, eax                ; та же ячейка, другое поколение
+        mov     eax, esi
+        xor     edx, edx
+        call    event_wait
+        jnc     .stale_bad
+        cmp     eax, EVENT_E_INVALID
+        jmp     .stale_done
+.stale_bad:
+        or      esp, esp
+.stale_done:
+        ST_CHECK "stale ID is rejected (generation check)"
+        mov     eax, edi
+        call    event_free
+
+        ; Все ячейки
+        xor     ecx, ecx
+.grab:
+        call    event_alloc
+        jc      .grabbed
+        mov     [st_event_ids + ecx * 4], eax
+        inc     ecx
+        jmp     .grab
+.grabbed:
+        mov     eax, EVENT_SLOTS
+        sub     eax, ebp
+        cmp     ecx, eax
+        ST_CHECK "all event slots can be taken, then event_alloc fails"
+.release:
+        dec     ecx
+        js      .released
+        mov     eax, [st_event_ids + ecx * 4]
+        call    event_free
+        jmp     .release
+.released:
+        cmp     ebp, [events_used]
+        ST_CHECK "all events are returned"
+        ret
+
+; ============================================================================
+;  Тесты диска ATA (QEMU: диск 0 — наш образ)
+; ============================================================================
+ST_ATA_CHS_LBA  equ 5000                ; цилиндр 4, головка 15, сектор 24
+ST_ATA_CHS_FIRST equ 60                 ; 60..67 — через границу головки
+
+selftest_ata:
+        KPRINTF `Self-test: ATA disk\n`
+        mov     ebp, [events_used]
+        mov     ecx, 16 * ATA_SECTOR
+        call    kmalloc
+        mov     [st_ata_buf], eax
+        mov     ebx, ata_drives         ; диск 0
+
+        ; --- Опознание ---
+        cmp     byte [ebx + ata_drive.type], ATA_TYPE_ATA
+        jne     .id_bad
+        cmp     byte [ebx + ata_drive.lba], 1
+        jne     .id_bad
+        cmp     dword [ebx + ata_drive.sectors], DISK_SECTORS_EXPECTED
+        jne     .id_bad
+        cmp     dword [ebx + ata_drive.model], 'QEMU'
+.id_bad:
+        ST_CHECK "disk 0 found by IDENTIFY: ATA, LBA, size, model"
+        cmp     byte [ata_drives + ata_drive_size + ata_drive.type], ATA_TYPE_NONE
+        ST_CHECK "absent disk 1 is not detected"
+
+        ; --- Чтение MBR по шагам: запрос, событие, ожидание ---
+        mov     esi, [ata_irqs]
+        mov     edi, [st_ata_buf]
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, 1
+        call    ata_read
+        jc      .async_bad
+        test    eax, eax
+        jz      .async_bad
+        xor     edx, edx
+        call    event_wait
+        jc      .async_bad
+        cmp     word [edi + 510], 0xAA55
+        jne     .async_bad
+        cmp     dword [edi + 0x1B8], 0x41534D4F ; DISK_ID из Makefile
+.async_bad:
+        ST_CHECK "ata_read + event_wait reads the MBR"
+        mov     eax, [ata_irqs]
+        sub     eax, esi
+        cmp     eax, 1
+        ST_CHECK "one IRQ per sector"
+
+        ; --- Начало раздела: VBR FAT16 ---
+        mov     eax, [boot_info_ptr]
+        mov     eax, [eax + boot_info.part_lba]
+        xor     edx, edx
+        mov     ecx, 1
+        call    ata_read_sync
+        jc      .vbr_bad
+        cmp     dword [edi + 0x36], 'FAT1'
+.vbr_bad:
+        ST_CHECK "VBR of the boot partition says FAT16"
+
+        ; --- 8 секторов одним запросом = 8 запросов по сектору ---
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, 8
+        call    ata_read_sync
+        jc      .multi_bad
+        lea     edi, [edi + 8 * ATA_SECTOR]
+        xor     esi, esi
+.single:
+        mov     eax, esi
+        mov     ecx, 1
+        call    ata_read_sync
+        jc      .multi_bad
+        add     edi, ATA_SECTOR
+        inc     esi
+        cmp     esi, 8
+        jb      .single
+        mov     esi, [st_ata_buf]
+        lea     edi, [esi + 8 * ATA_SECTOR]
+        mov     ecx, 8 * ATA_SECTOR / 4
+        repe    cmpsd
+.multi_bad:
+        ST_CHECK "8-sector request equals 8 single-sector requests"
+
+        ; --- Два запроса сразу, ждём в обратном порядке ---
+        mov     edi, [st_ata_buf]
+        xor     eax, eax                ; MBR -> буфер 0
+        xor     edx, edx
+        mov     ecx, 1
+        call    ata_read
+        mov     [st_ata_ev1], eax
+        mov     eax, [boot_info_ptr]
+        mov     eax, [eax + boot_info.part_lba]
+        add     edi, ATA_SECTOR         ; VBR -> буфер 1
+        call    ata_read
+        mov     [st_ata_ev2], eax
+        mov     eax, [st_ata_ev2]
+        xor     edx, edx
+        call    event_wait
+        jc      .two_bad
+        mov     eax, [st_ata_ev1]
+        call    event_wait
+        jc      .two_bad
+        mov     edi, [st_ata_buf]
+        cmp     word [edi + 510], 0xAA55
+        jne     .two_bad
+        cmp     dword [edi + ATA_SECTOR + 0x36], 'FAT1'
+.two_bad:
+        ST_CHECK "two queued requests complete, waited in any order"
+
+        ; --- Полная очередь (прерывания запрещены — ничего не успеет
+        ;     выполниться, пока ставим) ---
+        cli
+        xor     ecx, ecx
+.fill:
+        push    ecx
+        mov     edi, ecx
+        and     edi, 7
+        shl     edi, 9
+        add     edi, [st_ata_buf]
+        mov     eax, ecx
+        xor     edx, edx
+        mov     ecx, 1
+        call    ata_read
+        pop     ecx
+        jc      .filled
+        mov     [st_event_ids + ecx * 4], eax
+        inc     ecx
+        jmp     .fill
+.filled:
+        sti
+        mov     [st_ata_count], ecx
+        cmp     eax, ATA_E_BUSY
+        jne     .full_bad
+        cmp     ecx, ATA_QUEUE
+.full_bad:
+        ST_CHECK "queue takes ATA_QUEUE requests, then refuses"
+        xor     esi, esi
+        xor     ecx, ecx
+.drain:
+        cmp     ecx, [st_ata_count]
+        jae     .drained
+        mov     eax, [st_event_ids + ecx * 4]
+        xor     edx, edx
+        call    event_wait
+        jnc     .drain_ok
+        inc     esi
+.drain_ok:
+        inc     ecx
+        jmp     .drain
+.drained:
+        test    esi, esi
+        ST_CHECK "all queued requests complete"
+
+        ; --- CHS: пересчёт и чтение без LBA ---
+        mov     ebx, ata_drives         ; геометрия 32/16/63
+        mov     eax, ST_ATA_CHS_LBA     ; 5000 = цилиндр 4, головка 15,
+        call    ata_lba_to_chs          ; сектор 24
+        cmp     eax, (4 << 8) | 24
+        jne     .conv_bad
+        cmp     cl, ATA_DEV_BASE | 15
+.conv_bad:
+        ST_CHECK "LBA 5000 -> cylinder 4, head 15, sector 24"
+        mov     eax, 63                 ; первый сектор головки 1
+        call    ata_lba_to_chs
+        cmp     eax, 1
+        jne     .conv2_bad
+        cmp     cl, ATA_DEV_BASE | 1
+.conv2_bad:
+        ST_CHECK "LBA 63 -> cylinder 0, head 1, sector 1"
+        ; Секторы 60..67: нули, затем VBR — сдвиг на сектор был бы виден;
+        ; запрос переходит с головки 0 на головку 1
+        mov     edi, [st_ata_buf]
+        mov     eax, ST_ATA_CHS_FIRST
+        xor     edx, edx
+        mov     ecx, 8
+        call    ata_read_sync           ; по LBA
+        mov     byte [ata_drives + ata_drive.lba], 0
+        add     edi, 8 * ATA_SECTOR
+        mov     eax, ST_ATA_CHS_FIRST   ; EAX — уже код результата
+        call    ata_read_sync           ; по CHS
+        mov     byte [ata_drives + ata_drive.lba], 1
+        jc      .chs_bad
+        mov     esi, [st_ata_buf]
+        lea     edi, [esi + 8 * ATA_SECTOR]
+        mov     ecx, 8 * ATA_SECTOR / 4
+        repe    cmpsd
+.chs_bad:
+        ST_CHECK "CHS read across a head boundary equals LBA read"
+
+        ; --- Запись с восстановлением (перед разделом) ---
+        mov     dword [mon_disk], 0
+        mov     eax, [boot_info_ptr]
+        mov     eax, [eax + boot_info.part_lba]
+        dec     eax
+        mov     [dt_lba], eax
+        mov     dword [dt_count], 1
+        mov     edi, [st_ata_buf]
+        call    dt_write_test_core
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "write 1 sector, read back, restore"
+        sub     dword [dt_lba], 3       ; секторы раздела не трогаем
+        mov     dword [dt_count], 3
+        call    dt_write_test_core
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "write 3 sectors, read back, restore"
+
+        ; --- Отказы ---
+        mov     edi, [st_ata_buf]
+        xor     eax, eax
+        mov     edx, 1                  ; диска 1 нет
+        mov     ecx, 1
+        call    ata_read
+        cmp     eax, ATA_E_NODRIVE
+        ST_CHECK "request to an absent disk is refused"
+        mov     eax, DISK_SECTORS_EXPECTED
+        xor     edx, edx
+        mov     ecx, 1
+        call    ata_read
+        cmp     eax, ATA_E_RANGE
+        ST_CHECK "sector beyond the end is refused"
+        mov     eax, DISK_SECTORS_EXPECTED - 1
+        mov     ecx, 2
+        call    ata_read
+        cmp     eax, ATA_E_RANGE
+        ST_CHECK "request crossing the end is refused"
+        xor     eax, eax
+        xor     ecx, ecx
+        call    ata_read
+        cmp     eax, ATA_E_RANGE
+        ST_CHECK "zero sectors are refused"
+
+        ; --- Сторож: «диск» на портах, где ничего нет (шина читается
+        ;     как FFh: BSY навсегда). Сроки укорочены до 0,2 и 0,1 с ---
+        mov     ebx, ata_drives + 3 * ata_drive_size
+        mov     byte [ebx + ata_drive.type], ATA_TYPE_ATA
+        mov     byte [ebx + ata_drive.lba], 1
+        mov     byte [ebx + ata_drive.channel], 1
+        mov     byte [ebx + ata_drive.slave], 1
+        mov     word [ebx + ata_drive.io], ST_ATA_FAKE_IO
+        mov     word [ebx + ata_drive.ctrl], ST_ATA_FAKE_IO + 0x206
+        mov     dword [ebx + ata_drive.sectors], 100
+        mov     dword [ata_timeout_ticks], 20
+        mov     dword [ata_reset_ticks], 10
+        mov     esi, [ata_timeouts]
+        xor     eax, eax
+        mov     edx, 3
+        mov     ecx, 1
+        call    ata_read
+        xor     edx, edx
+        call    event_wait
+        cmp     eax, ATA_E_TIMEOUT
+        ST_CHECK "hung disk: request ends with ATA_E_TIMEOUT"
+        lea     eax, [esi + 1]
+        cmp     eax, [ata_timeouts]
+        ST_CHECK "watchdog counted the timeout"
+        mov     ecx, 100                ; дождаться конца сброса канала
+.reset_wait:
+        cmp     dword [ata_phase], ATA_PH_IDLE
+        je      .reset_over
+        mov     eax, 10
+        call    timer_sleep
+        loop    .reset_wait
+.reset_over:
+        cmp     dword [ata_phase], ATA_PH_IDLE
+        ST_CHECK "driver returns to idle after the channel reset"
+        mov     byte [ebx + ata_drive.type], ATA_TYPE_NONE
+        mov     dword [ata_timeout_ticks], ATA_TIMEOUT_TICKS
+        mov     dword [ata_reset_ticks], ATA_RESET_TICKS
+        mov     edi, [st_ata_buf]       ; настоящий диск работает дальше
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, 1
+        call    ata_read_sync
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "real disk still works after that"
+
+        ; --- Итог ---
+        cmp     dword [ata_unexpected], 0
+        ST_CHECK "no unexpected disk IRQs"
+        cmp     ebp, [events_used]
+        ST_CHECK "all disk events are freed"
+        mov     eax, [st_ata_buf]
+        call    kfree
+        ret
+
+; st_heap_ptr_ok: EAX = адрес. ZF = 1 — кратен 8 и внутри кучи
+st_heap_ptr_ok:
+        test    eax, HEAP_ALIGN - 1
+        jnz     .done
+        cmp     eax, KHEAP_START + HEAP_HEADER
+        jb      .bad
+        cmp     eax, [heap_end]
+        jae     .bad
+        cmp     eax, eax
+        ret
+.bad:
+        or      esp, esp
+.done:
+        ret
+
+; st_heap_rejected: EAX = адрес. ZF = 1 — kheap_check_ptr его отверг
+st_heap_rejected:
+        push    esi
+        call    kheap_check_ptr
+        setc    al
+        cmp     al, 1
+        pop     esi
+        ret
+
 ; st_vmm_identity: EAX = адрес. ZF = 1 — отображён в тот же физический
 st_vmm_identity:
         push    ebx
@@ -1071,6 +1771,11 @@ st_last_vector  resd 1
 st_last_error   resd 1
 st_fault_count  resd 1
 st_last_cr2     resd 1
+st_event_ids    resd EVENT_SLOTS
+st_ata_buf      resd 1
+st_ata_ev1      resd 1
+st_ata_ev2      resd 1
+st_ata_count    resd 1
 st_pmm_bad      resd 1
 st_pmm_sum      resd 1
 st_saved_locks  resb 1

@@ -555,6 +555,54 @@ cmd_virt:
         KPRINTF `\n`
         ret
 
+; ----------------------------------------------------------------------------
+;  heap — состояние кучи ядра и её проверка
+; ----------------------------------------------------------------------------
+cmd_heap:
+        mov     eax, [heap_end]
+        mov     edx, eax
+        sub     edx, KHEAP_START
+        shr     edx, 10
+        mov     ecx, [heap_peak]
+        sub     ecx, KHEAP_START
+        shr     ecx, 10
+        KPRINTF `  heap     : %p-%p, %u KB mapped (peak %u KB)\n`, \
+                KHEAP_START, eax, edx, ecx
+        call    kheap_check
+        jnc     .ok
+        KPRINTF `  check    : FAILED: %s\n`, esi
+        ret
+.ok:
+        KPRINTF `  used     : %u blocks, %u bytes with headers\n`, \
+                dword [heap_stat_used_blocks], dword [heap_stat_used_bytes]
+        KPRINTF `  free     : %u blocks, %u bytes, largest %u\n`, \
+                dword [heap_stat_free_blocks], dword [heap_stat_free_bytes], \
+                dword [heap_stat_largest]
+        ; Непустые корзины: «класс:блоков»
+        KPRINTF `  bins     :`
+        xor     ecx, ecx
+.bin:
+        bt      [heap_bin_mask], ecx
+        jnc     .bin_next
+        xor     edx, edx                ; блоков в корзине
+        mov     eax, [heap_bins + ecx * 4]
+.count:
+        test    eax, eax
+        jz      .counted
+        inc     edx
+        mov     eax, [eax + hblk.next]
+        jmp     .count
+.counted:
+        mov     eax, 1
+        shl     eax, cl                 ; нижняя граница класса
+        KPRINTF ` %u+:%u`, eax, edx
+.bin_next:
+        inc     ecx
+        cmp     ecx, HEAP_BINS
+        jb      .bin
+        KPRINTF `\n  (size class in bytes : free blocks)\n  check    : OK\n`
+        ret
+
 cmd_reboot:
         KPRINTF `Rebooting...\n`
         mov     eax, 200
@@ -761,6 +809,12 @@ monitor_commands:
         dd      str_cmd_membench, cmd_membench, str_help_membench
         dd      str_cmd_vm,     cmd_vm,     str_help_vm
         dd      str_cmd_virt,   cmd_virt,   str_help_virt
+        dd      str_cmd_heap,   cmd_heap,   str_help_heap
+        dd      str_cmd_heaptest, cmd_heaptest, str_help_heaptest
+        dd      str_cmd_disks,  cmd_disks,  str_help_disks
+        dd      str_cmd_disk,   cmd_disk,   str_help_disk
+        dd      str_cmd_sector, cmd_sector, str_help_sector
+        dd      str_cmd_disktest, cmd_disktest, str_help_disktest
         dd      str_cmd_clear,  cmd_clear,  str_help_clear
         dd      str_cmd_reboot, cmd_reboot, str_help_reboot
         dd      0
@@ -778,6 +832,12 @@ str_cmd_memtest db 'memtest', 0
 str_cmd_membench db 'membench', 0
 str_cmd_vm      db 'vm', 0
 str_cmd_virt    db 'virt', 0
+str_cmd_heap    db 'heap', 0
+str_cmd_heaptest db 'heaptest', 0
+str_cmd_disks   db 'disks', 0
+str_cmd_disk    db 'disk', 0
+str_cmd_sector  db 'sector', 0
+str_cmd_disktest db 'disktest', 0
 str_cmd_clear   db 'clear', 0
 str_cmd_reboot  db 'reboot', 0
 str_help_help   db 'this list', 0
@@ -791,6 +851,12 @@ str_help_memtest db 'write and verify all free memory', 0
 str_help_membench db 'compare free page search methods', 0
 str_help_vm     db 'kernel page mappings', 0
 str_help_virt   db 'virt <hex> - how an address is translated', 0
+str_help_heap   db 'kernel heap state and check', 0
+str_help_heaptest db 'heaptest [n] - random kmalloc/kfree stress test', 0
+str_help_disks  db 'hard disks and driver counters', 0
+str_help_disk   db 'disk <n> - select a disk for sector/disktest', 0
+str_help_sector db 'sector <lba> [256] - show half of a sector', 0
+str_help_disktest db 'disktest [w] - read speed; w: write test', 0
 str_help_clear  db 'clear the screen', 0
 str_help_reboot db 'reboot the machine (also Ctrl+Alt+Del)', 0
 

@@ -82,6 +82,20 @@ timer_init:
 timer_irq:
         inc     dword [timer_ticks]     ; 32 бита при 100 Гц переполнятся
                                         ; через 497 суток
+        ; Подписчики на тик (сторож диска и т. п.)
+        xor     esi, esi
+.hook:
+        mov     edx, [timer_hooks + esi * 4]
+        test    edx, edx
+        jz      .hook_next
+        push    esi
+        call    edx
+        pop     esi
+.hook_next:
+        inc     esi
+        cmp     esi, TIMER_HOOKS
+        jb      .hook
+
         ; Отложенное выключение динамика (см. speaker_beep)
         mov     eax, [speaker_off_tick]
         test    eax, eax
@@ -91,6 +105,36 @@ timer_irq:
         mov     dword [speaker_off_tick], 0
         call    speaker_off
 .done:
+        ret
+
+; ----------------------------------------------------------------------------
+;  timer_add_hook — вызывать подпрограмму на каждом тике (100 раз в секунду)
+;  Вход: EDX = подпрограмма. Выход: CF = 1 — мест нет
+;  Подпрограмма работает внутри IRQ 0 при запрещённых прерываниях: она
+;  должна быть короткой и может портить любые регистры.
+; ----------------------------------------------------------------------------
+TIMER_HOOKS     equ 4
+
+timer_add_hook:
+        push    eax
+        pushfd
+        cli
+        xor     eax, eax
+.find:
+        cmp     dword [timer_hooks + eax * 4], 0
+        je      .found
+        inc     eax
+        cmp     eax, TIMER_HOOKS
+        jb      .find
+        popfd
+        pop     eax
+        stc
+        ret
+.found:
+        mov     [timer_hooks + eax * 4], edx
+        popfd
+        pop     eax
+        clc
         ret
 
 ; ----------------------------------------------------------------------------
@@ -256,6 +300,7 @@ speaker_beep:
         section .bss
         alignb  4
 timer_ticks         resd 1              ; тиков с запуска (по 10 мс)
+timer_hooks         resd TIMER_HOOKS    ; подписчики на тик (0 — пусто)
 speaker_off_tick    resd 1              ; когда выключить динамик (0 — не надо)
 timer_ready         resb 1              ; 1 — таймер запущен
 

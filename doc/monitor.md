@@ -34,6 +34,12 @@
 | `membench` | 08 | сравнить пять способов поиска свободной страницы |
 | `vm` | 09 | отображения каталога страниц ядра, сжатые в участки |
 | `virt <hex>` | 09 | как процессор переводит адрес: PDE, PTE, физический адрес, права |
+| `heap` | 10 | куча ядра: размер, занятые и свободные блоки, корзины, проверка целостности |
+| `heaptest [n]` | 10 | n случайных `kmalloc`/`kfree` с проверкой содержимого блоков (по умолчанию 20000) |
+| `disks` | 11 | найденные диски (название, размер, LBA/CHS, IRQ) и счётчики драйвера |
+| `disk <n>` | 11 | выбрать диск для `sector` и `disktest` |
+| `sector <lba> [256]` | 11 | прочитать сектор по шагам (запрос, событие, ожидание) и показать половину |
+| `disktest [w]` | 11 | скорость чтения: по одному запросу и очередью; `w` — проверка записи с восстановлением |
 | `clear` | 07 | очистить экран |
 | `reboot` | 07 | перезагрузка (то же, что Ctrl+Alt+Del) |
 
@@ -107,6 +113,53 @@ Press keys, Esc to stop.
 сам процессор при обращении и при записи. Устройство таблиц описано в
 [09_paging.md](09_paging.md).
 
+### heap, heaptest
+
+```
+> heap
+  heap     : 0x30000000-0x30004000, 16 KB mapped (peak 216 KB)
+  used     : 0 blocks, 0 bytes with headers
+  free     : 1 blocks, 16384 bytes, largest 16384
+  bins     : 16384+:1
+  (size class in bytes : free blocks)
+  check    : OK
+> heaptest
+Heap stress test: 20000 random kmalloc/kfree...
+  10018 allocations, 10018 frees, 0 out of memory, 61 ms
+  heap check: OK, 1 free blocks after freeing everything
+  pages balance OK; heap keeps 0 KB of free tail for reuse
+```
+
+`heap` при каждом вызове проходит кучу целиком (`kheap_check`). Если что-то испорчено,
+вместо статистики будет `check: FAILED` с причиной. `heaptest` в конце сверяет страницы:
+PMM должен был отдать куче ровно столько кадров, сколько она отображает сверх исходных
+16 КиБ. Устройство кучи описано в [10_heap.md](10_heap.md).
+
+### disks, sector, disktest
+
+```
+> disks
+* disk 0     : QEMU HARDDISK, 15 MB (32256 sectors)
+               LBA, geometry 32/16/63, IRQ 14
+  driver   : 0 IRQs (0 unexpected), 0 timeouts, 0 failed requests
+> sector 0 256
+  request queued, event 0x40; waiting for IRQ... done in 759 us
+  100: E4 06 08 E1 8A 16 88 07 8B 1E 93 07 B8 01 02 CD  ................
+  ...
+> disktest w
+  one request at a time: 512 KB in 76995 us, 6649 KB/s
+  4 requests queued   : 512 KB in 67596 us, 7574 KB/s
+  2048 IRQs for 1024 sectors read twice: one IRQ per sector
+  write test on sector 62 (before the boot partition):
+  write, read back, compare, restore: OK
+```
+
+Счётчики `disks` полезны на реальной машине: растущий `timeouts` — диск не отвечает,
+`unexpected` — прерывания без запроса (диск не уважает бит nIEN). `disktest w` пишет
+в сектор прямо перед загрузочным разделом и восстанавливает его. На диске, где
+в промежутке после MBR лежит чужой загрузчик (GRUB), его лучше не запускать. Подробно —
+[11_ata.md](11_ata.md).
+
 ## Строка состояния
 
 В правом верхнем углу — время с запуска и переключатели (заглавные — включён):
@@ -153,4 +206,4 @@ monitor_commands:
   командами с явным именем.
 - **Вывод — в 80 колонок.** Таблицы выравниваются шириной полей `kprintf`.
 - **Самопроверка.** Логика, которую использует и ядро (например, способы поиска
-  `membench`), проверяется в `make test`.
+  `membench` или нагрузка `heaptest`), проверяется в `make test`.

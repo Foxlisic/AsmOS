@@ -19,7 +19,9 @@
 ;     0x00000000  страница 0 НЕ отображена: ловушка нулевого указателя
 ;     0x00001000  ┐ пространство ядра, кольцо 0: вся физическая память
 ;        ...      │ отображена «один в один» (виртуальный = физический);
-;     0x3FFFFFFF  ┘ код и константы ядра — только чтение (на 486+)
+;     0x2FFFFFFF  ┘ код и константы ядра — только чтение (на 486+)
+;     0x30000000  ┐ куча ядра: страницы отображаются по мере роста
+;     0x3FFFFFFF  ┘ (kernel/heap.inc.asm)
 ;     0x40000000  ┐ пространство программ (кольцо 3) — с шага 13
 ;     0xFFFFFFFF  ┘
 ;
@@ -28,7 +30,7 @@
 ;  любой физический кадр, который выдал PMM (в том числе новая таблица
 ;  страниц), доступен ядру по своему же адресу. Поэтому таблицы можно
 ;  заполнять напрямую, без «рекурсивного» отображения каталога в самого
-;  себя и без временных окон. Плата — пространство ядра ограничено 1 ГиБ
+;  себя и без временных окон. Плата — ядру доступно не больше 768 МиБ
 ;  физической памяти: для 386 с его 4..64 МиБ это не ограничение.
 ;
 ;  TLB. Процессор кэширует переводы адресов в буфере TLB. Изменили
@@ -43,6 +45,9 @@
 
 KERNEL_SPACE_END    equ 0x40000000      ; ядро: 0 .. 1 ГиБ
 USER_SPACE_START    equ KERNEL_SPACE_END ; программы: 1 ГиБ .. 4 ГиБ
+KHEAP_START         equ 0x30000000      ; куча ядра: верхние 256 МиБ
+KHEAP_END           equ KERNEL_SPACE_END ; пространства ядра
+IDENTITY_END        equ KHEAP_START     ; «один в один» — до кучи
 
         section .text
 
@@ -55,17 +60,17 @@ USER_SPACE_START    equ KERNEL_SPACE_END ; программы: 1 ГиБ .. 4 Г�
 paging_init:
         pushad
 
-        ; --- 1. Память выше 1 ГиБ в пространство ядра не попадает.
-        ;        Ядро не сможет до неё дотянуться — PMM не должен её
-        ;        выдавать. ---
-        mov     eax, KERNEL_SPACE_END >> PAGE_SHIFT
+        ; --- 1. Память выше IDENTITY_END (768 МиБ) в отображение «один
+        ;        в один» не попадает. Ядро не сможет до неё дотянуться —
+        ;        PMM не должен её выдавать. ---
+        mov     eax, IDENTITY_END >> PAGE_SHIFT
         mov     edx, [pmm_total_frames]
         cmp     edx, eax
         jbe     .fits
         call    pmm_mark_range
         sub     edx, eax
         shl     edx, PAGE_SHIFT - 10
-        KPRINTF `paging: %u KB of memory above 1 GB will not be used\n`, edx
+        KPRINTF `paging: %u KB of memory above 768 MB will not be used\n`, edx
 .fits:
 
         ; --- 2. Пустой каталог ---
@@ -80,11 +85,11 @@ paging_init:
         rep     stosd
 
         ; --- 3. Докуда отображать: вся описанная память, но не меньше
-        ;        1 МиБ (видеопамять, ПЗУ) и не больше 1 ГиБ ---
+        ;        1 МиБ (видеопамять, ПЗУ) и не больше IDENTITY_END ---
         mov     eax, [pmm_total_frames]
-        cmp     eax, KERNEL_SPACE_END >> PAGE_SHIFT
+        cmp     eax, IDENTITY_END >> PAGE_SHIFT
         jbe     .not_above
-        mov     eax, KERNEL_SPACE_END >> PAGE_SHIFT
+        mov     eax, IDENTITY_END >> PAGE_SHIFT
 .not_above:
         cmp     eax, LOW_MEM_FRAMES
         jae     .not_below

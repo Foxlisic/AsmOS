@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 09
+;  AsmOS — шаг 11
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -110,8 +110,15 @@ kernel_entry:
         ;     клавиатура), инициализируются раньше ---
         call    paging_init
 
+        ; --- Куча ядра: kmalloc / kfree ---
+        call    kheap_init
+
         call    nmi_enable
         sti                             ; с этого момента прерывания идут
+
+        ; --- Диски: опрос IDENTIFY ждёт по тикам таймера, поэтому —
+        ;     после STI ---
+        call    ata_init
 
 %ifdef SELFTEST
         call    selftest
@@ -289,6 +296,17 @@ print_system_info:
                 dword [kernel_page_dir], dword [paging_identity_end]
         KPRINTF `               page 0 unmapped, kernel code read-only %s\n`, eax
 
+        ; Куча
+        mov     eax, [heap_end]
+        sub     eax, KHEAP_START
+        shr     eax, 10
+        KPRINTF `  heap       : at %p, %u KB mapped, grows up to %u MB\n`, \
+                KHEAP_START, eax, (KHEAP_END - KHEAP_START) >> 20
+
+        ; Диски
+        xor     ecx, ecx                ; без отметки текущего
+        call    print_disks
+
         ; Палитра: 16 цветов символов
         KPRINTF `  colors     : `
         xor     ecx, ecx
@@ -332,8 +350,13 @@ print_system_info:
 %include "kernel/keyboard.inc.asm"
 %include "kernel/pmm.inc.asm"
 %include "kernel/paging.inc.asm"
+%include "kernel/heap.inc.asm"
+%include "kernel/event.inc.asm"
+%include "kernel/ata.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
+%include "kernel/heaptest.inc.asm"
+%include "kernel/disktest.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
 %endif
