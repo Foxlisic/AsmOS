@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 06
+;  AsmOS — шаг 07
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -33,6 +33,7 @@
 
 %include "x86.inc.asm"
 %include "boot_proto.inc.asm"
+%include "keys.inc.asm"
 
         cpu     386
         bits    32
@@ -92,10 +93,8 @@ kernel_entry:
         call    idt_init                ; 256 шлюзов на isr_stub_N
         call    pic_init                ; IRQ 0..15 -> векторы 20h..2Fh
 
-        mov     eax, IRQ_TIMER          ; первый обработчик аппаратного
-        mov     edx, timer_irq          ; прерывания — счётчик тиков
-        call    irq_set_handler
-        call    pic_unmask
+        call    timer_init              ; 8254: IRQ 0, 100 Гц
+        call    kbd_init                ; 8042: IRQ 1
 
         call    nmi_enable
         sti                             ; с этого момента прерывания идут
@@ -115,38 +114,10 @@ kernel_entry:
 %endif
 
 ; ----------------------------------------------------------------------------
-;  Цикл простоя. HLT останавливает процессор до следующего прерывания;
-;  проснувшись, обновляем счётчик тиков на экране, если он изменился.
-;  Пока делать ядру больше нечего.
+;  Дальше — монитор ядра: командная строка для проверки драйверов.
+;  Он ждёт клавиш на HLT, так что процессор в простое спит.
 ; ----------------------------------------------------------------------------
-        KPRINTF `  timer      : IRQ 0 at vector 0x%02X, ticks: `, \
-                IRQ_BASE + IRQ_TIMER
-        mov     eax, [con_row]          ; запоминаем, где печатать счётчик
-        mov     [ticks_row], eax
-        mov     eax, [con_col]
-        mov     [ticks_col], eax
-.idle:
-        hlt
-        mov     eax, [timer_ticks]
-        cmp     eax, [ticks_shown]
-        je      .idle
-        mov     [ticks_shown], eax
-        mov     eax, [ticks_row]
-        mov     edx, [ticks_col]
-        call    con_set_cursor
-        KPRINTF `%u`, dword [ticks_shown]
-        jmp     .idle
-
-; ----------------------------------------------------------------------------
-;  timer_irq — обработчик IRQ 0 (системный таймер)
-;  Таймер 8254 BIOS запрограммировал на ~18,2 прерывания в секунду.
-;  Свою настройку таймера ядро получит на шаге 07.
-; ----------------------------------------------------------------------------
-IRQ_TIMER       equ 0
-
-timer_irq:
-        inc     dword [timer_ticks]
-        ret
+        jmp     monitor
 
 %ifdef EXCEPTION_TEST
 ; ----------------------------------------------------------------------------
@@ -273,10 +244,13 @@ print_system_info:
         call    con_set_attr
         KPRINTF `\n`
 
-        ; Таблицы ядра
+        ; Таблицы ядра и устройства
         KPRINTF `  GDT        : %u descriptors at %p\n`, GDT_ENTRIES, kernel_gdt
         KPRINTF `  IDT        : %u gates at %p, IRQ 0-15 at vectors 0x%02X-0x%02X\n`, \
                 IDT_ENTRIES, idt, IRQ_BASE, IRQ_BASE + IRQ_COUNT - 1
+        KPRINTF `  timer      : 8254 channel 0, %u Hz (divisor %u), IRQ %u\n`, \
+                TIMER_HZ, TIMER_DIVISOR, IRQ_TIMER
+        KPRINTF `  keyboard   : 8042, US layout, IRQ %u\n`, IRQ_KEYBOARD
 
         popad
         ret
@@ -291,6 +265,9 @@ print_system_info:
 %include "kernel/gdt.inc.asm"
 %include "kernel/idt.inc.asm"
 %include "kernel/pic.inc.asm"
+%include "kernel/timer.inc.asm"
+%include "kernel/keyboard.inc.asm"
+%include "kernel/monitor.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
 %endif
@@ -336,10 +313,6 @@ image_end:
         alignb  4
 boot_magic      resd 1                  ; EAX при входе
 boot_info_ptr   resd 1                  ; EBX при входе
-timer_ticks     resd 1                  ; число прерываний таймера
-ticks_shown     resd 1                  ; последнее показанное значение
-ticks_row       resd 1                  ; где на экране счётчик
-ticks_col       resd 1
 
         alignb  16
 kernel_stack    resb KERNEL_STACK_SIZE

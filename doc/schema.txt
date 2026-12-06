@@ -304,12 +304,13 @@ check .magic_ok  "Сигнатура boot_info на месте?" fail=- "kpanic 
 call  gdt_init   "Своя GDT"
 call  idt_init   "IDT: 256 шлюзов"
 call  pic_init   "8259: IRQ → векторы 20h..2Fh"
-step  -          "Обработчик IRQ 0 (timer_irq), открыть линию 0"
+call  timer_init "Таймер 8254: 100 Гц, IRQ 0"
+call  kbd_init   "Клавиатура: IRQ 1, переключатели, светодиоды"
 step  -          "Разрешить NMI; STI — прерывания пошли"
 call  interrupt  "С этого момента в любой момент: прерывание"
 step  -          "[SELFTEST] самопроверка и выход из QEMU"
 step  -          "print_system_info: сведения из boot_info"
-loop  .idle      "Цикл простоя: HLT до прерывания, обновить счётчик тиков на экране"
+next  monitor    "Монитор ядра — командная строка"
 end
 
 proc con_init kernel/console.inc.asm con_init "con_init — инициализация консоли"
@@ -355,10 +356,20 @@ end
 
 proc int_dispatch kernel/idt.inc.asm int_dispatch "int_dispatch — диспетчер прерываний"
 step  int_dispatch "int_counts[вектор]++"
-check -          "Вектор не IRQ (вне 20h..2Fh)?" else=.irq "IRQ: ложное? → обработчик → EOI (pic_eoi)"
+check -          "Вектор не IRQ (вне 20h..2Fh)?" else=.irq "IRQ — ветка ниже"
 check -          "Обработчик зарегистрирован?" fail=.unhandled "int_panic: отчёт об исключении или «has no handler»"
 step  -          "call обработчик (EBX → кадр)"
 ret   "возврат в isr_common"
+check .irq       "Не ложное (pic_is_spurious)?" else=.spurious "spurious_irqs++, выйти без EOI"
+call  irq_handlers "Обработчик линии, если зарегистрирован"
+step  .irq_eoi   "EOI контроллеру (pic_eoi)"
+ret   "возврат в isr_common"
+end
+
+proc irq_handlers - - "Обработчики аппаратных прерываний"
+| Диспетчер вызывает обработчик только своей линии — по таблице int_handlers. Регистрирует их irq_set_handler.
+call  timer_irq  "IRQ 0 — таймер (timer_init)"
+call  kbd_irq    "IRQ 1 — клавиатура (kbd_init)"
 end
 
 proc kpanic kernel/panic.inc.asm kpanic "kpanic — аварийный останов"
@@ -369,3 +380,120 @@ step  -          "Сообщение: kvprintf с аргументами сам�
 step  panic_dump_frame "Регистры из кадра, CR0, CR2, CR3, сегменты"
 halt  .stop      "CLI; HLT навсегда"
 end
+
+
+# ============================================================================
+#  Таймер — kernel/timer.inc.asm
+# ============================================================================
+proc timer_init kernel/timer.inc.asm timer_init "timer_init — таймер 8254 на 100 Гц"
+| Вход счётчиков 8254 — 1 193 182 Гц. Делитель 11932 даёт 99,9985 Гц: тик 10 мс.
+step  timer_init "CLI на время записи делителя (два байта подряд)"
+step  -          "Управляющее слово 34h: канал 0, младший+старший байт, режим 2"
+step  -          "Делитель 11932: младший байт, затем старший — в порт 40h"
+step  -          "Обработчик IRQ 0 — timer_irq, открыть линию 0"
+ret   "timer_ready = 1"
+end
+
+proc timer_irq kernel/timer.inc.asm timer_irq "timer_irq — обработчик IRQ 0"
+| Вызывается диспетчером 100 раз в секунду; EOI посылает диспетчер.
+step  timer_irq  "timer_ticks++"
+check -          "Пора выключать динамик (speaker_off_tick)?" else=.done "Нет — ничего"
+step  -          "speaker_off: сбросить биты 0 и 1 порта 61h"
+ret   "возврат"
+end
+
+# ============================================================================
+#  Клавиатура — kernel/keyboard.inc.asm
+# ============================================================================
+proc kbd_init kernel/keyboard.inc.asm kbd_init "kbd_init — подготовка клавиатуры"
+loop  .flush     "Выбросить байты, накопленные в 8042 во время загрузки"
+step  .flushed   "Caps / Num / Scroll Lock — из флагов BIOS (BDA 417h)"
+step  -          "Обработчик IRQ 1 — kbd_irq, открыть линию 1"
+call  kbd_update_leds "Светодиоды — по переключателям"
+ret   "возврат"
+end
+
+proc kbd_irq kernel/keyboard.inc.asm kbd_irq "kbd_irq — обработчик IRQ 1"
+| Байт из порта 60h — либо ответ клавиатуры на команду, либо скан-код.
+check kbd_irq    "В 8042 есть байт (бит 0 порта 64h)?" else=.done "Нет — ложное срабатывание"
+step  -          "Прочитать байт из порта 60h"
+check -          "Не FAh (подтверждение)?" else=.ack "Светодиоды: отправить следующий байт или закончить"
+check -          "Не FEh (повторить)?" else=.resend "Отправить последний байт заново"
+check -          "Не EEh (эхо)?" else=.echo "Запомнить ответ в kbd_last_reply"
+check -          "Не 00h / FFh (ошибка)?" else=.error "kbd_errors++"
+call  kbd_decode "Скан-код — декодеру"
+end
+
+proc kbd_decode kernel/keyboard.inc.asm kbd_decode "kbd_decode — скан-код → событие"
+| Не обращается к оборудованию (кроме светодиодов и Ctrl+Alt+Del): тесты подают ему скан-коды напрямую.
+check kbd_decode "Не хвост последовательности Pause?" else=.not_e1_tail "Отсчитать 5 байт; на последнем — событие KEY_PAUSE"
+check .not_e1_tail "Не E1h?" else=- "Начало Pause: пропустить ещё 5 байт"
+check .not_e1    "Не E0h?" else=- "Префикс: следующий код — с битом 7 (KEY_EXT)"
+step  .not_e0    "Код = скан-код & 7Fh, отпущена = бит 7"
+check -          "Не «поддельный Shift» (E0 2A / E0 36)?" else=.done "Пропустить"
+check .key       "Не Shift / Ctrl / Alt?" else=.modifier "Запомнить: нажат или отпущен"
+check -          "Не Caps / Num / Scroll Lock (нажатие)?" else=.toggle "Переключить, обновить светодиоды"
+check -          "Не Ctrl+Alt+Del?" else=.maybe_reboot "system_reboot"
+call  kbd_translate "Символ по раскладке (только для нажатия)"
+step  .event     "Событие: символ | код << 8 | модификаторы << 16 | отпущена << 31"
+call  kbd_push   "В кольцевой буфер"
+end
+
+proc kbd_translate kernel/keyboard.inc.asm kbd_translate "kbd_translate — код → символ (US)"
+check kbd_translate "Обычная клавиша (без E0h)?" else=- "Только Enter (0Ah) и «/» цифрового блока"
+check .not_ext   "Не цифровой блок 47h..53h?" else=- "Цифра, если Num Lock xor Shift; иначе навигация — без символа"
+step  .table     "Символ из keymap_normal или keymap_shift"
+step  .caps      "Caps Lock: поменять регистр, если это буква"
+step  .ctrl      "Ctrl + буква → управляющий символ 01h..1Ah"
+ret   "AL = символ или 0"
+end
+
+proc kbd_push kernel/keyboard.inc.asm kbd_push "kbd_push — в кольцевой буфер"
+| Пишет только обработчик прерывания (голова), читает только основной код (хвост) — запрет прерываний не нужен.
+check kbd_push   "Буфер не полон (голова + 1 ≠ хвост)?" fail=.full "Событие теряется, kbd_overflows++"
+step  -          "Положить событие, затем сдвинуть голову"
+ret   "возврат"
+end
+
+proc kbd_update_leds kernel/keyboard.inc.asm kbd_update_leds "kbd_update_leds — светодиоды"
+| Конечный автомат: EDh → FAh → байт светодиодов → FAh. Подтверждения обрабатывает kbd_irq.
+step  kbd_update_leds "Байт светодиодов из kbd_locks: Scroll = 1, Num = 2, Caps = 4"
+check -          "Отправка свободна?" else=- "Отметить kbd_led_pending — отправим после текущей"
+step  .send      "Отправить EDh; ждать подтверждения (LED_WAIT_CMD)"
+ret   "возврат"
+end
+
+proc kbd_wait_event kernel/keyboard.inc.asm kbd_wait_event "kbd_wait_event — ждать событие"
+check kbd_wait_event "В буфере есть событие (kbd_poll)?" else=- "kbd_idle_hook (строка состояния), HLT, снова"
+ret   "EAX = событие"
+end
+
+proc kbd_readline kernel/keyboard.inc.asm kbd_readline "kbd_readline — чтение строки"
+loop  .next      "kbd_getchar: следующий символ"
+check -          "Не Enter?" else=.enter "Записать 0 в конец, перевод строки, вернуть длину"
+check -          "Не Backspace / Esc?" else=.backspace "Стереть символ (или всю строку): \\b, пробел, \\b"
+check -          "Печатный и есть место?" else=- "Пропустить"
+step  -          "В буфер и на экран"
+end
+
+proc system_reboot kernel/keyboard.inc.asm system_reboot "system_reboot — перезагрузка"
+step  system_reboot "CLI; дождаться, пока 8042 примет команду"
+step  .ready     "Команда FEh в порт 64h: импульс на линию сброса процессора"
+step  .delay     "Подождать"
+halt  -          "Не сработало: пустая IDT и INT3 — тройная ошибка, сброс"
+end
+
+# ============================================================================
+#  Монитор ядра — kernel/monitor.inc.asm
+# ============================================================================
+proc monitor kernel/monitor.inc.asm monitor "monitor — монитор ядра"
+| Командная строка для проверки драйверов. Команды — таблица monitor_commands: имя, подпрограмма, описание.
+step  monitor    "kbd_idle_hook = status_update (часы и переключатели в углу экрана)"
+step  .loop      "Приглашение «> »"
+call  kbd_readline "Прочитать строку"
+step  -          "Пропустить пробелы; пустая строка — снова"
+loop  .find      "Искать первое слово в таблице команд (match_word)"
+check -          "Команда найдена?" fail=.unknown "«Unknown command»"
+step  .found     "Вызвать подпрограмму команды (ESI → аргументы)"
+end
+

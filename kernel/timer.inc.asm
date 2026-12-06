@@ -1,0 +1,199 @@
+; ============================================================================
+;  AsmOS
+;  kernel/timer.inc.asm — системный таймер 8254 и динамик
+;
+;  Микросхема 8254 (PIT, Programmable Interval Timer) — три независимых
+;  16-битных счётчика, на каждый подаётся частота 1 193 182 Гц (кварц
+;  14,31818 МГц, делённый на 12 — наследие IBM PC). Счётчик считает от
+;  заданного делителя до нуля и снова заряжается.
+;
+;    канал 0  выход на IRQ 0 — системный таймер
+;    канал 1  исторически регенерация памяти, не трогаем
+;    канал 2  выход на динамик (через вентиль в порту 61h)
+;
+;  Порты:  40h, 41h, 42h — данные каналов 0, 1, 2
+;          43h          — управляющее слово (только запись)
+;
+;  Управляющее слово:
+;    биты 7..6  канал (00, 01, 10)
+;    биты 5..4  доступ: 11 — сначала младший байт делителя, затем старший
+;    биты 3..1  режим: 010 — генератор импульсов (rate generator),
+;                      011 — меандр (square wave)
+;    бит  0     0 — двоичный счёт (1 — двоично-десятичный)
+;
+;  BIOS оставил канал 0 с делителем 65536: 18,2 прерывания в секунду,
+;  тик ~55 мс. Ядро ставит 100 Гц: тик 10 мс — удобно считать время.
+; ============================================================================
+
+PIT_FREQUENCY   equ 1193182             ; входная частота счётчиков, Гц
+PIT_CHANNEL0    equ 0x40
+PIT_CHANNEL2    equ 0x42
+PIT_COMMAND     equ 0x43
+
+PIT_CMD_CH0     equ 00b << 6
+PIT_CMD_CH2     equ 10b << 6
+PIT_CMD_LOHI    equ 11b << 4            ; младший, затем старший байт
+PIT_CMD_RATE    equ 010b << 1           ; режим 2: генератор импульсов
+PIT_CMD_SQUARE  equ 011b << 1           ; режим 3: меандр
+
+TIMER_HZ        equ 100                 ; частота системного таймера
+TIMER_MS        equ 1000 / TIMER_HZ     ; миллисекунд в тике
+; Делитель с округлением: 1193182 / 100 = 11931,82 -> 11932,
+; фактическая частота 99,9985 Гц — часы ядра отстают ~1 мс в минуту
+TIMER_DIVISOR   equ (PIT_FREQUENCY + TIMER_HZ / 2) / TIMER_HZ
+
+; Порт 61h (System Control Port B): биты управления динамиком
+SPEAKER_PORT    equ 0x61
+SPEAKER_GATE    equ 0x01                ; вентиль канала 2: счёт разрешён
+SPEAKER_DATA    equ 0x02                ; выход канала 2 идёт на динамик
+
+        section .text
+
+; ----------------------------------------------------------------------------
+;  timer_init — запрограммировать канал 0 на TIMER_HZ и подключить IRQ 0
+; ----------------------------------------------------------------------------
+timer_init:
+        pushad
+        mov     dword [timer_ticks], 0
+
+        pushfd                          ; делитель пишется двумя байтами:
+        cli                             ; прерывание между ними недопустимо
+        mov     al, PIT_CMD_CH0 | PIT_CMD_LOHI | PIT_CMD_RATE
+        out     PIT_COMMAND, al
+        mov     ax, TIMER_DIVISOR
+        out     PIT_CHANNEL0, al        ; младший байт
+        mov     al, ah
+        out     PIT_CHANNEL0, al        ; старший байт
+        popfd
+
+        mov     eax, IRQ_TIMER
+        mov     edx, timer_irq
+        call    irq_set_handler
+        call    pic_unmask
+        mov     byte [timer_ready], 1
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  timer_irq — обработчик IRQ 0, вызывается 100 раз в секунду
+;  Вход: EBX -> кадр прерывания (не используется)
+; ----------------------------------------------------------------------------
+timer_irq:
+        inc     dword [timer_ticks]     ; 32 бита при 100 Гц переполнятся
+                                        ; через 497 суток
+        ; Отложенное выключение динамика (см. speaker_beep)
+        mov     eax, [speaker_off_tick]
+        test    eax, eax
+        jz      .done
+        cmp     [timer_ticks], eax      ; знак разности — см. timer_sleep
+        js      .done
+        mov     dword [speaker_off_tick], 0
+        call    speaker_off
+.done:
+        ret
+
+; ----------------------------------------------------------------------------
+;  timer_uptime_ms — время с запуска таймера
+;  Выход: EAX = миллисекунды
+; ----------------------------------------------------------------------------
+timer_uptime_ms:
+        mov     eax, [timer_ticks]
+        imul    eax, TIMER_MS
+        ret
+
+; ----------------------------------------------------------------------------
+;  timer_sleep — подождать
+;  Вход: EAX = миллисекунды (округляются вверх до тиков)
+;
+;  Процессор спит на HLT и просыпается от прерываний; ждём, пока счётчик
+;  тиков не дойдёт до нужного. Работает только при разрешённых прерываниях:
+;  иначе HLT не проснётся никогда — такую ошибку лучше поймать сразу.
+; ----------------------------------------------------------------------------
+timer_sleep:
+        pushad
+        pushfd
+        pop     edx
+        test    edx, EFLAGS_IF
+        jnz     .if_ok
+        KPANIC  `timer_sleep called with interrupts disabled`
+.if_ok:
+        add     eax, TIMER_MS - 1
+        xor     edx, edx
+        mov     ecx, TIMER_MS
+        div     ecx                     ; EAX = тиков
+        add     eax, [timer_ticks]      ; до какого значения ждать
+.wait:
+        hlt
+        ; Ждём, пока (текущий − целевой) < 0. Знак разности, а не JB:
+        ; так сравнение верно и после переполнения счётчика через 497 суток
+        ; (если цель ближе чем 2^31 тиков).
+        cmp     [timer_ticks], eax
+        js      .wait
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  speaker_on — включить динамик
+;  Вход: EAX = частота, Гц (20..20000)
+;
+;  Канал 2 в режиме меандра с делителем 1193182 / частота; бит 0 порта 61h
+;  разрешает счёт канала 2, бит 1 подключает его выход к динамику.
+; ----------------------------------------------------------------------------
+speaker_on:
+        pushad
+        mov     ecx, eax
+        mov     eax, PIT_FREQUENCY
+        xor     edx, edx
+        div     ecx                     ; EAX = делитель
+        mov     ecx, eax
+        pushfd
+        cli
+        mov     al, PIT_CMD_CH2 | PIT_CMD_LOHI | PIT_CMD_SQUARE
+        out     PIT_COMMAND, al
+        mov     al, cl
+        out     PIT_CHANNEL2, al
+        mov     al, ch
+        out     PIT_CHANNEL2, al
+        in      al, SPEAKER_PORT
+        or      al, SPEAKER_GATE | SPEAKER_DATA
+        out     SPEAKER_PORT, al
+        popfd
+        popad
+        ret
+
+; speaker_off — выключить динамик
+speaker_off:
+        push    eax
+        in      al, SPEAKER_PORT
+        and     al, ~(SPEAKER_GATE | SPEAKER_DATA) & 0xFF
+        out     SPEAKER_PORT, al
+        pop     eax
+        ret
+
+; ----------------------------------------------------------------------------
+;  speaker_beep — короткий сигнал, не дожидаясь его конца
+;  Вход: EAX = частота, Гц; EDX = длительность, мс
+;  Динамик включается сразу, а выключает его timer_irq, когда наступит
+;  нужный тик. Вызывающий не ждёт — консоль продолжает печатать.
+; ----------------------------------------------------------------------------
+speaker_beep:
+        pushad
+        call    speaker_on
+        mov     eax, edx
+        add     eax, TIMER_MS - 1
+        xor     edx, edx
+        mov     ecx, TIMER_MS
+        div     ecx
+        inc     eax                     ; хотя бы один полный тик
+        add     eax, [timer_ticks]
+        mov     [speaker_off_tick], eax
+        popad
+        ret
+
+        section .bss
+        alignb  4
+timer_ticks         resd 1              ; тиков с запуска (по 10 мс)
+speaker_off_tick    resd 1              ; когда выключить динамик (0 — не надо)
+timer_ready         resb 1              ; 1 — таймер запущен
+
+        section .text

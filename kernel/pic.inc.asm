@@ -33,6 +33,8 @@ PIC2_DATA       equ 0xA1
 
 IRQ_BASE        equ 0x20                ; вектор IRQ 0
 IRQ_COUNT       equ 16
+IRQ_TIMER       equ 0                   ; системный таймер 8254
+IRQ_KEYBOARD    equ 1                   ; клавиатура (контроллер 8042)
 IRQ_CASCADE     equ 2                   ; к этой линии ведущего подключён
                                         ; ведомый
 

@@ -273,6 +273,7 @@ index.onchange = () => {
     if (!c) break;
     chain.unshift(c); seen.add(c);
   }
+  if (chain[0] !== SCHEMA.root) chain.unshift(SCHEMA.root);  // не дошли до корня
   go(chain);
 };
 

@@ -17,6 +17,7 @@
 ;    13 (\r) — возврат каретки: в начало текущей строки
 ;     9 (\t) — табуляция: к следующему столбцу, кратному 8
 ;     8 (\b) — шаг назад (символ не стирается)
+;     7 (\a) — звуковой сигнал (если таймер уже запущен)
 ;
 ;  Отложенный перенос. Символ, попавший в последний столбец, не переводит
 ;  строку сразу: позиция становится «за краем» (con_col = con_cols), и
@@ -70,6 +71,8 @@ CRTC_CURSOR_HI      equ 0x0E
 CRTC_CURSOR_LO      equ 0x0F
 
 TAB_WIDTH           equ 8
+BELL_FREQUENCY      equ 880             ; Гц, нота ля второй октавы
+BELL_DURATION       equ 100             ; мс
 
 ; Порт отладочной консоли эмулятора (Bochs, QEMU с -debugcon): байт,
 ; записанный в него, выводится на стороне хоста. На реальной машине
@@ -185,6 +188,8 @@ con_putc:
         je      .tab
         cmp     al, 8
         je      .backspace
+        cmp     al, 7
+        je      .bell
 
         ; Обычный символ. Если позиция за краем строки — сначала перенос.
         mov     edx, [con_col]
@@ -224,8 +229,46 @@ con_putc:
         dec     dword [con_col]
         jmp     .done
 
+.bell:
+        cmp     byte [timer_ready], 0   ; без таймера динамик некому
+        je      .done                   ; было бы выключить
+        mov     eax, BELL_FREQUENCY
+        mov     edx, BELL_DURATION
+        call    speaker_beep
+        jmp     .done
+
 .newline:
         call    con_newline
+.done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  con_write_at — вывести строку в заданное место экрана
+;  Вход: EAX = строка, EDX = столбец, ESI -> строка, BL = атрибут
+;  Позиция вывода и курсор не меняются, управляющие символы не
+;  обрабатываются, строка обрезается по краю экрана. Для строки
+;  состояния и подобных «табличек».
+; ----------------------------------------------------------------------------
+con_write_at:
+        pushad
+        cmp     eax, [con_rows]
+        jae     .done
+        mov     edi, eax
+        imul    edi, [con_cols]
+        add     edi, edx
+        add     edi, edi
+        add     edi, [con_vram]
+        mov     ecx, [con_cols]
+        sub     ecx, edx                ; сколько поместится до края
+        jbe     .done
+        mov     ah, bl
+.next:
+        lodsb
+        test    al, al
+        jz      .done
+        stosw
+        loop    .next
 .done:
         popad
         ret

@@ -1,7 +1,7 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 06: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
-#          (консоль, kprintf, kpanic, GDT, IDT, исключения, 8259)
+#  Шаг 07: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#          (консоль, прерывания, таймер 8254, клавиатура, монитор ядра)
 #
 #  Используются только стандартные инструменты:
 #    nasm, dd, sfdisk (util-linux), mkfs.fat (dosfstools),
@@ -9,7 +9,8 @@
 #
 #  Цели:
 #    make            — собрать образ диска и скопировать на него файлы
-#    make run        — запустить в QEMU
+#    make run        — запустить в QEMU (make run AUDIO=1 — со звуком
+#                      динамика: beep, символ BEL)
 #    make run-chs    — пересобрать MBR и VBR без EDD (чтение только CHS)
 #    make run-debug  — запустить в QEMU с журналом прерываний и сбросов
 #                      процессора (build/qemu.log), без перезагрузки
@@ -40,6 +41,13 @@ QEMU      := qemu-system-i386
 # QEMU не эмулирует 80386, самая старая доступная модель — 486.
 # Соответствие 386 гарантирует директива CPU 386 в исходниках.
 QEMUFLAGS := -cpu 486 -m 16M -boot c
+
+# Звук системного динамика. По умолчанию QEMU его не выводит: динамику
+# нужен звуковой драйвер хоста. AUDIO=1 подключает PulseAudio (в Ubuntu
+# 24.04 его заменяет совместимый PipeWire).
+ifdef AUDIO
+QEMUFLAGS += -audiodev pa,id=snd0 -machine pcspk-audiodev=snd0
+endif
 
 # Дополнительные ключи для MBR и VBR (например, -DFORCE_CHS)
 BOOTFLAGS ?=
