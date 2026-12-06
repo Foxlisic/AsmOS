@@ -62,10 +62,13 @@ selftest_vga:
         rep     movsd
         mov     al, VGA_MODE_GFX
         call    vga_set_mode
-        jc      .gfx_bad
+        jc      .gfx_bad_f
         cmp     byte [vga_mode], VGA_MODE_GFX
         jne     .gfx_bad
         cmp     dword [con_vram], vga_shadow
+        jmp     .gfx_bad
+.gfx_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .gfx_bad:
         ST_CHECK "graphics 640x480x16 on, console moved to the shadow buffer"
         mov     edi, st_vga_regs

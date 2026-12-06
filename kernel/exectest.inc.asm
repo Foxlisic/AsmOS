@@ -33,19 +33,22 @@ selftest_exec:
 
         ; --- Префикс устройства /hd0 ---
         ST_FS_OPEN "/hd0/HELLO.TXT", 0
-        jc      .hd0_bad
+        jc      .hd0_bad_f
         call    fs_close
         ST_FS_OPEN "/HD0/docs/../HELLO.TXT", 0
-        jc      .hd0_bad
+        jc      .hd0_bad_f
         call    fs_close
         ST_FS_OPEN "/hd0", 0
-        jc      .hd0_bad
+        jc      .hd0_bad_f
         mov     edi, st_fs_stat
         call    fs_info
         call    fs_close
         cmp     byte [st_fs_stat + fs_stat.type], FS_TYPE_DIR
         jne     .hd0_bad
         cmp     dword [st_fs_stat + fs_stat.first_cluster], 0 ; корень
+        jmp     .hd0_bad
+.hd0_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .hd0_bad:
         ST_CHECK "/hd0/... is the boot volume, /hd0 is its root"
         ST_FS_OPEN "/hd1/HELLO.TXT", 0
@@ -70,11 +73,14 @@ selftest_exec:
         mov     ecx, [ebx + prog_desc.size]
         call    pe_check
         pop     ebx
-        jc      .builtin_bad
+        jc      .builtin_bad_f
         add     ebx, prog_desc_size
         jmp     .builtin
 .builtin_ok:
         cmp     eax, eax
+        jmp     .builtin_bad
+.builtin_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .builtin_bad:
         ST_CHECK "all built-in programs pass pe_check"
 

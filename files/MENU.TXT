@@ -1,0 +1,5 @@
+# Start menu: Label=program (name in /BIN or a path)
+Terminal=term
+Clock=clock
+Paint=wpaint
+Hello=winhello

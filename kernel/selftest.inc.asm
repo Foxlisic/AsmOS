@@ -283,10 +283,13 @@ selftest_timer:
         mov     eax, [timer_ticks]
         sub     eax, ebx
         cmp     eax, 5
-        jb      .sleep_bad
+        jb      .sleep_bad_f
         cmp     eax, 6
         ja      .sleep_bad
         cmp     eax, eax                ; ZF = 1
+        jmp     .sleep_bad
+.sleep_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .sleep_bad:
         ST_CHECK "timer_sleep(50 ms) takes 5..6 ticks"
 
@@ -315,10 +318,13 @@ selftest_timer:
         call    timer_get_us
         sub     eax, ebx
         cmp     eax, 19000              ; запас на округление
-        jb      .us_bad
+        jb      .us_bad_f
         cmp     eax, 31000
         ja      .us_bad
         cmp     eax, eax
+        jmp     .us_bad
+.us_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .us_bad:
         ST_CHECK "timer_get_us measures timer_sleep(30 ms)"
         ret
@@ -563,22 +569,28 @@ selftest_pmm:
         test    eax, PAGE_SIZE - 1
         jnz     .layout_bad
         cmp     eax, bss_end
-        jb      .layout_bad
+        jb      .layout_bad_f
         mov     eax, [pmm_first_frame]
         shl     eax, PAGE_SHIFT
         cmp     eax, [pmm_bitmap_end]
-        jb      .layout_bad
+        jb      .layout_bad_f
         cmp     ebp, 0
-        je      .layout_bad
+        je      .layout_bad_f
         cmp     eax, eax
+        jmp     .layout_bad
+.layout_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .layout_bad:
         ST_CHECK "bitmap is page-aligned, after the kernel; memory is free"
 
         ; --- Одна страница ---
         call    pmm_alloc_page
         mov     ebx, eax                ; EBX = A
-        jc      .one_bad
+        jc      .one_bad_f
         call    st_pmm_page_ok
+        jmp     .one_bad
+.one_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .one_bad:
         ST_CHECK "pmm_alloc_page returns a valid page"
         lea     eax, [ebp - 1]
@@ -892,8 +904,11 @@ selftest_paging:
         ; Снятие отображения
         mov     eax, ST_VIRT
         call    vmm_unmap_page
-        jc      .unmap_bad
+        jc      .unmap_bad_f
         cmp     edx, edi
+        jmp     .unmap_bad
+.unmap_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .unmap_bad:
         ST_CHECK "vmm_unmap_page returns the frame"
         mov     eax, ST_VIRT
@@ -994,8 +1009,11 @@ selftest_heap:
         mov     ecx, 1
         call    kmalloc
         mov     esi, eax                ; ESI = A (1 байт)
-        jc      .a_bad
+        jc      .a_bad_f
         call    st_heap_ptr_ok
+        jmp     .a_bad
+.a_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .a_bad:
         ST_CHECK "kmalloc(1) returns an aligned heap address"
         mov     ecx, 100
@@ -1370,15 +1388,18 @@ selftest_ata:
         xor     edx, edx
         mov     ecx, 1
         call    ata_read
-        jc      .async_bad
+        jc      .async_bad_f
         test    eax, eax
-        jz      .async_bad
+        jz      .async_bad_f
         xor     edx, edx
         call    event_wait
-        jc      .async_bad
+        jc      .async_bad_f
         cmp     word [edi + 510], 0xAA55
         jne     .async_bad
         cmp     dword [edi + 0x1B8], 0x41534D4F ; DISK_ID из Makefile
+        jmp     .async_bad
+.async_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .async_bad:
         ST_CHECK "ata_read + event_wait reads the MBR"
         mov     eax, [ata_irqs]
@@ -1392,8 +1413,11 @@ selftest_ata:
         xor     edx, edx
         mov     ecx, 1
         call    ata_read_sync
-        jc      .vbr_bad
+        jc      .vbr_bad_f
         cmp     dword [edi + 0x36], 'FAT1'
+        jmp     .vbr_bad
+.vbr_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .vbr_bad:
         ST_CHECK "VBR of the boot partition says FAT16"
 
@@ -1402,14 +1426,14 @@ selftest_ata:
         xor     edx, edx
         mov     ecx, 8
         call    ata_read_sync
-        jc      .multi_bad
+        jc      .multi_bad_f
         lea     edi, [edi + 8 * ATA_SECTOR]
         xor     esi, esi
 .single:
         mov     eax, esi
         mov     ecx, 1
         call    ata_read_sync
-        jc      .multi_bad
+        jc      .multi_bad_f
         add     edi, ATA_SECTOR
         inc     esi
         cmp     esi, 8
@@ -1418,6 +1442,9 @@ selftest_ata:
         lea     edi, [esi + 8 * ATA_SECTOR]
         mov     ecx, 8 * ATA_SECTOR / 4
         repe    cmpsd
+        jmp     .multi_bad
+.multi_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .multi_bad:
         ST_CHECK "8-sector request equals 8 single-sector requests"
 
@@ -1436,14 +1463,17 @@ selftest_ata:
         mov     eax, [st_ata_ev2]
         xor     edx, edx
         call    event_wait
-        jc      .two_bad
+        jc      .two_bad_f
         mov     eax, [st_ata_ev1]
         call    event_wait
-        jc      .two_bad
+        jc      .two_bad_f
         mov     edi, [st_ata_buf]
         cmp     word [edi + 510], 0xAA55
         jne     .two_bad
         cmp     dword [edi + ATA_SECTOR + 0x36], 'FAT1'
+        jmp     .two_bad
+.two_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .two_bad:
         ST_CHECK "two queued requests complete, waited in any order"
 
@@ -1519,11 +1549,14 @@ selftest_ata:
         mov     eax, ST_ATA_CHS_FIRST   ; EAX — уже код результата
         call    ata_read_sync           ; по CHS
         mov     byte [ata_drives + ata_drive.lba], 1
-        jc      .chs_bad
+        jc      .chs_bad_f
         mov     esi, [st_ata_buf]
         lea     edi, [esi + 8 * ATA_SECTOR]
         mov     ecx, 8 * ATA_SECTOR / 4
         repe    cmpsd
+        jmp     .chs_bad
+.chs_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .chs_bad:
         ST_CHECK "CHS read across a head boundary equals LBA read"
 
@@ -1672,9 +1705,9 @@ selftest_fs:
         ST_FS_OPEN "/", 0
         mov     [st_fs_root], eax
         call    fs_dir_count
-        jc      .root_bad
+        jc      .root_bad_f
         cmp     ecx, 5
-        jb      .root_bad
+        jb      .root_bad_f
         mov     ebx, st_fs_root_names
 .root_name:
         mov     esi, [ebx]
@@ -1682,11 +1715,14 @@ selftest_fs:
         jz      .root_ok
         mov     eax, [st_fs_root]
         call    fs_dir_find
-        jc      .root_bad
+        jc      .root_bad_f
         add     ebx, 4
         jmp     .root_name
 .root_ok:
         cmp     eax, eax
+        jmp     .root_bad
+.root_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .root_bad:
         ST_CHECK "root lists HELLO.TXT, docs, MANY, LOADER.SYS, KERNEL.SYS"
 
@@ -1715,8 +1751,11 @@ selftest_fs:
         mov     eax, [st_fs_id]
         mov     ecx, 100
         call    fs_read
-        jc      .eof_bad
+        jc      .eof_bad_f
         test    eax, eax
+        jmp     .eof_bad
+.eof_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .eof_bad:
         ST_CHECK "reading at the end of file returns 0"
         mov     eax, [st_fs_id]
@@ -1858,12 +1897,15 @@ selftest_fs:
         ; --- Длинные имена ---
         ST_FS_OPEN "/DOCS/a LONG file NAME.txt", 0
         mov     [st_fs_id], eax
-        jc      .lfn_bad
+        jc      .lfn_bad_f
         mov     edi, st_fs_stat
         call    fs_info
         ST_STR_EQ [st_fs_stat + fs_stat.name], "A long file name.txt"
         jne     .lfn_bad
         ST_STR_EQ [st_fs_stat + fs_stat.short], "ALONGF~1.TXT"
+        jmp     .lfn_bad
+.lfn_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .lfn_bad:
         ST_CHECK "long name found case-insensitively; long and short names"
         mov     eax, [st_fs_id]
@@ -1878,13 +1920,16 @@ selftest_fs:
         mov     eax, [st_fs_id]
         call    fs_close
         ST_FS_OPEN "/docs/ALONGF~1.TXT", 0
-        jc      .short_bad
+        jc      .short_bad_f
         mov     [st_fs_id], eax
         mov     edi, st_fs_stat
         call    fs_info
         mov     eax, [st_fs_id]
         call    fs_close
         cmp     ebx, [st_fs_stat + fs_stat.first_cluster]
+        jmp     .short_bad
+.short_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .short_bad:
         ST_CHECK "the same file opens by its short name"
 
@@ -1902,7 +1947,7 @@ selftest_fs:
 
         ST_FS_OPEN "/docs/?????? ???.txt", 0
         mov     [st_fs_id], eax
-        jc      .cyr_bad
+        jc      .cyr_bad_f
         mov     edi, [st_fs_buf]
         mov     ecx, ST_FS_BUF
         call    fs_read
@@ -1913,13 +1958,16 @@ selftest_fs:
         mov     eax, [st_fs_id]
         call    fs_close
         popfd
+        jmp     .cyr_bad
+.cyr_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .cyr_bad:
         ST_CHECK "Cyrillic long name shows as '?', file reads correctly"
 
         ; --- Пути: вложенность, «.», «..», относительные ---
         ST_FS_OPEN "/docs/deep/nested/end.txt", 0
         mov     [st_fs_id], eax
-        jc      .nested_bad
+        jc      .nested_bad_f
         mov     edi, [st_fs_buf]
         mov     ecx, ST_FS_BUF
         call    fs_read
@@ -1930,6 +1978,9 @@ selftest_fs:
         mov     eax, [st_fs_id]
         call    fs_close
         popfd
+        jmp     .nested_bad
+.nested_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .nested_bad:
         ST_CHECK "nested path /docs/deep/nested/end.txt"
 
@@ -1939,33 +1990,42 @@ selftest_fs:
         call    fs_info
         mov     ebx, [st_fs_stat + fs_stat.first_cluster]
         ST_FS_OPEN "/docs/./deep/..", 0
-        jc      .dotdot_bad
+        jc      .dotdot_bad_f
         mov     [st_fs_id], eax
         mov     edi, st_fs_stat
         call    fs_info
         mov     eax, [st_fs_id]
         call    fs_close
         cmp     ebx, [st_fs_stat + fs_stat.first_cluster]
+        jmp     .dotdot_bad
+.dotdot_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .dotdot_bad:
         ST_CHECK "/docs/./deep/.. is /docs"
         ST_FS_OPEN "/docs/../..", 0
-        jc      .up_bad
+        jc      .up_bad_f
         mov     [st_fs_id], eax
         mov     edi, st_fs_stat
         call    fs_info
         mov     eax, [st_fs_id]
         call    fs_close
         cmp     dword [st_fs_stat + fs_stat.first_cluster], 0
+        jmp     .up_bad
+.up_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .up_bad:
         ST_CHECK "/docs/../.. is the root"
         ST_FS_OPEN "deep/nested/end.txt", [st_fs_docs]
-        jc      .rel_bad
+        jc      .rel_bad_f
         mov     [st_fs_id], eax
         mov     edi, st_fs_stat
         call    fs_info
         mov     eax, [st_fs_id]
         call    fs_close
         cmp     dword [st_fs_stat + fs_stat.size], st_end_txt_end - st_end_txt
+        jmp     .rel_bad
+.rel_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .rel_bad:
         ST_CHECK "relative path from an open directory"
 
@@ -2013,7 +2073,7 @@ selftest_fs:
         mov     eax, [st_fs_docs]
         mov     esi, st_name_deep
         call    fs_dir_find
-        jc      .find_bad
+        jc      .find_bad_f
         mov     eax, [st_fs_docs]
         call    fs_dir_tell             ; курсор там же
         mov     edx, ecx
@@ -2023,19 +2083,25 @@ selftest_fs:
         cmp     byte [st_fs_stat + fs_stat.type], FS_TYPE_DIR
         jne     .find_bad
         ST_STR_EQ [st_fs_stat + fs_stat.name], "deep"
+        jmp     .find_bad
+.find_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .find_bad:
         ST_CHECK "fs_dir_find moves the cursor; fs_dir_info without opening"
         mov     eax, [st_fs_docs]
         call    fs_open_at
-        jc      .at_bad
+        jc      .at_bad_f
         mov     ebx, eax
         call    fs_dir_count
         pushfd
         mov     eax, ebx
         call    fs_close
         popfd
-        jc      .at_bad
+        jc      .at_bad_f
         cmp     ecx, 2                  ; «..» и nested
+        jmp     .at_bad
+.at_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .at_bad:
         ST_CHECK "fs_open_at opens the entry under the cursor"
         mov     eax, [st_fs_docs]
@@ -2247,8 +2313,11 @@ selftest_fsw:
         mov     [st_fs_buf], eax
 
         call    fs_check
-        jc      .initial_bad
+        jc      .initial_bad_f
         cmp     dword [fsck_lost], 0
+        jmp     .initial_bad
+.initial_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .initial_bad:
         ST_CHECK "fs_check: the volume is clean before the tests"
 
@@ -2288,15 +2357,18 @@ selftest_fsw:
         call    fs_check
         mov     byte [fsck_fix], 0
         call    fs_check
-        jc      .fix_bad
+        jc      .fix_bad_f
         cmp     dword [fsck_lost], 0
+        jmp     .fix_bad
+.fix_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .fix_bad:
         ST_CHECK "fs_check fix frees it"
 
         ; --- Создание файла ---
         ST_FSW_CREATE "/T13FILE.TXT"
         mov     [st_fs_id], eax
-        jc      .create_bad
+        jc      .create_bad_f
         mov     edi, st_fs_stat
         call    fs_info
         cmp     dword [st_fs_stat + fs_stat.size], 0
@@ -2304,6 +2376,9 @@ selftest_fsw:
         cmp     dword [st_fs_stat + fs_stat.first_cluster], 0
         jne     .create_bad
         ST_STR_EQ [st_fs_stat + fs_stat.name], "T13FILE.TXT"
+        jmp     .create_bad
+.create_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .create_bad:
         ST_CHECK "fs_create: empty file without clusters, 8.3 name"
         mov     ax, [st_fs_stat + fs_stat.cdate]
@@ -2322,8 +2397,11 @@ selftest_fsw:
         mov     esi, st_fsw_digits
         mov     ecx, 10
         call    fs_write
-        jc      .w_bad
+        jc      .w_bad_f
         cmp     eax, 10
+        jmp     .w_bad
+.w_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .w_bad:
         ST_CHECK "fs_write returns the number of bytes written"
         mov     eax, [st_fs_id]
@@ -2357,9 +2435,9 @@ selftest_fsw:
         mov     esi, st_fsw_dir
         xor     eax, eax
         call    fs_mkdir
-        jc      .mkdir_bad
+        jc      .mkdir_bad_f
         ST_FS_OPEN "/T13", 0
-        jc      .mkdir_bad
+        jc      .mkdir_bad_f
         mov     ebx, eax
         call    fs_dir_count
         push    ecx
@@ -2374,6 +2452,9 @@ selftest_fsw:
         ST_STR_EQ [st_fs_stat + fs_stat.name], ".."
         jne     .mkdir_bad
         cmp     dword [st_fs_stat + fs_stat.first_cluster], 0 ; родитель — корень
+        jmp     .mkdir_bad
+.mkdir_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .mkdir_bad:
         ST_CHECK "fs_mkdir: new directory holds only .. pointing to its parent"
         mov     esi, st_fsw_dir
@@ -2471,8 +2552,11 @@ selftest_fsw:
 .trunc_bad:
         ST_CHECK "fs_truncate: new size, clusters past it are freed"
         call    fs_check
-        jc      .trunc_check_bad
+        jc      .trunc_check_bad_f
         cmp     dword [fsck_lost], 0
+        jmp     .trunc_check_bad
+.trunc_check_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .trunc_check_bad:
         ST_CHECK "fs_check after truncation: clean, nothing lost"
         mov     eax, [st_fs_id]
@@ -2710,8 +2794,11 @@ selftest_fsw:
         cmp     eax, [st_fsw_free0]
         ST_CHECK "after removing everything free space is as before"
         call    fs_check
-        jc      .final_bad
+        jc      .final_bad_f
         cmp     dword [fsck_lost], 0
+        jmp     .final_bad
+.final_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .final_bad:
         ST_CHECK "fs_check: clean at the end (both FAT copies on disk match)"
         mov     eax, [st_fs_buf]

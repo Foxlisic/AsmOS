@@ -1,7 +1,7 @@
 ; ============================================================================
 ;  AsmOS — user/clock.asm
-;  Часы в окне: циферблат, стрелки и цифры. Показывают время с запуска
-;  системы (SYS_TIME). Раз в секунду — перерисовка; размер окна можно
+;  Часы в окне: циферблат, стрелки и цифры. Показывают время часов CMOS
+;  (SYS_DATETIME). Раз в секунду — перерисовка; размер окна можно
 ;  менять — циферблат подстраивается. Только на диске (/BIN/CLOCK.EXE).
 ; ============================================================================
 %include "lib.inc.asm"
@@ -20,26 +20,18 @@ start:
         mov     dword [height], 200
         mov     dword [shown], -1
 .loop:
-        SYSCALL SYS_TIME
-        xor     edx, edx
-        mov     ecx, 1000
-        div     ecx                     ; EAX = секунды, EDX = мс в секунде
+        call    now_seconds             ; EAX = секунды от полуночи
         cmp     eax, [shown]
         je      .wait
         mov     [shown], eax
         call    redraw
-        SYSCALL SYS_TIME
-        xor     edx, edx
-        mov     ecx, 1000
-        div     ecx
 .wait:
-        mov     eax, 1000               ; до следующей секунды
-        sub     eax, edx
-        mov     edx, eax
+        mov     edx, 250                ; часы CMOS — с точностью до секунды:
+                                        ; смотрим на них 4 раза в секунду
         call    win_wait
         test    eax, eax
         js      .fail
-        jz      .loop                   ; время вышло — перерисовать
+        jz      .loop                   ; время вышло — проверить часы
         mov     eax, [wev + wevent.type]
         cmp     eax, WE_CLOSE
         je      .close
@@ -56,7 +48,26 @@ start:
 .fail:
         EXIT    1
 
-; redraw: циферблат и стрелки для времени [shown] (секунд с запуска)
+; now_seconds: -> EAX = часы · 3600 + минуты · 60 + секунды (SYS_DATETIME)
+now_seconds:
+        push    ebx
+        push    ecx
+        push    edx
+        mov     ebx, now
+        SYSCALL SYS_DATETIME
+        movzx   eax, byte [now + datetime.hour]
+        imul    eax, 60
+        movzx   ecx, byte [now + datetime.minute]
+        add     eax, ecx
+        imul    eax, 60
+        movzx   ecx, byte [now + datetime.second]
+        add     eax, ecx
+        pop     edx
+        pop     ecx
+        pop     ebx
+        ret
+
+; redraw: циферблат и стрелки для времени [shown] (секунд от полуночи)
 redraw:
         pushad
         xor     eax, eax
@@ -195,7 +206,7 @@ point:
         ret
 
         section .data
-title       db 'Clock (uptime)', 0
+title       db 'Clock', 0
 str_colon   db ':', 0
 table:
         db      0, -64
@@ -270,5 +281,6 @@ radius      resd 1
 hour        resd 1
 min         resd 1
 sec         resd 1
+now         resb datetime_size
 
         PE_END

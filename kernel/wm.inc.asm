@@ -44,7 +44,9 @@ WM_GRIP         equ 14                  ; уголок изменения раз
 WM_MIN_W        equ 64                  ; рабочая область: от 64 × 16
 WM_MIN_H        equ 16
 WM_MAX_W        equ GFX_WIDTH - 2 * WM_BORDER
-WM_MAX_H        equ GFX_HEIGHT - 2 * WM_BORDER - WM_TITLE
+WM_TASKBAR      equ 24                  ; панель задач внизу (шаг 19)
+WM_DESK_H       equ GFX_HEIGHT - WM_TASKBAR ; высота рабочего стола
+WM_MAX_H        equ WM_DESK_H - 2 * WM_BORDER - WM_TITLE
 WM_QUEUE        equ 32                  ; событий в очереди окна
 WM_TITLE_LEN    equ 32
 WM_DIRTY_MAX    equ 16
@@ -62,12 +64,34 @@ HT_TITLE        equ 2
 HT_CLOSE        equ 3
 HT_GRIP         equ 4
 HT_CLIENT       equ 5
+HT_MIN          equ 6                   ; кнопка «свернуть»
+HT_MAX          equ 7                   ; кнопка «развернуть»
+
+; Флаги окна
+WF_MIN          equ 1                   ; свёрнуто: только кнопка на панели
+WF_MAX          equ 2                   ; развёрнуто на весь рабочий стол
+
+; Панель задач и меню «Пуск»
+TB_Y            equ WM_DESK_H
+TB_START_W      equ 56
+TB_BTN_X        equ TB_START_W + 6
+TB_BTN_MAX      equ 140
+TB_CLOCK_W      equ 52
+TB_BTN_END      equ GFX_WIDTH - TB_CLOCK_W - 4
+WM_MENU_MAX     equ 12
+WM_MENU_ITEM    equ 18                  ; высота пункта
+WM_MENU_W       equ 176
+WM_MENU_LABEL   equ 24                  ; байт на подпись
+WM_MENU_PROG    equ 40                  ; байт на программу
+WM_MENU_ENTRY   equ WM_MENU_LABEL + WM_MENU_PROG
+WM_MENU_FILE_MAX equ 4096
 
 ; Что делает мышь (wm_drag)
 DRAG_NONE       equ 0
 DRAG_MOVE       equ 1                   ; тащим за заголовок
 DRAG_RESIZE     equ 2                   ; тянем уголок (рамка-контур)
-DRAG_CLOSE      equ 3                   ; нажали ×, ждём отпускания
+DRAG_BUTTON     equ 3                   ; нажали кнопку заголовка (×, свернуть,
+                                        ; развернуть), ждём отпускания
 DRAG_CLIENT     equ 4                   ; кнопка нажата в рабочей области:
                                         ; все события мыши — этому окну
 
@@ -82,6 +106,11 @@ struc win
 .buf        resd 1                      ; cw × ch точек
 .q_head     resd 1
 .q_tail     resd 1
+.flags      resd 1                      ; WF_*
+.save_x     resd 1                      ; место и размер до «развернуть»
+.save_y     resd 1
+.save_w     resd 1
+.save_h     resd 1
 .title      resb WM_TITLE_LEN
 .queue      resb WM_QUEUE * wevent_size
 endstruc
@@ -120,7 +149,15 @@ wm_start:
         mov     [wm_cur_x], eax
         mov     eax, [mouse_y]
         mov     [wm_cur_y], eax
+        mov     byte [wm_menu_open], 0
+        mov     byte [wm_exit], 0
+        mov     byte [wm_clock_minute], 0xFF ; часы — при первом тике
+        mov     eax, [timer_ticks]
+        sub     eax, 100
+        mov     [wm_clock_last], eax
+        call    wm_menu_load
         mov     byte [wm_active], 1
+        call    wm_clock_tick
         call    wm_dirty_all
         call    wm_flush
 .ok:
@@ -159,6 +196,7 @@ wm_stop:
         cmp     ecx, WM_MAX_WINDOWS
         jb      .next
         mov     byte [wm_active], 0
+        mov     byte [wm_menu_open], 0
         mov     eax, [wm_screen_buf]
         call    kfree
         mov     al, VGA_MODE_TEXT
@@ -339,16 +377,12 @@ wm_destroy:
         call    kfree
         mov     eax, esi
         call    kfree
-        cmp     [wm_focus], ebp         ; фокус — верхнему
+        cmp     [wm_focus], ebp         ; фокус — верхнему видимому
         jne     .done
         mov     dword [wm_focus], -1
-        mov     ecx, [wm_zcount]
-        test    ecx, ecx
-        jz      .done
-        mov     eax, [wm_z + ecx * 4 - 4]
-        mov     esi, [wm_windows + eax * 4]
-        call    wm_set_focus
+        call    wm_focus_top
 .done:
+        call    wm_dirty_taskbar
         popad
         ret
 
@@ -419,6 +453,7 @@ wm_set_focus:
         mov     eax, [esi + win.slot]
         mov     [wm_focus], eax
         call    wm_dirty_window
+        call    wm_dirty_taskbar
 .done:
         popad
         ret
@@ -703,12 +738,16 @@ wm_hit:
         mov     edi, eax                ; EDI, EBP = точка
         mov     ebp, edx
         mov     ecx, [wm_zcount]
+        cmp     edx, WM_DESK_H          ; панель задач — не окна
+        jge     .none
 .next:
         dec     ecx
         js      .none
         push    ecx
         mov     eax, [wm_z + ecx * 4]
         mov     esi, [wm_windows + eax * 4]
+        test    dword [esi + win.flags], WF_MIN
+        jnz     .miss                   ; свёрнутого на экране нет
         call    wm_outer                ; EAX, EDX, ECX, EBX
         ; Внутри внешнего прямоугольника? (со знаком)
         cmp     edi, eax
@@ -734,24 +773,27 @@ wm_hit:
         mov     ecx, HT_GRIP
         jmp     .found
 .not_grip:
-        ; Кнопка ×
-        mov     eax, ecx
-        sub     eax, WM_BORDER + WM_BUTTON + 1
-        cmp     edi, eax
-        jl      .not_close
-        add     eax, WM_BUTTON
-        cmp     edi, eax
-        jge     .not_close
+        ; Кнопки заголовка: ×, развернуть, свернуть — справа налево
         mov     eax, [esi + win.y]
         add     eax, WM_BORDER + 1
         cmp     ebp, eax
-        jl      .not_close
+        jl      .not_button
         add     eax, WM_BUTTON
         cmp     ebp, eax
-        jge     .not_close
-        mov     ecx, HT_CLOSE
-        jmp     .found
-.not_close:
+        jge     .not_button
+        lea     eax, [ecx - WM_BORDER - WM_BUTTON - 1] ; × (ECX = x1)
+        mov     ebx, HT_CLOSE
+        call    .button
+        je      .found_button
+        sub     eax, WM_BUTTON + 2
+        mov     ebx, HT_MAX
+        call    .button
+        je      .found_button
+        sub     eax, WM_BUTTON + 2
+        mov     ebx, HT_MIN
+        call    .button
+        je      .found_button
+.not_button:
         ; Рабочая область
         mov     eax, [esi + win.x]
         add     eax, WM_BORDER
@@ -772,6 +814,9 @@ wm_hit:
         jge     .border
         mov     ecx, HT_CLIENT
         jmp     .found
+.found_button:
+        mov     ecx, ebx
+        jmp     .found
 .title:
         mov     ecx, HT_TITLE
         jmp     .found
@@ -790,6 +835,20 @@ wm_hit:
         pop     ebp
         pop     edi
         pop     ebx
+        ret
+; .button: EAX = левый край кнопки. ZF = 1 — EDI в [EAX, EAX + WM_BUTTON)
+.button:
+        cmp     edi, eax
+        jl      .button_no
+        push    eax
+        add     eax, WM_BUTTON
+        cmp     edi, eax
+        pop     eax
+        jge     .button_no
+        cmp     eax, eax                ; ZF = 1
+        ret
+.button_no:
+        or      esp, esp                ; ZF = 0
         ret
 
 ; ============================================================================
@@ -1005,7 +1064,7 @@ wm_compose:
         mov     bl, WM_DESKTOP
         call    cv_fill
         mov     eax, 8
-        mov     edx, GFX_HEIGHT - 20
+        mov     edx, WM_DESK_H - 20
         mov     esi, str_wm_desktop
         mov     bh, 15
         mov     cl, CV_TRANSPARENT
@@ -1017,10 +1076,18 @@ wm_compose:
         jae     .overlay
         mov     eax, [wm_z + edi * 4]
         mov     esi, [wm_windows + eax * 4]
+        test    dword [esi + win.flags], WF_MIN
+        jnz     .skip_window
         call    wm_draw_window
+.skip_window:
         inc     edi
         jmp     .window
 .overlay:
+        call    wm_draw_taskbar
+        cmp     byte [wm_menu_open], 0
+        je      .outline
+        call    wm_draw_menu
+.outline:
         cmp     dword [wm_drag], DRAG_RESIZE
         jne     .cursor
         mov     eax, [wm_rx]
@@ -1099,24 +1166,47 @@ wm_draw_window:
         mov     cl, CV_TRANSPARENT
         call    cv_text
         pop     esi
-        ; Кнопка ×
+        ; Кнопки: ×, развернуть, свернуть (справа налево)
         mov     eax, [esi + win.x]
         add     eax, [esi + win.cw]
         add     eax, WM_BORDER - WM_BUTTON - 1
         mov     edx, [esi + win.y]
         add     edx, WM_BORDER + 1
         push    esi
-        mov     ecx, WM_BUTTON
-        mov     esi, WM_BUTTON
-        mov     bl, WM_FRAME
-        call    cv_fill
-        mov     bl, 0
-        call    cv_frame
+        call    .button_box
+        push    eax
         add     eax, 4
         mov     bl, 'x'
         mov     bh, 0
         mov     cl, CV_TRANSPARENT
         call    cv_char
+        pop     eax
+        sub     eax, WM_BUTTON + 2      ; развернуть: окошко
+        call    .button_box
+        push    eax
+        push    edx
+        add     eax, 4
+        add     edx, 4
+        mov     ecx, 8
+        mov     esi, 8
+        mov     bl, 0
+        call    cv_frame
+        mov     esi, 2                  ; толстый верх — «заголовок»
+        call    cv_fill
+        pop     edx
+        pop     eax
+        sub     eax, WM_BUTTON + 2      ; свернуть: черта внизу
+        call    .button_box
+        push    eax
+        push    edx
+        add     eax, 4
+        add     edx, 10
+        mov     ecx, 8
+        mov     esi, 2
+        mov     bl, 0
+        call    cv_fill
+        pop     edx
+        pop     eax
         pop     esi
         ; Рабочая область — буфер окна
         mov     eax, [esi + win.x]
@@ -1153,6 +1243,21 @@ wm_draw_window:
         jbe     .grip
         add     esp, 8
         popad
+        ret
+; .button_box: EAX, EDX — угол кнопки: серый квадрат с рамкой
+.button_box:
+        push    ecx
+        push    esi
+        push    ebx
+        mov     ecx, WM_BUTTON
+        mov     esi, WM_BUTTON
+        mov     bl, WM_FRAME
+        call    cv_fill
+        mov     bl, 0
+        call    cv_frame
+        pop     ebx
+        pop     esi
+        pop     ecx
         ret
 
 ; ----------------------------------------------------------------------------
@@ -1261,6 +1366,11 @@ wm_mouse:
         mov     ecx, edi
         and     ecx, ebx                ; нажатые сейчас кнопки
         jnz     .press
+        cmp     byte [wm_menu_open], 0  ; меню открыто — подсветка пункта
+        je      .move_over
+        call    wm_menu_hover
+        jmp     .done
+.move_over:
         call    wm_hit                  ; просто движение: окну под указателем
         cmp     ecx, HT_CLIENT
         jne     .done
@@ -1268,6 +1378,16 @@ wm_mouse:
         call    wm_post_mouse
         jmp     .done
 .press:
+        cmp     byte [wm_menu_open], 0  ; меню «Пуск» открыто — щелчок ему
+        je      .no_menu
+        call    wm_menu_click
+        jmp     .done
+.no_menu:
+        cmp     edx, WM_DESK_H          ; панель задач
+        jl      .windows
+        call    wm_taskbar_click
+        jmp     .done
+.windows:
         call    wm_hit
         test    esi, esi
         jz      .done                   ; рабочий стол
@@ -1277,7 +1397,11 @@ wm_mouse:
         cmp     ecx, HT_TITLE
         je      .start_move
         cmp     ecx, HT_CLOSE
-        je      .start_close
+        je      .start_button
+        cmp     ecx, HT_MIN
+        je      .start_button
+        cmp     ecx, HT_MAX
+        je      .start_button
         cmp     ecx, HT_GRIP
         je      .start_resize
         cmp     ecx, HT_CLIENT
@@ -1295,8 +1419,9 @@ wm_mouse:
         mov     [wm_drag_dy], eax
         mov     dword [wm_drag], DRAG_MOVE
         jmp     .done
-.start_close:
-        mov     dword [wm_drag], DRAG_CLOSE
+.start_button:
+        mov     [wm_drag_part], ecx
+        mov     dword [wm_drag], DRAG_BUTTON
         jmp     .done
 .start_resize:
         call    wm_outer
@@ -1325,9 +1450,13 @@ wm_mouse:
         mov     [esi + win.x], eax
         mov     eax, [wm_cur_y]
         sub     eax, [wm_drag_dy]
-        cmp     eax, 0                  ; заголовок не уводим за верх
-        jge     .move_y
+        cmp     eax, 0                  ; заголовок не уводим ни за верх,
+        jge     .move_low               ; ни под панель задач
         xor     eax, eax
+.move_low:
+        cmp     eax, WM_DESK_H - WM_BORDER - WM_TITLE
+        jle     .move_y
+        mov     eax, WM_DESK_H - WM_BORDER - WM_TITLE
 .move_y:
         mov     [esi + win.y], eax
         call    wm_dirty_window         ; новое
@@ -1356,7 +1485,7 @@ wm_mouse:
         call    wm_resize
         jmp     .done
 
-; --- Нажали ×: закрыть, если отпустили над ней же ---
+; --- Нажали кнопку заголовка: действие, если отпустили над ней же ---
 .close:
         test    dword [wm_buttons], MP_LEFT | MP_RIGHT | MP_MIDDLE
         jnz     .done
@@ -1370,13 +1499,23 @@ wm_mouse:
         pop     esi
         cmp     eax, esi
         jne     .done
-        cmp     ecx, HT_CLOSE
-        jne     .done
-        mov     eax, WE_CLOSE
+        cmp     ecx, [wm_drag_part]
+        jne     .done                   ; увели на другую — ничего
+        cmp     ecx, HT_MIN
+        je      .do_min
+        cmp     ecx, HT_MAX
+        je      .do_max
+        mov     eax, WE_CLOSE           ; × — программа решает сама
         xor     ecx, ecx
         xor     edx, edx
         xor     ebx, ebx
         call    wm_post
+        jmp     .done
+.do_min:
+        call    wm_minimize
+        jmp     .done
+.do_max:
+        call    wm_toggle_max
         jmp     .done
 
 ; --- Кнопка нажата в рабочей области: все события — этому окну ---
@@ -1405,6 +1544,596 @@ wm_mouse:
         ret
         align   4
 .modes: dd      .none, .move, .resize, .close, .client
+
+; ============================================================================
+;  Свернуть, развернуть (шаг 19)
+; ============================================================================
+
+; wm_minimize: ESI -> win — свернуть: на экране только кнопка на панели
+wm_minimize:
+        pushad
+        call    wm_dirty_window
+        or      dword [esi + win.flags], WF_MIN
+        mov     eax, [esi + win.slot]
+        cmp     eax, [wm_focus]
+        jne     .done
+        call    wm_focus_top            ; фокус — верхнему видимому
+.done:
+        call    wm_dirty_taskbar
+        popad
+        ret
+
+; wm_restore: ESI -> win — развернуть из свёрнутого, наверх, в фокус
+wm_restore:
+        and     dword [esi + win.flags], ~WF_MIN
+        call    wm_raise
+        jmp     wm_dirty_taskbar
+
+; ----------------------------------------------------------------------------
+;  wm_toggle_max — развернуть на весь рабочий стол или вернуть как было
+;  Вход: ESI -> win. Размер меняет wm_resize (программе — WE_RESIZE).
+; ----------------------------------------------------------------------------
+wm_toggle_max:
+        pushad
+        call    wm_dirty_window
+        test    dword [esi + win.flags], WF_MAX
+        jnz     .restore
+        mov     eax, [esi + win.x]      ; запомнить место и размер
+        mov     [esi + win.save_x], eax
+        mov     eax, [esi + win.y]
+        mov     [esi + win.save_y], eax
+        mov     eax, [esi + win.cw]
+        mov     [esi + win.save_w], eax
+        mov     eax, [esi + win.ch]
+        mov     [esi + win.save_h], eax
+        mov     dword [esi + win.x], 0
+        mov     dword [esi + win.y], 0
+        mov     ecx, WM_MAX_W
+        mov     edx, WM_MAX_H
+        call    wm_resize
+        jc      .done
+        or      dword [esi + win.flags], WF_MAX
+        jmp     .done
+.restore:
+        mov     eax, [esi + win.save_x]
+        mov     [esi + win.x], eax
+        mov     eax, [esi + win.save_y]
+        mov     [esi + win.y], eax
+        mov     ecx, [esi + win.save_w]
+        mov     edx, [esi + win.save_h]
+        call    wm_resize
+        and     dword [esi + win.flags], ~WF_MAX
+.done:
+        call    wm_dirty_window
+        popad
+        ret
+
+; wm_focus_top: фокус — верхнему несвёрнутому окну (нет такого — никому)
+wm_focus_top:
+        pushad
+        mov     ecx, [wm_zcount]
+.next:
+        dec     ecx
+        js      .nobody
+        mov     eax, [wm_z + ecx * 4]
+        mov     esi, [wm_windows + eax * 4]
+        test    dword [esi + win.flags], WF_MIN
+        jnz     .next
+        call    wm_set_focus
+        jmp     .done
+.nobody:
+        mov     dword [wm_focus], -1
+        call    wm_dirty_taskbar
+.done:
+        popad
+        ret
+
+; ============================================================================
+;  Панель задач (шаг 19)
+;
+;    [Пуск] [окно 1] [окно 2] ...                              [чч:мм]
+;
+;  Кнопка окна: щелчок по свёрнутому — развернуть; по окну в фокусе —
+;  свернуть; по остальным — поднять наверх.
+; ============================================================================
+
+wm_dirty_taskbar:
+        pushad
+        xor     eax, eax
+        mov     edx, TB_Y
+        mov     ecx, GFX_WIDTH
+        mov     esi, WM_TASKBAR
+        call    wm_dirty
+        popad
+        ret
+
+; wm_tb_layout: -> ECX = число окон, EBX = ширина кнопки окна
+wm_tb_layout:
+        push    eax
+        push    edx
+        push    esi
+        xor     ecx, ecx
+        xor     esi, esi
+.count:
+        cmp     dword [wm_windows + esi * 4], 0
+        je      .skip
+        inc     ecx
+.skip:
+        inc     esi
+        cmp     esi, WM_MAX_WINDOWS
+        jb      .count
+        mov     ebx, TB_BTN_MAX
+        jecxz   .done
+        mov     eax, TB_BTN_END - TB_BTN_X
+        xor     edx, edx
+        div     ecx
+        cmp     eax, ebx
+        jae     .done
+        mov     ebx, eax
+.done:
+        pop     esi
+        pop     edx
+        pop     eax
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_draw_taskbar — панель задач (в холст экрана)
+; ----------------------------------------------------------------------------
+wm_draw_taskbar:
+        pushad
+        xor     eax, eax
+        mov     edx, TB_Y
+        mov     ecx, GFX_WIDTH
+        mov     esi, WM_TASKBAR
+        mov     bl, WM_FRAME
+        call    cv_fill
+        mov     esi, 1
+        mov     bl, 15                  ; светлая кромка сверху
+        call    cv_fill
+        ; Пуск
+        mov     eax, 2
+        mov     edx, TB_Y + 3
+        mov     ecx, TB_START_W
+        mov     bl, [wm_menu_open]      ; меню открыто — кнопка «нажата»
+        call    wm_tb_button
+        mov     eax, 2 + 8
+        mov     edx, TB_Y + 4
+        mov     esi, str_wm_start
+        mov     bh, 0
+        mov     cl, CV_TRANSPARENT
+        call    cv_text
+        ; Кнопки окон — по порядку слотов
+        call    wm_tb_layout            ; ECX = окон, EBX = ширина
+        mov     [wm_tb_w], ebx
+        mov     eax, TB_BTN_X
+        xor     edi, edi
+.window:
+        mov     esi, [wm_windows + edi * 4]
+        test    esi, esi
+        jz      .next
+        push    eax
+        mov     edx, TB_Y + 3
+        mov     ecx, [wm_tb_w]
+        sub     ecx, 2
+        mov     bl, 0
+        mov     ebp, [esi + win.slot]
+        cmp     ebp, [wm_focus]
+        jne     .btn
+        mov     bl, 1                   ; окно в фокусе — «нажата»
+.btn:
+        mov     ebp, wm_screen
+        call    wm_tb_button
+        ; Заголовок, сколько влезет: (ширина − 8) / 8 символов
+        push    esi
+        lea     esi, [esi + win.title]
+        mov     ecx, [wm_tb_w]
+        sub     ecx, 10
+        shr     ecx, 3
+        call    wm_tb_label             ; -> wm_tb_text
+        pop     esi
+        add     eax, 5
+        mov     edx, TB_Y + 4
+        mov     bh, 0
+        test    dword [esi + win.flags], WF_MIN
+        jz      .label
+        mov     bh, 8                   ; свёрнутое — серым
+.label:
+        mov     cl, CV_TRANSPARENT
+        mov     esi, wm_tb_text
+        call    cv_text
+        pop     eax
+        add     eax, [wm_tb_w]
+.next:
+        inc     edi
+        cmp     edi, WM_MAX_WINDOWS
+        jb      .window
+        ; Часы
+        movzx   eax, byte [wm_clock_hour]
+        movzx   ecx, byte [wm_clock_minute]
+        KSPRINTF wm_tb_text, `%02u:%02u`, eax, ecx
+        mov     eax, GFX_WIDTH - TB_CLOCK_W
+        mov     edx, TB_Y + 4
+        mov     esi, wm_tb_text
+        mov     bh, 0
+        mov     cl, CV_TRANSPARENT
+        call    cv_text
+        popad
+        ret
+
+; wm_tb_button: EAX = x, EDX = y, ECX = ширина (высота — 18), BL = 1 —
+; нажата (светлее, тень наоборот)
+wm_tb_button:
+        pushad
+        mov     esi, 18
+        mov     bh, bl
+        mov     bl, WM_FRAME
+        test    bh, bh
+        jz      .fill
+        mov     bl, 15
+.fill:
+        call    cv_fill
+        mov     bl, 0
+        call    cv_frame
+        popad
+        ret
+
+; wm_tb_label: ESI -> заголовок, ECX = не больше символов -> wm_tb_text
+wm_tb_label:
+        pushad
+        mov     edi, wm_tb_text
+        test    ecx, ecx
+        jle     .end
+        cmp     ecx, WM_TITLE_LEN - 1
+        jbe     .copy
+        mov     ecx, WM_TITLE_LEN - 1
+.copy:
+        lodsb
+        test    al, al
+        jz      .end
+        stosb
+        loop    .copy
+.end:
+        mov     byte [edi], 0
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_taskbar_click — нажатие на панели задач (EAX = x, EDX = y)
+; ----------------------------------------------------------------------------
+wm_taskbar_click:
+        pushad
+        cmp     eax, 2 + TB_START_W
+        jae     .windows
+        mov     byte [wm_menu_open], 1  ; Пуск — открыть меню
+        mov     dword [wm_menu_hot], -1
+        call    wm_dirty_menu
+        call    wm_dirty_taskbar
+        jmp     .done
+.windows:
+        sub     eax, TB_BTN_X
+        jb      .done
+        call    wm_tb_layout            ; EBX = ширина кнопки
+        xor     edx, edx
+        div     ebx                     ; EAX = номер кнопки
+        mov     ecx, eax
+        xor     edi, edi
+.find:
+        mov     esi, [wm_windows + edi * 4]
+        test    esi, esi
+        jz      .next
+        dec     ecx
+        js      .found
+.next:
+        inc     edi
+        cmp     edi, WM_MAX_WINDOWS
+        jb      .find
+        jmp     .done
+.found:
+        test    dword [esi + win.flags], WF_MIN
+        jz      .shown
+        call    wm_restore
+        jmp     .done
+.shown:
+        mov     eax, [esi + win.slot]
+        cmp     eax, [wm_focus]
+        jne     .raise
+        call    wm_minimize             ; в фокусе — свернуть
+        jmp     .done
+.raise:
+        call    wm_raise
+.done:
+        popad
+        ret
+
+; wm_clock_tick: раз в секунду — часы CMOS; минута сменилась — панель грязная
+wm_clock_tick:
+        pushad
+        mov     eax, [timer_ticks]
+        sub     eax, [wm_clock_last]
+        cmp     eax, 100
+        jb      .done
+        mov     eax, [timer_ticks]
+        mov     [wm_clock_last], eax
+        call    rtc_read
+        mov     al, [rtc_now_minute]
+        cmp     al, [wm_clock_minute]
+        je      .done
+        mov     [wm_clock_minute], al
+        mov     al, [rtc_now_hour]
+        mov     [wm_clock_hour], al
+        call    wm_dirty_taskbar
+.done:
+        popad
+        ret
+
+; ============================================================================
+;  Меню «Пуск» (шаг 19)
+;
+;  Пункты — из файла /MENU.TXT, строки «Подпись=программа» (программа —
+;  как для run: имя из /BIN или путь). Нет файла — пункты по умолчанию.
+;  Последний пункт — выход из оконной системы.
+; ============================================================================
+
+; wm_menu_load: прочитать /MENU.TXT (или взять пункты по умолчанию)
+wm_menu_load:
+        pushad
+        mov     dword [wm_menu_count], 0
+        mov     edi, [cur_proc]         ; fs_lock — если ещё не наш
+        xor     ebp, ebp
+        cmp     [fs_lock_owner], edi
+        je      .locked
+        call    fs_lock_acquire
+        inc     ebp
+.locked:
+        mov     esi, str_wm_menu_file
+        xor     eax, eax
+        call    fs_open
+        jc      .no_file
+        mov     ebx, eax
+        mov     edi, wm_menu_text
+        mov     ecx, WM_MENU_FILE_MAX - 1
+        call    fs_read                 ; EAX = прочитано
+        jnc     .read
+        xor     eax, eax
+.read:
+        mov     byte [wm_menu_text + eax], 0
+        xchg    eax, ebx
+        call    fs_close
+        test    ebp, ebp
+        jz      .parse
+        call    fs_lock_release
+        xor     ebp, ebp
+.parse:
+        mov     esi, wm_menu_text
+        call    wm_menu_parse
+        cmp     dword [wm_menu_count], 0
+        jne     .done
+        jmp     .defaults
+.no_file:
+        test    ebp, ebp
+        jz      .defaults
+        call    fs_lock_release
+.defaults:
+        mov     esi, str_wm_menu_default
+        call    wm_menu_parse
+.done:
+        popad
+        ret
+
+; wm_menu_parse: ESI -> текст «Подпись=программа» по строкам -> wm_menu
+wm_menu_parse:
+        pushad
+.line:
+        cmp     dword [wm_menu_count], WM_MENU_MAX
+        jae     .done
+        mov     al, [esi]
+        test    al, al
+        jz      .done
+        cmp     al, 13
+        je      .skip_char
+        cmp     al, 10
+        je      .skip_char
+        cmp     al, '#'                 ; комментарий
+        je      .skip_line
+        ; Подпись — до «=»
+        imul    edi, [wm_menu_count], WM_MENU_ENTRY
+        add     edi, wm_menu
+        mov     ecx, WM_MENU_LABEL - 1
+.label:
+        lodsb
+        cmp     al, '='
+        je      .prog
+        test    al, al
+        jz      .done
+        cmp     al, 10
+        je      .line                   ; строка без «=» — пропустить
+        jecxz   .label
+        stosb
+        dec     ecx
+        jmp     .label
+.prog:
+        mov     byte [edi], 0
+        imul    edi, [wm_menu_count], WM_MENU_ENTRY
+        add     edi, wm_menu + WM_MENU_LABEL
+        mov     ecx, WM_MENU_PROG - 1
+.prog_char:
+        lodsb
+        test    al, al
+        jz      .prog_end0
+        cmp     al, 13
+        je      .prog_char
+        cmp     al, 10
+        je      .prog_end
+        jecxz   .prog_char
+        stosb
+        dec     ecx
+        jmp     .prog_char
+.prog_end0:
+        dec     esi
+.prog_end:
+        mov     byte [edi], 0
+        inc     dword [wm_menu_count]
+        jmp     .line
+.skip_line:
+        lodsb
+        test    al, al
+        jz      .done
+        cmp     al, 10
+        jne     .skip_line
+        jmp     .line
+.skip_char:
+        inc     esi
+        jmp     .line
+.done:
+        popad
+        ret
+
+; wm_menu_rect: -> EAX = x, EDX = y, ECX = ширина, ESI = высота меню
+wm_menu_rect:
+        mov     esi, [wm_menu_count]
+        inc     esi                     ; + «Выход»
+        imul    esi, WM_MENU_ITEM
+        add     esi, 4
+        mov     edx, TB_Y
+        sub     edx, esi
+        mov     eax, 2
+        mov     ecx, WM_MENU_W
+        ret
+
+wm_dirty_menu:
+        pushad
+        call    wm_menu_rect
+        call    wm_dirty
+        popad
+        ret
+
+; wm_draw_menu: меню над кнопкой «Пуск»
+wm_draw_menu:
+        pushad
+        call    wm_menu_rect
+        mov     bl, WM_FRAME
+        call    cv_fill
+        mov     bl, 0
+        call    cv_frame
+        add     eax, 2
+        add     edx, 2
+        xor     edi, edi
+.item:
+        cmp     edi, [wm_menu_count]
+        ja      .done
+        push    eax
+        push    edx
+        cmp     edi, [wm_menu_hot]      ; под указателем — синим
+        jne     .text
+        push    esi
+        mov     ecx, WM_MENU_W - 4
+        mov     esi, WM_MENU_ITEM
+        mov     bl, WM_ACTIVE
+        call    cv_fill
+        pop     esi
+.text:
+        imul    esi, edi, WM_MENU_ENTRY
+        add     esi, wm_menu
+        cmp     edi, [wm_menu_count]
+        jne     .label
+        mov     esi, str_wm_menu_exit
+.label:
+        add     eax, 8
+        inc     edx
+        mov     bh, 0
+        cmp     edi, [wm_menu_hot]
+        jne     .color
+        mov     bh, 15
+.color:
+        mov     cl, CV_TRANSPARENT
+        call    cv_text
+        pop     edx
+        pop     eax
+        add     edx, WM_MENU_ITEM
+        inc     edi
+        jmp     .item
+.done:
+        popad
+        ret
+
+; wm_menu_item: EAX = x, EDX = y -> ECX = номер пункта (-1 — мимо меню)
+wm_menu_item:
+        push    eax
+        push    ebx
+        push    edx
+        push    esi
+        push    edi
+        mov     edi, eax
+        mov     ebx, edx                ; y (wm_menu_rect портит ECX)
+        call    wm_menu_rect
+        cmp     edi, eax
+        jl      .miss
+        add     eax, WM_MENU_W
+        cmp     edi, eax
+        jge     .miss
+        mov     ecx, ebx
+        sub     ecx, edx
+        sub     ecx, 2
+        js      .miss
+        mov     eax, ecx
+        xor     edx, edx
+        mov     ecx, WM_MENU_ITEM
+        div     ecx
+        mov     ecx, eax
+        cmp     ecx, [wm_menu_count]
+        ja      .miss
+        jmp     .done
+.miss:
+        mov     ecx, -1
+.done:
+        pop     edi
+        pop     esi
+        pop     edx
+        pop     ebx
+        pop     eax
+        ret
+
+; wm_menu_hover: EAX = x, EDX = y — подсветить пункт под указателем
+wm_menu_hover:
+        pushad
+        call    wm_menu_item
+        cmp     ecx, [wm_menu_hot]
+        je      .done
+        mov     [wm_menu_hot], ecx
+        call    wm_dirty_menu
+.done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_menu_click — нажатие при открытом меню (EAX = x, EDX = y)
+;  Пункт — запустить программу (в фоне, ждать не будем) или выйти;
+;  мимо меню — просто закрыть его.
+; ----------------------------------------------------------------------------
+wm_menu_click:
+        pushad
+        call    wm_menu_item            ; ECX = пункт
+        mov     byte [wm_menu_open], 0
+        call    wm_dirty_menu
+        call    wm_dirty_taskbar
+        cmp     ecx, -1
+        je      .done
+        cmp     ecx, [wm_menu_count]
+        jne     .launch
+        mov     byte [wm_exit], 1       ; «Выход» — как F12
+        jmp     .done
+.launch:
+        imul    esi, ecx, WM_MENU_ENTRY
+        add     esi, wm_menu + WM_MENU_LABEL
+        xor     eax, eax                ; путь — от корня
+        xor     edx, edx                ; родитель — ядро
+        mov     ecx, 1                  ; ждать не будем
+        call    proc_spawn
+        jnc     .done
+        inc     dword [wm_launch_errors]
+.done:
+        popad
+        ret
 
 ; wm_post_mouse: ESI -> win, EAX = тип — координаты указателя в рабочей
 ; области, кнопки
@@ -1493,9 +2222,12 @@ wm_run:
         sti
         mov     esi, wm_mouse_event
         call    wm_mouse
+        cmp     byte [wm_exit], 0       ; «Выход» в меню
+        jne     .exit
         jmp     .loop
 .idle:
         sti
+        call    wm_clock_tick
         call    wm_flush                ; события разобраны — на экран
         cli
         mov     eax, mouse_queue        ; до события мыши, но не дольше тика:
@@ -1508,7 +2240,13 @@ wm_run:
         ret
 
         section .rodata
-str_wm_desktop  db 'AsmOS window system - F12: back to the monitor', 0
+str_wm_start    db 'Start', 0
+str_wm_menu_exit db 'Exit to monitor', 0
+str_wm_menu_file db '/MENU.TXT', 0
+str_wm_menu_default:
+        db      'Terminal=term', 10, 'Clock=clock', 10, 'Paint=wpaint', 10
+        db      'Hello=winhello', 10, 0
+str_wm_desktop  db 'AsmOS desktop - programs: Start menu; F12: back to the monitor', 0
 
         section .bss
         alignb  4
@@ -1543,6 +2281,19 @@ wm_blit_n       resd 1
 wm_blit_y1      resd 1
 wm_mouse_event  resb mouse_event_size
 wm_planes       resb 4 * GFX_STRIDE
+wm_drag_part    resd 1                  ; какая кнопка заголовка нажата
+wm_tb_w         resd 1                  ; ширина кнопки окна на панели
+wm_menu_hot     resd 1                  ; пункт меню под указателем
+wm_menu_count   resd 1
+wm_clock_last   resd 1
+wm_launch_errors resd 1
+wm_menu         resb WM_MENU_MAX * WM_MENU_ENTRY
+wm_menu_text    resb WM_MENU_FILE_MAX
+wm_tb_text      resb WM_TITLE_LEN
 wm_active       resb 1
+wm_menu_open    resb 1
+wm_exit         resb 1                  ; «Выход» из меню
+wm_clock_hour   resb 1
+wm_clock_minute resb 1
 
         section .text

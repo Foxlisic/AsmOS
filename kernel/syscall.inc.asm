@@ -256,25 +256,224 @@ sys_kill:
         ret
 
 ; SYS_WAIT: EBX = pid
+; SYS_WAIT: EBX = pid, ECX = 0 / WAIT_NOHANG
 sys_wait:
         mov     eax, ebx
-        jmp     proc_wait
+        cmp     ecx, WAIT_NOHANG
+        jne     proc_wait
+        call    proc_find               ; не ждать: ещё работает — E_AGAIN
+        jc      proc_wait               ; (нет такого — пусть ответит он)
+        mov     edx, [cur_proc]
+        mov     edx, [edx + proc.pid]
+        cmp     [ebx + proc.parent], edx
+        jne     proc_wait
+        cmp     dword [ebx + proc.state], P_ZOMBIE
+        je      proc_wait
+        mov     eax, E_AGAIN
+        stc
+        ret
 
-; SYS_SPAWN: EBX -> имя встроенной программы или путь к файлу (от корня)
+; ----------------------------------------------------------------------------
+;  SYS_SPAWN: EBX -> имя встроенной программы или путь к файлу (от корня),
+;  ECX = 0 — вывод потомка на консоль, родитель ждёт (SYS_WAIT);
+;        fd канала (свой, конец для чтения) — STDOUT и STDERR потомка
+;        пишут в этот канал;
+;        SPAWN_DETACHED — ждать не будем, потомка уберёт ядро
+; ----------------------------------------------------------------------------
 sys_spawn:
         sub     esp, SYS_PATH_MAX
+        mov     ebp, ecx                ; EBP = режим
+        xor     edi, edi                ; EDI -> канал (0 — нет)
+        test    ecx, ecx
+        jz      .name
+        cmp     ecx, SPAWN_DETACHED
+        je      .name
+        push    ebx
+        mov     ebx, ecx
+        call    fd_get                  ; EAX = значение
+        pop     ebx
+        jc      .done
+        push    ebx
+        call    fd_is_pipe              ; EBX -> pipe, ECX = конец
+        mov     edi, ebx
+        pop     ebx
+        jnc     .badfd
+        cmp     ecx, PIPE_READ
+        jne     .badfd
+.name:
+        push    edi
         mov     esi, ebx
-        mov     edi, esp
+        lea     edi, [esp + 4]
         call    user_strcpy
+        pop     edi
         jc      .done
         mov     esi, esp
         mov     edx, [cur_proc]
         mov     edx, [edx + proc.pid]
         xor     ecx, ecx                ; родитель будет ждать
+        cmp     ebp, SPAWN_DETACHED
+        jne     .spawn
+        inc     ecx                     ; уберёт ядро
+.spawn:
         xor     eax, eax                ; путь — от корня
         call    proc_spawn
+        jc      .done
+        test    edi, edi
+        jz      .ok
+        ; Вывод потомка — в канал. Потомок ещё не выполнялся (ядро не
+        ; вытесняемое), так что его STDOUT/STDERR меняем до первой команды
+        push    eax
+        call    proc_find               ; EBX -> proc
+        lea     eax, [edi + PIPE_WRITE]
+        mov     [ebx + proc.fds + 4], eax
+        mov     [ebx + proc.fds + 8], eax
+        add     dword [edi + pipe.writers], 2
+        pop     eax
+.ok:
+        clc
 .done:
         lea     esp, [esp + SYS_PATH_MAX] ; LEA флагов не меняет
+        ret
+.badfd:
+        mov     eax, E_BADFD
+        stc
+        jmp     .done
+
+; SYS_PIPE: -> fd (конец для чтения)
+sys_pipe:
+        mov     esi, [cur_proc]
+        xor     edx, edx
+.find:
+        cmp     dword [esi + proc.fds + edx * 4], FD_FREE
+        je      .have
+        inc     edx
+        cmp     edx, PROC_FDS
+        jb      .find
+        mov     eax, E_MFILE
+        stc
+        ret
+.have:
+        call    pipe_create
+        jc      .nomem
+        or      eax, PIPE_READ
+        mov     [esi + proc.fds + edx * 4], eax
+        mov     eax, edx
+        clc
+        ret
+.nomem:
+        mov     eax, E_NOMEM
+        stc
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_DIR_READ: EBX = fd каталога, ECX = номер элемента, EDX -> dirent
+;  Выход: 1 — элемент в буфере, 0 — номер за концом каталога
+;  Без состояния: номер задаёт программа (0, 1, 2, ...).
+; ----------------------------------------------------------------------------
+sys_dir_read:
+        mov     ebp, ecx                ; номер
+        mov     edi, edx                ; буфер программы
+        call    fd_get
+        jc      .ret
+        call    fd_is_file
+        jnc     .badfd
+        mov     ebx, eax                ; FILE_ID
+        mov     eax, edi
+        mov     ecx, dirent_size
+        mov     dl, 1
+        call    user_check
+        jc      .fault
+        sub     esp, fs_stat_size
+        call    fs_lock_acquire
+        mov     eax, ebx
+        call    fs_dir_count            ; ECX = элементов
+        jc      .unlock
+        cmp     ebp, ecx
+        jae     .end
+        mov     ecx, ebp
+        mov     eax, ebx
+        call    fs_dir_seek
+        jc      .unlock
+        push    edi
+        lea     edi, [esp + 4]
+        mov     eax, ebx
+        call    fs_dir_info
+        pop     edi
+        jc      .unlock
+        call    fs_lock_release
+        ; fs_stat -> dirent
+        mov     eax, [esp + fs_stat.size]
+        mov     [edi + dirent.size], eax
+        mov     al, [esp + fs_stat.type]
+        mov     [edi + dirent.type], al ; FS_TYPE_* = DT_*
+        mov     al, [esp + fs_stat.attr]
+        mov     [edi + dirent.attr], al
+        mov     ax, [esp + fs_stat.mdate]
+        mov     [edi + dirent.mdate], ax
+        mov     ax, [esp + fs_stat.mtime]
+        mov     [edi + dirent.mtime], ax
+        mov     word [edi + dirent.pad], 0
+        lea     esi, [esp + fs_stat.name]
+        add     edi, dirent.name
+        mov     ecx, 255
+.copy:
+        lodsb
+        stosb
+        test    al, al
+        loopnz  .copy
+        mov     byte [edi], 0
+        add     esp, fs_stat_size
+        mov     eax, 1
+        clc
+.ret:
+        ret
+.end:
+        call    fs_lock_release
+        add     esp, fs_stat_size
+        xor     eax, eax
+        clc
+        ret
+.unlock:
+        call    fs_lock_release
+        add     esp, fs_stat_size
+        stc
+        ret
+.badfd:
+        mov     eax, E_BADFD
+        stc
+        ret
+.fault:
+        mov     eax, E_FAULT
+        stc
+        ret
+
+; SYS_DATETIME: EBX -> datetime — дата и время часов CMOS
+sys_datetime:
+        mov     eax, ebx
+        mov     ecx, datetime_size
+        mov     dl, 1
+        call    user_check
+        jc      .fault
+        call    rtc_read
+        mov     eax, [rtc_now_year]
+        mov     [ebx + datetime.year], ax
+        mov     al, [rtc_now_month]
+        mov     [ebx + datetime.month], al
+        mov     al, [rtc_now_day]
+        mov     [ebx + datetime.day], al
+        mov     al, [rtc_now_hour]
+        mov     [ebx + datetime.hour], al
+        mov     al, [rtc_now_minute]
+        mov     [ebx + datetime.minute], al
+        mov     al, [rtc_now_second]
+        mov     [ebx + datetime.second], al
+        mov     byte [ebx + datetime.pad], 0
+        xor     eax, eax
+        clc
+        ret
+.fault:
+        mov     eax, E_FAULT
+        stc
         ret
 
 ; ----------------------------------------------------------------------------
@@ -296,6 +495,14 @@ sys_write:
         je      .console
         cmp     eax, FD_KEYBOARD
         je      .badfd
+        call    fd_is_pipe              ; канал: EBX, ECX — конец
+        jnc     .file
+        cmp     ecx, PIPE_WRITE
+        jne     .badfd
+        mov     esi, ebp
+        mov     ecx, edi
+        jmp     pipe_write              ; (возврат — его)
+.file:
         ; --- Файл: порциями через буфер-посредник ---
         mov     ebx, eax                ; EBX = FILE_ID
         xor     edx, edx                ; EDX = записано всего
@@ -380,6 +587,16 @@ sys_read:
         je      .keyboard
         cmp     eax, FD_CONSOLE
         je      .badfd
+        call    fd_is_pipe
+        jnc     .file
+        cmp     ecx, PIPE_READ
+        jne     .badfd
+        mov     ecx, edi
+        mov     edi, ebp
+        call    pipe_read               ; не ждёт: сколько есть
+        clc
+        ret
+.file:
         ; --- Файл ---
         mov     ebx, eax
         xor     edx, edx                ; прочитано всего
@@ -573,10 +790,8 @@ sys_close:
         call    fd_get
         jc      .done
         mov     dword [esi], FD_FREE
-        call    fd_is_file
-        jnc     .ok
-        call    fs_lock_acquire
-        call    fs_close
+        call    fs_lock_acquire         ; (файлу — нужна, каналу — не мешает)
+        call    fd_release
         call    fs_lock_release
 .ok:
         xor     eax, eax
@@ -976,6 +1191,9 @@ sys_table:
         dd      sys_win_destroy         ; 17 SYS_WIN_DESTROY
         dd      sys_win_draw            ; 18 SYS_WIN_DRAW
         dd      sys_win_event           ; 19 SYS_WIN_EVENT
+        dd      sys_pipe                ; 20 SYS_PIPE
+        dd      sys_dir_read            ; 21 SYS_DIR_READ
+        dd      sys_datetime            ; 22 SYS_DATETIME
 %if ($ - sys_table) / 4 != SYS_COUNT
   %error "sys_table does not match SYS_COUNT"
 %endif

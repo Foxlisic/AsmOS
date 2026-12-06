@@ -678,9 +678,7 @@ proc_exit:
         xor     ecx, ecx
 .fd:
         mov     eax, [ebx + proc.fds + ecx * 4]
-        call    fd_is_file
-        jnc     .fd_next
-        call    fs_close
+        call    fd_release              ; файл, конец канала
 .fd_next:
         mov     dword [ebx + proc.fds + ecx * 4], FD_FREE
         inc     ecx
@@ -836,11 +834,12 @@ proc_find:
         ret
 
 ; fd_is_file: EAX = значение из таблицы дескрипторов. CF = 1 — это файл
+; (FILE_ID — маленькие числа; адреса кучи — каналы; FD_KEYBOARD, FD_CONSOLE)
 fd_is_file:
         cmp     eax, FD_FREE
         je      .no
-        cmp     eax, FD_KEYBOARD
-        jae     .no                     ; FD_KEYBOARD и FD_CONSOLE
+        cmp     eax, KHEAP_START
+        jae     .no
         stc
         ret
 .no:

@@ -83,14 +83,17 @@ start:
         CHECK   12, -E_DENIED
         ; 13. ждать несуществующий процесс
         mov     ebx, 9999
+        xor     ecx, ecx                ; ждать (не WAIT_NOHANG)
         SYSCALL SYS_WAIT
         CHECK   13, -E_NOPROC
         ; 14. нет такой программы
         mov     ebx, noprog
+        xor     ecx, ecx                ; вывод — на консоль, ждать будем
         SYSCALL SYS_SPAWN
         CHECK   14, -E_NOPROC
         ; 15. запустить hello и дождаться: код 0
         mov     ebx, hello
+        xor     ecx, ecx
         SYSCALL SYS_SPAWN
         test    eax, eax
         jg      .c16
@@ -102,10 +105,12 @@ start:
         mov     ebx, 16                 ; pid растут
         jmp     fail
 .c16b:  mov     ebx, esi
+        xor     ecx, ecx                ; ждать (не WAIT_NOHANG)
         SYSCALL SYS_WAIT
         CHECK   17, 0
         ; 18. дважды ждать нельзя: зомби уже убран
         mov     ebx, esi
+        xor     ecx, ecx                ; ждать (не WAIT_NOHANG)
         SYSCALL SYS_WAIT
         CHECK   18, -E_NOPROC
         ; 19. sleep 100 мс: время идёт, процесс спит не меньше
@@ -152,6 +157,107 @@ start:
         mov     edx, 1
         SYSCALL SYS_WRITE
         CHECK   26, -E_FAULT
+        ; --- Шаг 19 ---
+        ; 27. дата и время: год 2000.., месяц 1..12
+        mov     ebx, now
+        SYSCALL SYS_DATETIME
+        CHECK   27, 0
+        cmp     word [now + datetime.year], 2000
+        jae     .c27b
+        mov     ebx, 27
+        jmp     fail
+.c27b:  movzx   eax, byte [now + datetime.month]
+        dec     eax
+        cmp     eax, 12
+        jb      .c28
+        mov     ebx, 27
+        jmp     fail
+.c28:   ; 28. каталог /BIN: элемент 0 есть и с именем, элемента 9999 нет
+        mov     ebx, bindir
+        mov     ecx, O_READ
+        SYSCALL SYS_OPEN
+        mov     esi, eax                ; fd
+        test    eax, eax
+        js      .c28_bad
+        mov     ebx, esi
+        xor     ecx, ecx
+        mov     edx, de
+        SYSCALL SYS_DIR_READ
+        cmp     eax, 1
+        jne     .c28_bad
+        cmp     byte [de + dirent.name], 0
+        je      .c28_bad
+        mov     ebx, esi
+        mov     ecx, 9999
+        mov     edx, de
+        SYSCALL SYS_DIR_READ
+        test    eax, eax
+        jnz     .c28_bad
+        mov     ebx, STDOUT             ; не каталог — нельзя
+        xor     ecx, ecx
+        mov     edx, de
+        SYSCALL SYS_DIR_READ
+        cmp     eax, -E_BADFD
+        jne     .c28_bad
+        mov     ebx, esi
+        SYSCALL SYS_CLOSE
+        jmp     .c29
+.c28_bad:
+        mov     ebx, 28
+        jmp     fail
+.c29:   ; 29. канал: вывод hello — в него
+        SYSCALL SYS_PIPE
+        mov     esi, eax
+        test    eax, eax
+        js      .c29_bad
+        mov     ebx, hello
+        mov     ecx, esi
+        SYSCALL SYS_SPAWN
+        test    eax, eax
+        jle     .c29_bad
+        mov     ebx, eax
+        xor     ecx, ecx
+        SYSCALL SYS_WAIT
+        test    eax, eax
+        jnz     .c29_bad
+        mov     ebx, esi
+        mov     ecx, pipebuf
+        mov     edx, 64
+        SYSCALL SYS_READ
+        cmp     eax, 5
+        jl      .c29_bad
+        cmp     dword [pipebuf], 'Hell'
+        jne     .c29_bad
+        mov     ebx, esi                ; пусто — 0, а не ожидание
+        mov     ecx, pipebuf
+        mov     edx, 64
+        SYSCALL SYS_READ
+        mov     ebx, esi
+        SYSCALL SYS_CLOSE
+        jmp     .c30
+.c29_bad:
+        mov     ebx, 29
+        jmp     fail
+.c30:   ; 30. ждать, не ожидая: spin ещё работает — -E_AGAIN; убить
+        mov     ebx, spin
+        xor     ecx, ecx
+        SYSCALL SYS_SPAWN
+        mov     esi, eax
+        mov     ebx, esi
+        mov     ecx, WAIT_NOHANG
+        SYSCALL SYS_WAIT
+        CHECK   30, -E_AGAIN
+        mov     ebx, esi
+        SYSCALL SYS_KILL
+        mov     ebx, esi
+        xor     ecx, ecx
+        SYSCALL SYS_WAIT
+        CHECK   31, EXIT_KILLED
+        ; 32. запуск с чужим «каналом» (STDOUT) — -E_BADFD
+        mov     ebx, hello
+        mov     ecx, STDOUT
+        SYSCALL SYS_SPAWN
+        CHECK   32, -E_BADFD
         PRINT   `systest: all checks passed\n`
         EXIT    0
 
@@ -167,4 +273,11 @@ msg_len equ     $ - msg
 nofile  db      `/NO/SUCH.TXT`, 0
 noprog  db      `nosuch`, 0
 hello   db      `hello`, 0
+spin    db      `spin`, 0
+bindir  db      `/BIN`, 0
+
+        section .bss
+now     resb    datetime_size
+de      resb    dirent_size
+pipebuf resb    64
         PE_END

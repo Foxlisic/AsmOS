@@ -50,49 +50,61 @@ selftest_mouse:
         ST_MPOS 100, 100
         ST_MPACKET MP_ALWAYS1 | MP_LEFT, 5, 3, 0
         call    st_mouse_get
-        jc      .p1_bad
+        jc      .p1_bad_f
         ST_MEV  x, w, 105, .p1_bad
         ST_MEV  y, w, 97, .p1_bad       ; у мыши вверх — плюс
         ST_MEV  dx, w, 5, .p1_bad
         ST_MEV  dy, w, -3, .p1_bad
         ST_MEV  buttons, b, MP_LEFT, .p1_bad
         ST_MEV  changed, b, MP_LEFT, .p1_bad
+        jmp     .p1_bad
+.p1_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .p1_bad:
         ST_CHECK "packet: dx +5, dy +3 (up), left pressed"
         ST_MPACKET MP_ALWAYS1 | MP_X_SIGN | MP_Y_SIGN, 0xFB, 0xFE, 0
         call    st_mouse_get
-        jc      .p2_bad
+        jc      .p2_bad_f
         ST_MEV  x, w, 100, .p2_bad
         ST_MEV  y, w, 99, .p2_bad
         ST_MEV  dx, w, -5, .p2_bad
         ST_MEV  dy, w, 2, .p2_bad
         ST_MEV  buttons, b, 0, .p2_bad
         ST_MEV  changed, b, MP_LEFT, .p2_bad
+        jmp     .p2_bad
+.p2_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .p2_bad:
         ST_CHECK "packet: 9-bit negative offsets, left released"
         ST_MPOS 630, 5
         ST_MPACKET MP_ALWAYS1, 100, 100, 0
         call    st_mouse_get
-        jc      .clip_bad
+        jc      .clip_bad_f
         ST_MEV  x, w, 639, .clip_bad
         ST_MEV  y, w, 0, .clip_bad
         ST_MPOS 10, 470
         ST_MPACKET MP_ALWAYS1 | MP_X_SIGN | MP_Y_SIGN, 0xEC, 0xEC, 0
         call    st_mouse_get
-        jc      .clip_bad
+        jc      .clip_bad_f
         ST_MEV  x, w, 0, .clip_bad
         ST_MEV  y, w, 479, .clip_bad
+        jmp     .clip_bad
+.clip_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .clip_bad:
         ST_CHECK "pointer clipped to 640x480 at all four edges"
         ST_MPOS 200, 200
         mov     ebp, [mouse_overflows]
         ST_MPACKET MP_ALWAYS1 | MP_X_OVERFLOW, 50, 0, 0
         call    st_mouse_get
-        jnc     .ovf_bad
+        jnc     .ovf_bad_f
         cmp     dword [mouse_x], 200
         jne     .ovf_bad
         inc     ebp
         cmp     ebp, [mouse_overflows]
+        jmp     .ovf_bad
+.ovf_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .ovf_bad:
         ST_CHECK "packet with the overflow bit is discarded"
         mov     ebp, [mouse_resyncs]
@@ -103,20 +115,26 @@ selftest_mouse:
         popfd
         ST_MPACKET MP_ALWAYS1, 1, 0, 0
         call    st_mouse_get
-        jc      .sync_bad
+        jc      .sync_bad_f
         ST_MEV  x, w, 201, .sync_bad
         inc     ebp
         cmp     ebp, [mouse_resyncs]
+        jmp     .sync_bad
+.sync_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .sync_bad:
         ST_CHECK "resync: a byte without bit 3 cannot start a packet"
         ST_MPACKET MP_ALWAYS1, 0, 0, 0x0F
         call    st_mouse_get
-        jc      .wheel_bad
+        jc      .wheel_bad_f
         ST_MEV  wheel, b, -1, .wheel_bad
         ST_MPACKET MP_ALWAYS1, 0, 0, 0x01
         call    st_mouse_get
-        jc      .wheel_bad
+        jc      .wheel_bad_f
         ST_MEV  wheel, b, 1, .wheel_bad
+        jmp     .wheel_bad
+.wheel_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .wheel_bad:
         ST_CHECK "wheel: 4-bit signed Z (-1, +1)"
         ; Склейка движения
@@ -126,15 +144,18 @@ selftest_mouse:
         ST_MPACKET MP_ALWAYS1, 3, 0, 0
         ST_MPACKET MP_ALWAYS1 | MP_RIGHT, 0, 0, 0
         call    st_mouse_get
-        jc      .merge_bad
+        jc      .merge_bad_f
         ST_MEV  dx, w, 6, .merge_bad
         ST_MEV  x, w, 306, .merge_bad
         call    st_mouse_get
-        jc      .merge_bad
+        jc      .merge_bad_f
         ST_MEV  changed, b, MP_RIGHT, .merge_bad
         call    st_mouse_get
-        jnc     .merge_bad
+        jnc     .merge_bad_f
         cmp     eax, eax
+        jmp     .merge_bad
+.merge_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .merge_bad:
         ST_CHECK "pure motion is merged, a button change is a new event"
         ; Переполнение очереди: щелчки быстрее, чем их читают
@@ -186,11 +207,14 @@ selftest_mouse:
         mov     eax, 30
         call    timer_sleep
         call    st_mouse_get
-        jc      .hw_bad
+        jc      .hw_bad_f
         ST_MEV  x, w, 327, .hw_bad
         ST_MEV  buttons, b, MP_RIGHT, .hw_bad
         inc     ebp
         cmp     ebp, [mouse_packets]
+        jmp     .hw_bad
+.hw_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .hw_bad:
         ST_CHECK "IRQ 12: packet injected through the 8042 (command D3h)"
         mov     al, MP_ALWAYS1          ; отпустить
@@ -215,12 +239,15 @@ selftest_mouse:
         mov     eax, 30
         call    timer_sleep
         call    kbd_poll
-        jz      .sep_bad
+        jz      .sep_bad_f
         cmp     al, 'a'
         jne     .sep_bad
         call    st_mouse_get
-        jnc     .sep_bad
+        jnc     .sep_bad_f
         cmp     ebp, [mouse_packets]
+        jmp     .sep_bad
+.sep_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .sep_bad:
         ST_CHECK "keyboard byte via the 8042 (D2h) reaches the keyboard, not the mouse"
         call    st_kbd_drain

@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 18
+;  AsmOS — шаг 19
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -394,6 +394,7 @@ print_system_info:
 %include "kernel/fsck.inc.asm"
 %include "kernel/sched.inc.asm"
 %include "kernel/syscall.inc.asm"
+%include "kernel/pipe.inc.asm"
 %include "kernel/progs.inc.asm"
 %include "kernel/exec.inc.asm"
 %include "kernel/vga.inc.asm"

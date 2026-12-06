@@ -25,8 +25,11 @@ SYS_SLEEP       equ 6       ; EBX = мс
 SYS_YIELD       equ 7       ; отдать процессор другим
 SYS_TIME        equ 8       ;                                     -> мс с запуска
 SYS_SBRK        equ 9       ; EBX = прирост кучи (может быть < 0) -> старый конец
-SYS_SPAWN       equ 10      ; EBX -> имя программы или путь к .EXE -> pid
-SYS_WAIT        equ 11      ; EBX = pid потомка                   -> его код возврата
+SYS_SPAWN       equ 10      ; EBX -> имя программы или путь к .EXE,
+                            ; ECX = 0 / fd канала (вывод потомка — в канал) /
+                            ; SPAWN_DETACHED (ждать не будем) -> pid
+SYS_WAIT        equ 11      ; EBX = pid потомка, ECX = 0 / WAIT_NOHANG
+                            ;                                     -> его код возврата
 SYS_KILL        equ 12      ; EBX = pid
 SYS_MKDIR       equ 13      ; EBX -> путь
 SYS_REMOVE      equ 14      ; EBX -> путь
@@ -38,7 +41,14 @@ SYS_WIN_DRAW    equ 18      ; EBX = id, ECX -> wdraw (команда рисов�
 SYS_WIN_EVENT   equ 19      ; EBX = id (0 — любое своё окно), ECX -> wevent,
                             ; EDX = ожидание, мс (0 — не ждать, -1 — всегда)
                             ;                                     -> 1 событие, 0 нет
-SYS_COUNT       equ 20
+SYS_PIPE        equ 20      ;                                     -> fd канала (чтение)
+SYS_DIR_READ    equ 21      ; EBX = fd каталога, ECX = номер, EDX -> dirent
+                            ;                                     -> 1 есть, 0 конец
+SYS_DATETIME    equ 22      ; EBX -> datetime (часы CMOS)
+SYS_COUNT       equ 23
+
+SPAWN_DETACHED  equ -1      ; SYS_SPAWN: потомка уберёт ядро, вывод — на консоль
+WAIT_NOHANG     equ 1       ; SYS_WAIT: ещё работает — -E_AGAIN, не ждать
 
 ; --- Режимы открытия (SYS_OPEN) ---------------------------------------------
 O_READ          equ 0       ; только чтение
@@ -51,7 +61,7 @@ STDOUT          equ 1       ; консоль
 STDERR          equ 2       ; консоль
 
 ; --- Коды ошибок (возвращаются со знаком минус) ------------------------------
-; 1..18 — коды файловой системы FS_E_* (kernel/fat.inc.asm): не найден,
+; 1..19 — коды файловой системы FS_E_* (kernel/fat.inc.asm): не найден,
 ; уже есть, диск полон и т. д. Свои коды системных вызовов — от 100.
 E_BADCALL       equ 100     ; нет такого вызова
 E_FAULT         equ 101     ; указатель не в памяти процесса
@@ -66,6 +76,7 @@ E_INTR          equ 109     ; ожидание прервано: процесс 
 E_NOEXEC        equ 110     ; файл — не программа AsmOS (не PE32 для i386 и т. д.)
 E_NOWM          equ 111     ; оконная система не запущена (команда монитора wm)
 E_BADWIN        equ 112     ; нет такого окна (или оно чужое)
+E_AGAIN         equ 113     ; ещё не готово (SYS_WAIT с WAIT_NOHANG)
 
 ; --- Адресное пространство процесса -----------------------------------------
 USER_BASE       equ 0x40000000  ; сюда загружается программа, с неё начинается
@@ -76,6 +87,29 @@ USER_HEAP_MAX   equ 0x40000000  ; куча (SYS_SBRK) — не дальше USER
 ; Коды возврата процессов, которые завершило ядро
 EXIT_KILLED     equ -1          ; SYS_KILL, Ctrl+C, kill в мониторе
 EXIT_FAULT      equ 0x80        ; + номер исключения: 0x8E — страничная ошибка
+
+; --- Каталоги и время (шаг 19) -------------------------------------------------
+struc dirent
+.size       resd 1      ; байт (у каталога 0)
+.type       resb 1      ; DT_FILE / DT_DIR
+.attr       resb 1      ; атрибуты FAT
+.mdate      resw 1      ; дата и время изменения в формате FAT
+.mtime      resw 1
+.pad        resw 1
+.name       resb 256    ; длинное имя (или короткое), с нулём
+endstruc
+DT_FILE         equ 1
+DT_DIR          equ 2
+
+struc datetime
+.year       resw 1
+.month      resb 1      ; 1..12
+.day        resb 1
+.hour       resb 1
+.minute     resb 1
+.second     resb 1
+.pad        resb 1
+endstruc
 
 ; --- Окна (шаг 18) -------------------------------------------------------------
 ; Команда рисования для SYS_WIN_DRAW. Координаты — в рабочей области окна,

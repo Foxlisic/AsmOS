@@ -124,10 +124,13 @@ selftest_wm:
 
         ; --- Оконная система ---
         call    wm_start
-        jc      .start_bad
+        jc      .start_bad_f
         cmp     byte [wm_active], 1
         jne     .start_bad
         cmp     byte [vga_mode], VGA_MODE_GFX
+        jmp     .start_bad
+.start_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .start_bad:
         ST_CHECK "wm_start: graphics on, screen buffer allocated"
         ST_PX   10, 10, WM_DESKTOP, .desk_bad
@@ -140,7 +143,7 @@ selftest_wm:
         mov     edi, st_wm_title_a
         mov     ebx, proc0
         call    wm_create
-        jc      .create_bad
+        jc      .create_bad_f
         mov     [st_wm_id_a], eax
         mov     eax, 100                ; окно B: (100, 80), 100 × 60
         mov     edx, 80
@@ -149,10 +152,10 @@ selftest_wm:
         mov     edi, st_wm_title_b
         mov     ebx, proc0
         call    wm_create
-        jc      .create_bad
+        jc      .create_bad_f
         mov     [st_wm_id_b], eax
         cmp     eax, [st_wm_id_a]
-        je      .create_bad
+        je      .create_bad_f
         mov     ebx, proc0
         call    wm_get
         mov     [st_wm_b], esi
@@ -161,9 +164,12 @@ selftest_wm:
         mov     [st_wm_a], esi
         mov     eax, [esi + win.slot]   ; фокус — у нового (B)
         cmp     eax, [wm_focus]
-        je      .create_bad
+        je      .create_bad_f
 .create_ok:
         cmp     eax, eax
+        jmp     .create_bad
+.create_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .create_bad:
         ST_CHECK "wm_create: two windows, the new one on top and focused"
         xor     eax, eax
@@ -196,12 +202,15 @@ selftest_wm:
         mov     dword [st_wdraw + wdraw.color], 4
         mov     edi, st_wdraw
         call    wm_draw
-        jc      .draw_bad
+        jc      .draw_bad_f
         call    wm_flush
         ST_PX   60, 100, 4, .draw_bad   ; A — красная
         ST_PX   120, 110, 15, .draw_bad ; B поверх — белая
         ST_PX   60, 60, WM_INACTIVE, .draw_bad
-        ST_PX   180, 90, WM_ACTIVE, .draw_bad
+        ST_PX   180, 101, WM_ACTIVE, .draw_bad ; низ заголовка — под кнопками
+        jmp     .draw_bad
+.draw_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .draw_bad:
         ST_CHECK "drawing in a window buffer; overlap and title colours on screen"
         mov     esi, [st_wm_a]
@@ -209,13 +218,14 @@ selftest_wm:
         call    wm_flush
         ST_PX   120, 110, 4, .raise_bad ; теперь A сверху
         ST_PX   60, 60, WM_ACTIVE, .raise_bad
-        ST_PX   180, 90, WM_INACTIVE, .raise_bad
+        ST_PX   180, 101, WM_INACTIVE, .raise_bad
 .raise_bad:
         ST_CHECK "wm_raise: A on top and focused; covered part shown from its buffer"
-        ; Перетаскивание B за заголовок: (180, 90) -> (200, 150)
-        ST_WMOUSE 180, 90, MP_LEFT, MP_LEFT
-        ST_WMOUSE 200, 150, MP_LEFT, 0
-        ST_WMOUSE 200, 150, 0, MP_LEFT
+        ; Перетаскивание B за заголовок: (180, 101) -> (200, 161)
+        ; (строка под кнопками заголовка: выше x = 180 — кнопка «развернуть»)
+        ST_WMOUSE 180, 101, MP_LEFT, MP_LEFT
+        ST_WMOUSE 200, 161, MP_LEFT, 0
+        ST_WMOUSE 200, 161, 0, MP_LEFT
         mov     esi, [st_wm_b]
         cmp     dword [esi + win.x], 120
         jne     .move_bad
@@ -225,7 +235,7 @@ selftest_wm:
         jne     .move_bad
         call    wm_flush
         ST_PX   190, 90, WM_DESKTOP, .move_bad   ; старое место — рабочий стол
-        ST_PX   180, 150, WM_ACTIVE, .move_bad   ; заголовок на новом
+        ST_PX   180, 161, WM_ACTIVE, .move_bad   ; заголовок на новом
 .move_bad:
         ST_CHECK "drag by the title moves the window (and raises it)"
         ; Уголок B: внешний (120, 140) 108 × 86 -> тянем на (+40, +20)
@@ -243,12 +253,15 @@ selftest_wm:
         cmp     dword [esi + win.ch], 80
         jne     .resize_bad
         call    st_wm_take
-        jc      .resize_bad
+        jc      .resize_bad_f
         cmp     dword [st_wev + wevent.type], WE_RESIZE
         jne     .resize_bad
         cmp     word [st_wev + wevent.x], 140
         jne     .resize_bad
         cmp     word [st_wev + wevent.y], 80
+        jmp     .resize_bad
+.resize_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .resize_bad:
         ST_CHECK "grip: outline while dragging, new size and WE_RESIZE on release"
         ; Кнопка ×: B снаружи (120, 140) 148 × 106 -> × в (247..262, 145..160)
@@ -256,15 +269,18 @@ selftest_wm:
         ST_WMOUSE 250, 150, 0, MP_LEFT
         mov     esi, [st_wm_b]
         call    st_wm_take
-        jc      .close_bad
+        jc      .close_bad_f
         cmp     dword [st_wev + wevent.type], WE_CLOSE
         jne     .close_bad
         ST_WMOUSE 250, 150, MP_LEFT, MP_LEFT ; нажали и увели — не закрывать
         ST_WMOUSE 200, 200, 0, MP_LEFT
         mov     esi, [st_wm_b]
         call    st_wm_take
-        jnc     .close_bad
+        jnc     .close_bad_f
         cmp     eax, eax
+        jmp     .close_bad
+.close_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .close_bad:
         ST_CHECK "close button: WE_CLOSE only when released over it"
         ; Рабочая область B: начало (124, 162)
@@ -274,7 +290,7 @@ selftest_wm:
         ST_WMOUSE 25, 12, 0, MP_LEFT
         mov     esi, [st_wm_b]
         call    st_wm_take
-        jc      .client_bad
+        jc      .client_bad_f
         cmp     dword [st_wev + wevent.type], WE_MOUSE_DOWN
         jne     .client_bad
         cmp     word [st_wev + wevent.x], 6
@@ -284,26 +300,29 @@ selftest_wm:
         cmp     dword [st_wev + wevent.data], MP_LEFT
         jne     .client_bad
         call    st_wm_take
-        jc      .client_bad
+        jc      .client_bad_f
         cmp     dword [st_wev + wevent.type], WE_MOUSE_MOVE
         jne     .client_bad
         cmp     word [st_wev + wevent.x], 25 - 124
         jne     .client_bad
         call    st_wm_take
-        jc      .client_bad
+        jc      .client_bad_f
         cmp     dword [st_wev + wevent.type], WE_MOUSE_UP
         jne     .client_bad
         call    st_wm_take
-        jnc     .client_bad
+        jnc     .client_bad_f
         cmp     eax, eax
+        jmp     .client_bad
+.client_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .client_bad:
         ST_CHECK "client: down, captured (merged) move outside the window, up"
         mov     eax, 'q' | (KEY_Q << 8)
         call    wm_key
-        jc      .key_bad
+        jc      .key_bad_f
         mov     esi, [st_wm_b]          ; фокус — у B (по нему щёлкали)
         call    st_wm_take
-        jc      .key_bad
+        jc      .key_bad_f
         cmp     dword [st_wev + wevent.type], WE_KEY
         jne     .key_bad
         cmp     byte [st_wev + wevent.data], 'q'
@@ -312,6 +331,9 @@ selftest_wm:
         call    wm_key
         setc    al
         cmp     al, 1
+        jmp     .key_bad
+.key_bad_f:
+        or      esp, esp                ; ZF = 0: провал
 .key_bad:
         ST_CHECK "keyboard: WE_KEY to the focused window, F12 asks to leave"
         mov     esi, [st_wm_a]
@@ -375,6 +397,173 @@ selftest_wm:
         test    eax, eax
 .kill_bad:
         ST_CHECK "process killed: its window removed by proc_exit"
+
+        ; --- Рабочий стол (шаг 19): панель задач, развернуть/свернуть, меню ---
+        call    wm_flush
+        ST_PX   300, WM_DESK_H, 15, .tb_bad          ; светлая кромка панели
+        ST_PX   300, WM_DESK_H + 12, WM_FRAME, .tb_bad
+        ST_PX   300, WM_DESK_H - 1, WM_DESKTOP, .tb_bad
+        mov     eax, 300                ; панель — не окно и не рабочий стол
+        mov     edx, WM_DESK_H + 5
+        call    wm_hit
+        test    esi, esi
+        jnz     .tb_bad
+        cmp     dword [wm_menu_count], 4 ; /MENU.TXT: 4 пункта (+ «Выход»)
+.tb_bad:
+        ST_CHECK "taskbar drawn below the desktop, menu read from /MENU.TXT"
+        mov     eax, 50                 ; окно C: (50, 50), 100 × 60
+        mov     edx, 50
+        mov     ecx, 100
+        mov     esi, 60
+        mov     edi, st_wm_title_a
+        mov     ebx, proc0
+        call    wm_create
+        jc      .max_fail
+        mov     ebx, proc0
+        call    wm_get
+        mov     [st_wm_a], esi
+        ; «развернуть»: внешний x1 = 158 -> кнопка в (119..134, 55..70)
+        ST_WMOUSE 125, 60, MP_LEFT, MP_LEFT
+        ST_WMOUSE 125, 60, 0, MP_LEFT
+        mov     esi, [st_wm_a]
+        cmp     dword [esi + win.cw], WM_MAX_W
+        jne     .max_bad
+        cmp     dword [esi + win.ch], WM_MAX_H
+        jne     .max_bad
+        cmp     dword [esi + win.x], 0
+        jne     .max_bad
+        call    st_wm_take
+        jc      .max_fail
+        cmp     dword [st_wev + wevent.type], WE_RESIZE
+        jne     .max_bad
+        cmp     word [st_wev + wevent.x], WM_MAX_W
+        jne     .max_bad
+        call    wm_flush
+        ST_PX   300, WM_DESK_H - 6, WM_CLIENT_BG, .max_bad ; окно — до панели
+        ST_PX   300, WM_DESK_H + 12, WM_FRAME, .max_bad   ; панель — поверх
+        ; ещё раз (кнопка теперь в 601..616, 5..20) — прежние место и размер
+        ST_WMOUSE 605, 10, MP_LEFT, MP_LEFT
+        ST_WMOUSE 605, 10, 0, MP_LEFT
+        mov     esi, [st_wm_a]
+        cmp     dword [esi + win.cw], 100
+        jne     .max_bad
+        cmp     dword [esi + win.ch], 60
+        jne     .max_bad
+        cmp     dword [esi + win.x], 50
+        jne     .max_bad
+        test    dword [esi + win.flags], WF_MAX
+        jnz     .max_bad
+        call    st_wm_take              ; WE_RESIZE 100 × 60
+        jc      .max_fail
+        cmp     word [st_wev + wevent.x], 100
+        jmp     .max_bad
+.max_fail:
+        or      esp, esp                ; ZF = 0: провал
+.max_bad:
+        ST_CHECK "maximize: 632 x 430 above the taskbar, WE_RESIZE; again - restored"
+        ; «свернуть»: кнопка в (101..116, 55..70)
+        ST_WMOUSE 105, 60, MP_LEFT, MP_LEFT
+        ST_WMOUSE 105, 60, 0, MP_LEFT
+        mov     esi, [st_wm_a]
+        test    dword [esi + win.flags], WF_MIN
+        jz      .min_fail
+        cmp     dword [wm_focus], -1
+        jne     .min_bad
+        mov     eax, 80
+        mov     edx, 80
+        call    wm_hit
+        test    esi, esi
+        jnz     .min_bad
+        call    wm_flush
+        ST_PX   80, 80, WM_DESKTOP, .min_bad
+        ; кнопка окна на панели — первая: щелчок разворачивает
+        ST_WMOUSE TB_BTN_X + 10, WM_DESK_H + 12, MP_LEFT, MP_LEFT
+        ST_WMOUSE TB_BTN_X + 10, WM_DESK_H + 12, 0, MP_LEFT
+        mov     esi, [st_wm_a]
+        test    dword [esi + win.flags], WF_MIN
+        jnz     .min_bad
+        mov     eax, [esi + win.slot]
+        cmp     eax, [wm_focus]
+        jne     .min_bad
+        call    wm_flush
+        ST_PX   60, 60, WM_ACTIVE, .min_bad
+        jmp     .min_bad
+.min_fail:
+        or      esp, esp
+.min_bad:
+        ST_CHECK "minimize hides the window; its taskbar button restores it"
+        mov     esi, [st_wm_a]
+        call    wm_destroy
+        ; Меню: «Пуск» открывает, щелчок мимо закрывает
+        ST_WMOUSE 20, WM_DESK_H + 12, MP_LEFT, MP_LEFT
+        ST_WMOUSE 20, WM_DESK_H + 12, 0, MP_LEFT
+        cmp     byte [wm_menu_open], 1
+        jne     .menu_bad
+        ST_WMOUSE 400, 100, MP_LEFT, MP_LEFT
+        ST_WMOUSE 400, 100, 0, MP_LEFT
+        cmp     byte [wm_menu_open], 0
+        jne     .menu_bad
+        ; «Выход» — последний пункт: y = 456 − 5 · 18 − 4 + 2 + 4 · 18
+        ST_WMOUSE 20, WM_DESK_H + 12, MP_LEFT, MP_LEFT
+        ST_WMOUSE 20, WM_DESK_H + 12, 0, MP_LEFT
+        ST_WMOUSE 40, WM_DESK_H - 10, MP_LEFT, MP_LEFT
+        ST_WMOUSE 40, WM_DESK_H - 10, 0, MP_LEFT
+        cmp     byte [wm_exit], 1
+        jne     .menu_bad
+        mov     byte [wm_exit], 0
+        cmp     byte [wm_menu_open], 0
+.menu_bad:
+        ST_CHECK "Start menu: opens, closes on a click elsewhere, Exit item"
+        ; Пункт «Terminal» (первый, y = 364..381): терминал с диска
+        ST_WMOUSE 20, WM_DESK_H + 12, MP_LEFT, MP_LEFT
+        ST_WMOUSE 20, WM_DESK_H + 12, 0, MP_LEFT
+        ST_WMOUSE 40, 370, MP_LEFT, MP_LEFT
+        ST_WMOUSE 40, 370, 0, MP_LEFT
+        cmp     dword [wm_launch_errors], 0
+        jne     .term_bad
+        mov     eax, 500
+        call    timer_sleep
+        call    st_wm_count
+        cmp     eax, 1
+        jne     .term_bad
+        ; «hello»: вывод программы — через канал в окно терминала
+        mov     esi, st_wm_hello
+        call    st_wm_type
+        mov     eax, 500
+        call    timer_sleep
+        ; Строка 2 (y 32..47) — «Hello from ring 3!…» цветом 7; без канала
+        ; там было бы только приглашение «> » (x < 16)
+        mov     ecx, [wm_focus]
+        cmp     ecx, -1
+        je      .term_fail
+        mov     esi, [wm_windows + ecx * 4]
+        mov     ebx, [esi + win.buf]
+        mov     eax, [esi + win.cw]
+        imul    eax, 40                 ; середина строки 2
+        add     ebx, eax
+        xor     eax, eax                ; точек цвета 7 в x 24..300
+        mov     ecx, 24
+.count:
+        cmp     byte [ebx + ecx], 7
+        jne     .count_next
+        inc     eax
+.count_next:
+        inc     ecx
+        cmp     ecx, 300
+        jb      .count
+        test    eax, eax
+        jz      .term_fail
+        mov     esi, st_wm_keys         ; «exit» и Enter — окну в фокусе
+        call    st_wm_type
+        mov     eax, 300
+        call    timer_sleep
+        call    st_wm_count
+        test    eax, eax
+        jmp     .term_bad
+.term_fail:
+        or      esp, esp
+.term_bad:
+        ST_CHECK "menu item Terminal: term runs hello (output via a pipe), exit typed"
         call    wm_stop
         cmp     byte [vga_mode], VGA_MODE_TEXT
         ST_CHECK "wm_stop: back to text"
@@ -385,6 +574,20 @@ selftest_wm:
         mov     ebp, [st_proc_free0]
         call    st_heap_balance
         ST_CHECK "all memory returned to the PMM"
+        ret
+
+; st_wm_type: ESI -> строка — символами в wm_key (окну в фокусе)
+st_wm_type:
+        pushad
+.next:
+        movzx   eax, byte [esi]
+        test    eax, eax
+        jz      .done
+        call    wm_key
+        inc     esi
+        jmp     .next
+.done:
+        popad
         ret
 
 ; st_wm_take: ESI -> win -> событие в st_wev; CF = 1 — пусто
@@ -414,6 +617,8 @@ st_wm_count:
         section .rodata
 st_wm_title_a   db 'A', 0
 st_wm_title_b   db 'B', 0
+st_wm_keys      db 'exit', 13, 0
+st_wm_hello     db 'hello', 13, 0
 st_wm_prog      db '/BIN/WINTEST.EXE', 0
 st_cv_src       db 0x00, 0x01, 0x02, 0x03
                 db 0x10, 0x11, 0x12, 0x13

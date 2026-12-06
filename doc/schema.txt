@@ -1247,6 +1247,9 @@ call  sys_write  "call sys_table[EAX], например write"
 call  sys_read   "или read"
 call  sys_win_draw "или рисование в окне"
 call  sys_win_event "или ожидание события окна"
+call  sys_spawn  "или запуск программы (шаг 19: с каналом / в фоне)"
+call  sys_pipe   "или канал"
+call  pipe_write "(запись в канал — из sys_write)"
 step  -          "CF = 1 — результат = −код"
 step  .ok        "Результат — в EAX кадра"
 ret   "возврат в isr_common (там — точка вытеснения)"
@@ -1262,7 +1265,7 @@ end
 
 proc sys_write kernel/syscall.inc.asm sys_write "sys_write — запись"
 call  user_check "fd_get, проверить буфер"
-check -          "Консоль?" else=- "Файл: fs_lock; порциями по 4 КиБ программа → sys_bounce → fs_write"
+check -          "Консоль?" else=- "Канал (fd_is_pipe) — pipe_write; иначе файл: fs_lock; порциями по 4 КиБ программа → sys_bounce → fs_write"
 step  .console   "con_putc по байту"
 ret   "EAX = записано"
 end
@@ -1270,10 +1273,36 @@ end
 proc sys_read kernel/syscall.inc.asm sys_read "sys_read — чтение"
 | Диск пишет данные из обработчика IRQ — возможно, при чужом CR3. Поэтому файл читается в буфер ядра, а в буфер программы копирует сам процесс.
 call  user_check "fd_get, проверить буфер (запись)"
-check -          "Клавиатура?" else=- "Файл: fs_lock; fs_read → sys_bounce → программа"
+check -          "Клавиатура?" else=- "Канал — pipe_read (не ждёт: сколько есть); иначе файл: fs_lock; fs_read → sys_bounce → программа"
 loop  .kbd_next  "CLI; kbd_poll: символы нажатий — в буфер"
 check .kbd_empty "Хоть один символ есть?" else=- "Убит — E_INTR; не передний план — E_DENIED; иначе sched_sleep(kbd_buffer)"
 ret   "EAX = прочитано"
+end
+
+proc sys_spawn kernel/syscall.inc.asm sys_spawn "SYS_SPAWN — запустить программу"
+| ECX — режим: 0 — родитель ждёт (SYS_WAIT), вывод на консоль; fd канала (конец для чтения) — вывод потомка в канал; SPAWN_DETACHED — потомка уберёт ядро.
+check sys_spawn  "ECX — fd канала?" else=.name "0 или SPAWN_DETACHED"
+step  -          "fd_get, fd_is_pipe: канал, конец — для чтения (иначе E_BADFD)"
+step  .name      "Имя — в ядро (user_strcpy)"
+call  proc_spawn "Процесс: путь от корня, родитель — вызывающий; DETACHED — autoreap"
+step  -          "Канал: STDOUT и STDERR потомка = канал | PIPE_WRITE, writers += 2 (потомок ещё не выполнялся)"
+ret   "EAX = pid"
+end
+
+proc sys_pipe kernel/syscall.inc.asm sys_pipe "SYS_PIPE — канал"
+| Канал — кольцевой буфер 4 КиБ в куче ядра (kernel/pipe.inc.asm). Значение дескриптора — адрес канала | 1 (чтение) или | 2 (запись).
+loop  .find      "Свободный дескриптор процесса"
+step  .have      "pipe_create: kzalloc, readers = 1; fd = канал | PIPE_READ"
+ret   "EAX = fd (конец для чтения)"
+end
+
+proc pipe_write kernel/pipe.inc.asm pipe_write "pipe_write — запись в канал"
+loop  .next      "Байт за байтом"
+check -          "Читателей нет?" else=- "Данные выбрасываются (как SIGPIPE, но без сигнала)"
+check -          "Место есть?" else=- "sched_sleep(канал); убит — E_INTR"
+step  .put       "Байт в буфер; голова++"
+step  .ok        "sched_wakeup(канал) — читателю"
+ret   "EAX = записано"
 end
 
 proc cmd_run kernel/proccmd.inc.asm cmd_run "run — запустить программу"
@@ -1376,6 +1405,7 @@ call  user_winhello "winhello — окно с текстом"
 call  user_clock "clock — часы в окне"
 call  user_wpaint "wpaint — рисовалка в окне"
 call  user_wintest "wintest — проверка оконных вызовов"
+call  user_term  "term — терминал (шаг 19)"
 end
 
 proc user_lib user/lib.inc.asm pe_mz "lib.inc.asm — начало каждой программы"
@@ -1671,13 +1701,13 @@ step  .exit      "cursor_hide; текст; mouse_print_info"
 end
 
 # ============================================================================
-#  Оконная система — kernel/wm.inc.asm, canvas.inc.asm (шаг 18)
+#  Оконная система — kernel/wm.inc.asm, canvas.inc.asm (шаги 18–19)
 # ============================================================================
 proc cmd_wm kernel/wmcmd.inc.asm cmd_wm "wm — оконная система"
 | Монитор не держит fs_lock на время wm: программы окон читают файлы.
 call  wm_start   "Графика, буфер экрана 640×480, пустой рабочий стол"
-loop  .word      "Программы из аргументов (или winhello clock wpaint): proc_spawn в фоне"
-call  wm_run     "Цикл оконной системы — до F12"
+loop  .word      "Программы из аргументов (или term — терминал): proc_spawn в фоне"
+call  wm_run     "Цикл оконной системы — до F12 или «Exit to monitor»"
 step  .run       "wm_stop: окна закрыть, их программы — завершить; текст"
 ret   "«Window system stopped: N frames…»"
 end
@@ -1686,30 +1716,35 @@ proc wm_run kernel/wm.inc.asm wm_run "wm_run — цикл оконной сис�
 loop  .loop      "CLI; клавиша?"
 call  wm_key     "Окну в фокусе (WE_KEY); F12 — выход"
 check .mouse     "Событие мыши?" else=.idle "Нет событий"
-call  wm_mouse   "Перетаскивание, размер, ×, события окнам"
-step  .idle      "wm_flush: грязные прямоугольники — на экран"
+call  wm_mouse   "Перетаскивание, размер, кнопки, панель задач, меню, события окнам"
+check -          "Не выбран «Exit to monitor» (wm_exit)?" else=.exit "Выход"
+step  .idle      "wm_clock_tick: раз в секунду — часы CMOS; минута сменилась — панель грязная"
+step  -          "wm_flush: грязные прямоугольники — на экран"
 step  -          "sched_sleep(mouse_queue, 1 тик)"
 end
 
 proc wm_mouse kernel/wm.inc.asm wm_mouse "wm_mouse — событие мыши"
 step  wm_mouse   "Указатель: старое и новое место — грязные"
 check -          "Ничего не тащим?" else=.move "Тащим — по режиму"
-check .none      "Нажата кнопка?" else=- "Движение — окну под указателем (WE_MOUSE_MOVE)"
+check .none      "Нажата кнопка?" else=- "Движение: меню открыто — подсветка пункта; иначе окну под указателем (WE_MOUSE_MOVE)"
+check .press     "Меню «Пуск» закрыто?" else=- "wm_menu_click"
+check .no_menu   "Выше панели задач?" else=- "wm_taskbar_click"
 call  wm_hit     "Что под указателем"
-step  .press     "Окно — наверх и в фокус (wm_raise)"
-step  -          "Заголовок — DRAG_MOVE, × — DRAG_CLOSE, уголок — DRAG_RESIZE, рабочая область — WE_MOUSE_DOWN и DRAG_CLIENT"
-step  .move      "DRAG_MOVE: окно за указателем (старое и новое место — грязные)"
+step  .windows   "Окно — наверх и в фокус (wm_raise)"
+step  -          "Заголовок — DRAG_MOVE, ×/□/_ — DRAG_BUTTON, уголок — DRAG_RESIZE, рабочая область — WE_MOUSE_DOWN и DRAG_CLIENT"
+step  .move      "DRAG_MOVE: окно за указателем, заголовок не ниже рабочего стола"
 step  .resize    "DRAG_RESIZE: только контур; при отпускании — wm_resize, WE_RESIZE"
-step  .close     "DRAG_CLOSE: отпустили над той же × — WE_CLOSE"
+step  .close     "DRAG_BUTTON: отпустили над той же кнопкой — × WE_CLOSE, _ wm_minimize, □ wm_toggle_max"
 step  .client    "DRAG_CLIENT: все события — этому окну, пока кнопки нажаты"
 ret   "возврат"
 end
 
 proc wm_hit kernel/wm.inc.asm wm_hit "wm_hit — что под точкой"
-loop  .next      "Окна сверху вниз: точка во внешнем прямоугольнике?"
+step  wm_hit     "Точка на панели задач (y ≥ 456) — не окно"
+loop  .next      "Окна сверху вниз (свёрнутые — пропустить): точка во внешнем прямоугольнике?"
 step  -          "Уголок (последние 14 точек по обеим осям) — HT_GRIP"
-step  .not_grip  "Квадрат × — HT_CLOSE"
-step  .not_close "Рабочая область — HT_CLIENT, полоса заголовка — HT_TITLE, иначе — HT_BORDER"
+step  .not_grip  "Кнопки справа налево: × — HT_CLOSE, □ — HT_MAX, _ — HT_MIN"
+step  .not_button "Рабочая область — HT_CLIENT, полоса заголовка — HT_TITLE, иначе — HT_BORDER"
 step  .none      "Ни одно — рабочий стол (HT_NONE)"
 ret   "ESI -> окно, ECX = часть"
 end
@@ -1725,8 +1760,9 @@ end
 proc wm_compose kernel/wm.inc.asm wm_compose "wm_compose — сборка прямоугольника"
 | Отсечение холста экрана — грязный прямоугольник: рисуется только он.
 step  wm_compose "Рабочий стол: заливка и надпись"
-loop  .window    "Окна снизу вверх: wm_draw_window — рамка, заголовок, ×, буфер окна (cv_blit), уголок"
-step  .overlay   "Контур изменения размера (если тянем)"
+loop  .window    "Окна снизу вверх (кроме свёрнутых): wm_draw_window — рамка, заголовок, _ □ ×, буфер окна (cv_blit), уголок"
+step  .overlay   "Панель задач (wm_draw_taskbar): «Start», кнопка на окно, часы чч:мм; меню (wm_draw_menu), если открыто"
+step  -   "Контур изменения размера (если тянем)"
 step  .cursor    "Указатель: cv_mask — чёрный контур, белая заливка"
 ret   "возврат"
 end
@@ -1797,8 +1833,8 @@ halt  .close     "WE_CLOSE — SYS_EXIT(0)"
 end
 
 proc user_clock user/clock.asm start "clock — часы в окне"
-loop  .loop      "SYS_TIME: секунда сменилась — redraw"
-step  .wait      "win_wait с ожиданием до следующей секунды"
+loop  .loop      "now_seconds (SYS_DATETIME — часы CMOS): секунда сменилась — redraw"
+step  .wait      "win_wait с ожиданием 250 мс"
 step  -          "WE_RESIZE — новый размер; WE_CLOSE — выход"
 call  user_clock_redraw "Перерисовка"
 end
@@ -1832,6 +1868,8 @@ proc wm_start kernel/wm.inc.asm wm_start "wm_start — включить окон
 step  wm_start   "Буфер экрана 640 × 480 (байт на точку) — kmalloc"
 call  vga_set_mode "Графика 640 × 480 × 16"
 step  -          "Холст экрана; окон нет, фокуса нет; указатель — где мышь"
+call  wm_menu_load "Меню «Пуск» из /MENU.TXT"
+step  -          "Часы: rtc_read"
 step  -          "Весь экран — грязный; wm_flush: пустой рабочий стол"
 ret   "wm_active = 1"
 end
@@ -1840,4 +1878,79 @@ proc wm_key kernel/wm.inc.asm wm_key "wm_key — событие клавиату
 check wm_key     "Не нажатие F12?" else=.exit "CF = 1: выйти из оконной системы"
 step  .post      "WE_KEY окну в фокусе: данные — событие клавиатуры целиком"
 ret   "CF = 0"
+end
+
+# ============================================================================
+#  Рабочий стол — kernel/wm.inc.asm (шаг 19)
+# ============================================================================
+proc wm_taskbar_click kernel/wm.inc.asm wm_taskbar_click "wm_taskbar_click — щелчок по панели задач"
+check wm_taskbar_click "Не кнопка «Start»?" else=- "Открыть меню (wm_menu_open = 1)"
+step  .windows   "Номер кнопки: (x − TB_BTN_X) / ширина кнопки (wm_tb_layout)"
+loop  .find      "Окна в порядке слотов — найти N-е"
+check .found     "Окно не свёрнуто?" else=- "wm_restore: показать, наверх, в фокус"
+check .shown     "Не в фокусе?" else=- "wm_minimize"
+step  .raise     "wm_raise"
+ret   "возврат"
+end
+
+proc wm_menu_load kernel/wm.inc.asm wm_menu_load "wm_menu_load — меню «Пуск»"
+| Файл читает процесс 0 (монитор) при wm_start; fs_lock — если ещё не его.
+step  .locked    "fs_open /MENU.TXT; прочитать до 4 КиБ"
+check .no_file   "Файла нет?" else=.parse "Разобрать"
+step  .defaults  "Встроенный список: Terminal, Clock, Paint, Hello"
+call  wm_menu_parse "Строки «Подпись=программа»"
+ret   "wm_menu_count пунктов (+ «Exit to monitor»)"
+end
+
+proc wm_menu_parse kernel/wm.inc.asm wm_menu_parse "wm_menu_parse — строки меню"
+loop  .line      "Строка: пустая или «#…» — пропустить"
+step  .label     "Подпись до «=» (до 23 символов)"
+step  .prog      "Программа до конца строки (до 39 символов)"
+ret   "не больше 12 пунктов"
+end
+
+proc wm_menu_click kernel/wm.inc.asm wm_menu_click "wm_menu_click — щелчок при открытом меню"
+step  wm_menu_click "wm_menu_item: номер пункта под указателем (−1 — мимо); меню закрыть"
+check -          "Не «Exit to monitor»?" else=- "wm_exit = 1"
+step  .launch    "proc_spawn(программа): путь от корня, родитель — ядро, autoreap"
+ret   "ошибка — wm_launch_errors++"
+end
+
+proc wm_toggle_max kernel/wm.inc.asm wm_toggle_max "wm_toggle_max — развернуть / вернуть"
+check wm_toggle_max "Не развёрнуто?" else=.restore "Вернуть save_x/y/w/h, wm_resize"
+step  -          "Запомнить место и размер; (0, 0), 632 × 430 — весь рабочий стол"
+step  -          "wm_resize — программе WE_RESIZE; флаг WF_MAX"
+ret   "возврат"
+end
+
+proc user_term user/term.asm start "term — терминал в окне"
+| Экран — массивы символов и цветов (до 79 × 28) по размеру окна; на экран — отрезками одного цвета через WD_TEXT.
+step  start      "win_create (20, 24) 560 × 320; приветствие; приглашение «> »"
+loop  .loop      "win_wait (без срока)"
+call  user_term_event "Событие"
+end
+
+proc user_term_event user/term.asm handle_event "term: handle_event"
+step  handle_event "WE_CLOSE — выход; WE_RESIZE — set_size и redraw"
+step  -          "WE_KEY: символ — в строку и на экран; Backspace; Ctrl+C — «^C»"
+step  .enter     "Enter — execute"
+call  user_term_exec "Выполнить строку"
+end
+
+proc user_term_exec user/term.asm execute "term: execute"
+step  execute    "Первое слово — команда, остальное — аргументы"
+loop  .find      "Таблица commands: help, ls, cat, echo, date, uptime, mkdir, rm, cls, exit"
+check -          "Нашлась?" else=.program "Иначе — программа"
+step  .found     "call обработчик (ls — SYS_OPEN + SYS_DIR_READ по номерам; date — SYS_DATETIME)"
+call  user_term_run "Запуск программы"
+ret   "приглашение"
+end
+
+proc user_term_run user/term.asm cmd_run "term: cmd_run — запуск программы"
+check cmd_run    "Не «имя &»?" else=- "SYS_SPAWN(SPAWN_DETACHED): «[pid] started in background»"
+step  .foreground "SYS_PIPE; SYS_SPAWN(имя, fd канала)"
+loop  .wait      "drain: SYS_READ канала (не ждёт) — на экран; win_wait 20 мс"
+step  .key       "Ctrl+C — SYS_KILL потомка; WE_CLOSE — убить потомка и выйти"
+check .check     "SYS_WAIT(WAIT_NOHANG) = −E_AGAIN?" else=- "Завершился: дочитать канал, закрыть; код ≠ 0 — «[exit code N]»"
+ret   "возврат"
 end

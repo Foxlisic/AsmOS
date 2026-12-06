@@ -1,0 +1,521 @@
+# AsmOS — programming guide for AI agents
+
+Target reader: an LLM agent that writes, builds and tests AsmOS programs on its own.
+Everything needed is here; source files are the final authority
+(`include/syscall.inc.asm`, `include/keys.inc.asm`, `user/lib.inc.asm`,
+`user/win.inc.asm`). Comments in the sources are in Russian; identifiers are English.
+
+## 1. System facts
+
+- CPU: Intel 80386, 32-bit protected mode, paging. **Only 386 instructions**
+  (`cpu 386` is set; NASM rejects `bswap`, `cmpxchg`, `xadd`, `cpuid`, `pause`, `cmov*`).
+- **No FPU**: `CR0.EM` is set; any x87 instruction kills the program (`#NM`, exit 0x87).
+  Use integer math (fixed point, lookup tables — see `user/clock.asm`).
+- Programs run in ring 3, one process per program, preemptive scheduler (50 ms quantum).
+- Executable format: PE32, image base `0x40000000`, no relocations, no imports, no DLLs.
+  `user/lib.inc.asm` generates the headers — you never write them by hand.
+- Display: VGA 640×480, 16 colours. Text console 80×25 in the kernel monitor.
+- Disk: FAT16, long names supported, case-insensitive. Programs live in `/BIN`.
+- Assembler: NASM, flat binary output (`-f bin`), no linker. One `.asm` file = one program.
+
+## 2. Repository layout (what matters for programs)
+
+```
+user/lib.inc.asm      PE headers + sections + SYSCALL/PRINT/EXIT macros + print routines
+user/win.inc.asm      window wrappers (win_create, wd_*, win_wait) + string builder
+user/<name>.asm       one program each; built to build/user/<name>.exe, copied to /BIN/<NAME>.EXE
+include/syscall.inc.asm   syscall numbers, error codes, structs (dirent, datetime, wdraw, wevent)
+include/keys.inc.asm      key codes KEY_*, modifier bits KMOD_* (%include it if you need keys)
+files/MENU.TXT        desktop Start menu: "Label=program" lines
+files/*               copied to the disk root as is
+tools/qrun.sh         headless QEMU runner (keys, mouse, screenshots, console log)
+tools/docker/Dockerfile   build/test environment
+```
+
+`make` builds every `user/*.asm` (except `*.inc.asm`) and puts it on the disk image.
+No Makefile edit is needed for a new program.
+
+## 3. Program structure
+
+Rules:
+
+1. `%include "lib.inc.asm"` is the **first line** (it opens sections and emits headers).
+2. Entry point is the label **`start`** (in `.text`).
+3. Mutable data in `section .data`, zeroed data in `section .bss` (`resb/resd`).
+   `.text` is **read-only** at run time (writing to it → `#PF`, exit 0x8E).
+4. **`PE_END` is the last line** of the file. Forgetting it → NASM errors about `pe_*_end`.
+5. Exit with `EXIT code` (never `ret` from `start` — there is nothing to return to).
+6. Do not name labels with NASM directive names (`dt`, `db`, `section`, `align`, ...).
+
+### 3.1. Console program template
+
+```nasm
+; user/sum.asm — prints 1+2+...+10
+%include "lib.inc.asm"
+
+start:
+        PRINT   `sum = `
+        xor     eax, eax
+        mov     ecx, 10
+.add:   add     eax, ecx
+        loop    .add
+        call    print_uint              ; EAX as decimal
+        mov     al, 10                  ; newline
+        call    print_char
+        EXIT    0
+
+        section .data
+counter dd      0
+
+        section .bss
+buffer  resb    256
+
+        PE_END
+```
+
+Library in `lib.inc.asm` (all preserve registers):
+
+| Name | Input | Effect |
+|---|---|---|
+| `SYSCALL n` (macro) | args in EBX, ECX, EDX, ESI, EDI | `mov eax, n` + `int 80h`; result in EAX |
+| `PRINT \`text\`` (macro) | backquoted NASM string (`\n` allowed) | write to STDOUT |
+| `EXIT code` (macro) | immediate or register | `SYS_EXIT` |
+| `print` | ESI → ASCIIZ | write to STDOUT |
+| `print_char` | AL | write one char |
+| `print_uint` / `print_int` | EAX | unsigned / signed decimal |
+
+### 3.2. How the PE file is produced (from scratch)
+
+`lib.inc.asm` declares four NASM sections with explicit file/memory layout:
+
+```
+section  file offset           memory (RVA from 0x40000000)   rights
+.pehdr   0                     0                              read
+.text    512-aligned, follows  next 4 KiB page                read+exec
+.data    512-aligned, follows  next 4 KiB page                read+write
+.bss     not in file           next 4 KiB page                read+write, zero
+```
+
+`.pehdr` contains: MZ header (`e_lfanew = 0x80`), a DOS stub, `PE\0\0`, COFF header
+(i386, 3 sections, `RELOCS_STRIPPED|EXECUTABLE_IMAGE|32BIT_MACHINE`), PE32 optional
+header (entry = `start - 0x40000000`, ImageBase `0x40000000`, SectionAlignment 4096,
+FileAlignment 512, subsystem NATIVE (1), all data directories zero) and three section
+headers. NASM cannot subtract labels of different sections, so each section has
+`pe_X_begin` (set by lib) and `pe_X_end` (set by `PE_END`); RVAs are computed from sizes.
+
+The kernel loader (`pe_check` in `kernel/exec.inc.asm`) rejects a file unless: MZ and PE
+signatures, i386, executable, not DLL, PE32, ImageBase `0x40000000`,
+SectionAlignment 4096, FileAlignment power of two 512..4096, subsystem NATIVE,
+headers ≤ 4 KiB, SizeOfImage page-aligned and ≤ 16 MiB, file ≤ 1 MiB, no import
+directory, sections page-aligned, ascending, inside the image and the file.
+The reason is printed by the monitor: `Not an AsmOS program: <reason>`.
+
+Memory map of a process: image at `0x40000000`; heap (`SYS_SBRK`) right after the image;
+stack 1 MiB below `0xC0000000`, grown on demand. Everything below `0x40000000` is the
+kernel (not accessible: `#PF`, exit 0x8E).
+
+## 4. System calls
+
+`EAX` = number, args in `EBX ECX EDX ESI EDI`, `int 80h`. Result in `EAX`:
+**`≥ 0` success, `< 0` = minus error code**. All other registers preserved.
+Always `test eax, eax / js error` after calls that can fail.
+
+| # | Name | Args | Returns |
+|---|---|---|---|
+| 0 | `SYS_EXIT` | EBX = code | — |
+| 1 | `SYS_WRITE` | EBX = fd, ECX → data, EDX = len | bytes written |
+| 2 | `SYS_READ` | EBX = fd, ECX → buf, EDX = len | bytes read (0 = EOF / pipe empty) |
+| 3 | `SYS_OPEN` | EBX → path, ECX = `O_READ` 0 / `O_WRITE` 1 (create/truncate) / `O_APPEND` 2 | fd |
+| 4 | `SYS_CLOSE` | EBX = fd | 0 |
+| 5 | `SYS_GETPID` | — | pid |
+| 6 | `SYS_SLEEP` | EBX = ms | 0 |
+| 7 | `SYS_YIELD` | — | 0 |
+| 8 | `SYS_TIME` | — | ms since boot |
+| 9 | `SYS_SBRK` | EBX = delta (signed; 0 = query) | old heap end |
+| 10 | `SYS_SPAWN` | EBX → name or path; ECX = mode (see below) | child pid |
+| 11 | `SYS_WAIT` | EBX = pid; ECX = 0 (block) / `WAIT_NOHANG` 1 | child exit code; `-E_AGAIN` if running (NOHANG) |
+| 12 | `SYS_KILL` | EBX = pid | 0 |
+| 13 | `SYS_MKDIR` | EBX → path | 0 |
+| 14 | `SYS_REMOVE` | EBX → path (file or empty dir) | 0 |
+| 15 | `SYS_SEEK` | EBX = fd, ECX = absolute position | position |
+| 16 | `SYS_WIN_CREATE` | EBX = x \| y<<16, ECX = w \| h<<16 (client area), EDX → title | window id |
+| 17 | `SYS_WIN_DESTROY` | EBX = id | 0 |
+| 18 | `SYS_WIN_DRAW` | EBX = id, ECX → `wdraw` | 0 |
+| 19 | `SYS_WIN_EVENT` | EBX = id (0 = any own window), ECX → `wevent`, EDX = timeout ms (0 = poll, -1 = forever) | 1 = event, 0 = timeout |
+| 20 | `SYS_PIPE` | — | fd (read end) |
+| 21 | `SYS_DIR_READ` | EBX = dir fd, ECX = index (0,1,2…), EDX → `dirent` | 1 = entry, 0 = end |
+| 22 | `SYS_DATETIME` | EBX → `datetime` | 0 |
+
+Details:
+
+- **fds**: 0 = keyboard (`STDIN`), 1 = `STDOUT`, 2 = `STDERR` (console, or a pipe if the
+  parent spawned you with one). Max 16 fds per process.
+- **STDIN** works only for the foreground process (`run prog` without `&` in the monitor);
+  otherwise `-E_DENIED`. It blocks until ≥ 1 char. **Window programs never use STDIN** —
+  they get `WE_KEY` events.
+- **Paths** are absolute from `/` (no current directory for processes). `/hd0/x` = `/x`.
+- **Directories**: `SYS_OPEN(dir, O_READ)`, then `SYS_DIR_READ` with index 0,1,2… until it
+  returns 0; `SYS_READ` on a directory fails.
+- **`SYS_SPAWN` lookup**: built-in program → path → path + `.EXE` → `/BIN/name(.EXE)`.
+  Modes in ECX: `0` = output to console, parent must `SYS_WAIT`;
+  a pipe read-fd = child's STDOUT and STDERR go into that pipe;
+  `SPAWN_DETACHED` (-1) = fire and forget (kernel reaps it; output to console).
+- **Pipes**: 4 KiB buffer. Read never blocks (0 = empty). Write blocks while full; data is
+  dropped if no reader. Detect end of output by `SYS_WAIT(pid, WAIT_NOHANG) != -E_AGAIN`,
+  then drain the pipe once more. Pattern: `user/term.asm`, `cmd_run`.
+- **Heap**: `SYS_SBRK(n)` returns the old end = start of your new block.
+
+Structures (`include/syscall.inc.asm`):
+
+```nasm
+struc dirent:   .size dd, .type db (DT_FILE 1 / DT_DIR 2), .attr db, .mdate dw, .mtime dw, .pad dw, .name 256 bytes ASCIIZ
+struc datetime: .year dw, .month db, .day db, .hour db, .minute db, .second db, .pad db
+```
+
+(Real syntax: `struc dirent` / `.size resd 1` / … / `endstruc`; use `dirent_size`,
+`entry + dirent.name` etc.)
+
+Error codes (returned negated):
+
+| Code | Name | Code | Name |
+|---|---|---|---|
+| 3 | FS not found | 100 | `E_BADCALL` |
+| 4 | FS not a directory | 101 | `E_FAULT` (bad pointer) |
+| 5 | FS is a directory | 102 | `E_BADFD` |
+| 12 | FS already exists | 103 | `E_NOPROC` (no such process/program) |
+| 13 | FS bad name | 104 | `E_DENIED` |
+| 15 | FS disk full | 105 | `E_NOMEM` |
+| 16 | FS dir not empty | 106 | `E_INVAL` |
+| 17 | FS busy (open) | 107 | `E_MFILE` |
+| 18 | FS denied | 108 | `E_NOTCHILD` |
+| 19 | FS no such disk | 109 | `E_INTR` |
+| | | 110 | `E_NOEXEC` (not a valid PE) |
+| | | 111 | `E_NOWM` (desktop not running) |
+| | | 112 | `E_BADWIN` |
+| | | 113 | `E_AGAIN` |
+
+Exit codes set by the kernel: `-1` killed (Ctrl+C, `kill`, `SYS_KILL`);
+`0x80 + vector` on a CPU exception (`0x8E` page fault, `0x8D` GP fault, `0x80` divide).
+The kernel also prints `[pid name] killed: #PF at EIP 0x400010AC, address 0x00000000` —
+the EIP maps to your code: offset in `.text` = EIP − `0x40001000`.
+
+## 5. Windows
+
+Windows exist only while the desktop runs (monitor command `wm`; otherwise `-E_NOWM`).
+The program draws into its own off-screen buffer (client area, one byte per pixel, colour
+0..15); the kernel composes the screen. You never redraw because of overlap — only after
+`WE_RESIZE`. Client size: 64×16 … 632×430. Window outer frame adds 4 px border and an
+18 px title: client origin on screen = (x + 4, y + 22). Desktop height is 456 (taskbar
+below).
+
+Colours: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 light grey,
+8 dark grey, 9 light blue, 10 light green, 11 light cyan, 12 light red, 13 light magenta,
+14 yellow, 15 white.
+
+`wdraw` command (`SYS_WIN_DRAW`): `.op .x .y .w .h .color .color2 .ptr` (all dwords).
+
+| op | Meaning |
+|---|---|
+| `WD_FILL` 0 | rectangle x,y,w,h |
+| `WD_FRAME` 1 | 1-px rectangle outline |
+| `WD_LINE` 2 | line (x,y)–(w,h) — w,h are the second END POINT |
+| `WD_PIXEL` 3 | pixel |
+| `WD_TEXT` 4 | ASCIIZ at .ptr, 8×16 font, fg .color, bg .color2 (`WD_TRANSPARENT` 0xFF = none) |
+| `WD_BLIT` 5 | w×h bytes at .ptr, row by row (no transparency) |
+
+Clipped to the client area. Text: 8 px per char, 16 px per line.
+
+`wevent` (`SYS_WIN_EVENT`): `.type dd, .win dd, .x dw, .y dw, .data dd`.
+
+| type | Meaning | fields |
+|---|---|---|
+| `WE_MOUSE_MOVE` 1 | pointer moved over client (or anywhere while a button is held after a client press) | x, y (client coords, may be negative when captured), data = buttons |
+| `WE_MOUSE_DOWN` 2 / `WE_MOUSE_UP` 3 | button change | x, y, data = buttons (1 left, 2 right, 4 middle) |
+| `WE_KEY` 4 | key, focused window only | data = key event (below) |
+| `WE_CLOSE` 5 | user pressed × | you must exit (or destroy the window) yourself |
+| `WE_RESIZE` 6 | client resized (also maximize/restore) | x = new width, y = new height; buffer is white except old content in the top-left: redraw everything |
+
+Key event dword: bits 0–7 ASCII char (0 for keys without a char), bits 8–15 key code
+`KEY_*` (scan code set 1, E0-prefixed keys have bit 7 set, e.g. `KEY_UP` = 0xC8),
+bits 16–23 modifiers `KMOD_SHIFT 1, KMOD_CTRL 2, KMOD_ALT 4, KMOD_CAPS 8`,
+bit 31 = released. **Ignore events with bit 31 set** unless you need key-up. Enter = 10,
+Backspace = 8, Tab = 9, Esc = 27, Ctrl+C = 3 (delivered as a normal key on the desktop),
+F12 is taken by the desktop (exit).
+
+Wrappers in `user/win.inc.asm` (preserve all registers except EAX = result):
+
+| Routine | Input |
+|---|---|
+| `win_create` | EAX = x, EDX = y, ECX = width, ESI = height, EDI → title; id → `[win_id]` |
+| `win_destroy` | window `[win_id]` |
+| `wd_fill`, `wd_frame` | EAX = x, EDX = y, ECX = w, ESI = h, BL = colour |
+| `wd_line` | EAX = x0, EDX = y0, ECX = x1, ESI = y1, BL = colour |
+| `wd_pixel` | EAX = x, EDX = y, BL = colour |
+| `wd_text` | EAX = x, EDX = y, ESI → ASCIIZ, BL = fg, BH = bg (`WD_TRANSPARENT`) |
+| `win_wait` | EDX = timeout ms (-1 forever, 0 poll); event → `wev`; EAX = 1 / 0 / <0 |
+| `str_begin`, `str_add` (ESI), `str_num` (EAX), `str_num2` (EAX, 2 digits) | build a string in `sbuf` |
+| `utoa` | EAX → decimal ASCIIZ at EDI (EDI ends on the zero) |
+
+All wrappers draw into the window in `[win_id]`. For several windows, set `[win_id]`
+before drawing or use `SYS_WIN_DRAW` directly.
+
+### 5.1. Window program template (main event loop)
+
+```nasm
+; user/counter.asm — click counter in a window
+%include "lib.inc.asm"
+%include "win.inc.asm"
+%include "keys.inc.asm"                 ; only if you use KEY_* / KMOD_*
+
+start:
+        mov     eax, 100                ; x
+        mov     edx, 80                 ; y
+        mov     ecx, 240                ; client width
+        mov     esi, 80                 ; client height
+        mov     edi, title
+        call    win_create
+        test    eax, eax
+        js      .fail                   ; -E_NOWM: desktop not running
+        mov     dword [width], 240
+        mov     dword [height], 80
+        call    redraw
+.loop:
+        mov     edx, -1                 ; block until an event (use a timeout for animation)
+        call    win_wait
+        test    eax, eax
+        js      .fail
+        jz      .loop                   ; timeout (only with EDX >= 0): periodic work here
+        mov     eax, [wev + wevent.type]
+        cmp     eax, WE_CLOSE
+        je      .close
+        cmp     eax, WE_RESIZE
+        je      .resize
+        cmp     eax, WE_MOUSE_DOWN
+        je      .click
+        cmp     eax, WE_KEY
+        jne     .loop
+        mov     eax, [wev + wevent.data]
+        test    eax, 0x80000000         ; key release — ignore
+        jnz     .loop
+        cmp     al, 27                  ; Esc
+        je      .close
+        cmp     al, 'r'
+        jne     .loop
+        mov     dword [clicks], 0
+        call    redraw
+        jmp     .loop
+.click:
+        inc     dword [clicks]
+        call    redraw
+        jmp     .loop
+.resize:
+        movzx   eax, word [wev + wevent.x]
+        mov     [width], eax
+        movzx   eax, word [wev + wevent.y]
+        mov     [height], eax
+        call    redraw
+        jmp     .loop
+.close:
+        call    win_destroy             ; optional: exit removes windows anyway
+        EXIT    0
+.fail:
+        EXIT    1
+
+; redraw: whole client area
+redraw:
+        pushad
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, [width]
+        mov     esi, [height]
+        mov     bl, 15                  ; white background
+        call    wd_fill
+        call    str_begin
+        mov     esi, str_clicks
+        call    str_add
+        mov     eax, [clicks]
+        call    str_num
+        mov     eax, 8
+        mov     edx, 8
+        mov     esi, sbuf
+        mov     bx, (WD_TRANSPARENT << 8) | 1   ; BL = fg blue, BH = no bg
+        call    wd_text
+        popad
+        ret
+
+        section .data
+title      db 'Counter', 0
+str_clicks db 'Clicks: ', 0
+
+        section .bss
+        alignb  4
+width   resd 1
+height  resd 1
+clicks  resd 1
+
+        PE_END
+```
+
+Event-loop rules:
+
+- Block in `win_wait` (`EDX = -1`) when idle. For animation/clocks use a timeout
+  (e.g. `EDX = 250`) — **never busy-loop**; with `EAX = 0` do periodic work.
+- Batch drawing: one `wd_fill` background, then content. Each `wd_*` is one syscall.
+- Always handle `WE_CLOSE` (otherwise × does nothing) and `WE_RESIZE` (otherwise new
+  areas stay white).
+- The event queue holds 32 events per window; consecutive mouse moves are merged.
+- A new window takes keyboard focus.
+
+### 5.2. Running other programs from a program
+
+```nasm
+        SYSCALL SYS_PIPE                ; EAX = read fd
+        mov     [pfd], eax
+        mov     ebx, prog_name          ; 'hello', 0
+        mov     ecx, eax                ; child's STDOUT/STDERR -> pipe
+        SYSCALL SYS_SPAWN               ; EAX = pid (or <0)
+        mov     [pid], eax
+.poll:  mov     ebx, [pfd]
+        mov     ecx, buf
+        mov     edx, 256
+        SYSCALL SYS_READ                ; EAX = bytes (0 = nothing now)
+        ; ... show buf[0..EAX) ...
+        mov     ebx, [pid]
+        mov     ecx, WAIT_NOHANG
+        SYSCALL SYS_WAIT
+        cmp     eax, -E_AGAIN
+        je      .poll                   ; (sleep or win_wait with a timeout between polls)
+        ; EAX = exit code; read the pipe once more, then SYS_CLOSE it
+```
+
+## 6. Adding a program
+
+1. Create `user/<name>.asm` (lowercase, ≤ 8 chars, letters/digits — it becomes the 8.3
+   file `/BIN/<NAME>.EXE`).
+2. `make` — builds `build/user/<name>.exe` and copies it to the disk image. NASM errors
+   appear here (file:line).
+3. Optional: add `Label=<name>` to `files/MENU.TXT` (Start menu, max 12 items, label ≤ 23
+   chars).
+4. Optional: built into the kernel (works without disk) — add `<name>` to
+   `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 399 tests,
+   must print `SELFTEST PASSED`).
+
+## 7. Autonomous testing (QEMU, no display)
+
+### 7.1. Environment
+
+Docker image with all tools:
+
+```bash
+docker build -t asmos-dev tools/docker
+alias asmos='docker run --rm -v "$PWD":/os -w /os asmos-dev'
+asmos make                    # build
+asmos make test               # kernel self-test
+asmos tools/qrun.sh ...       # scripted run, see below
+```
+
+(Without Docker: Ubuntu 24.04 with `nasm make fdisk dosfstools mtools qemu-system-x86`.) Inside a container the CMOS clock is UTC unless you pass `-e TZ=...` and the
+host zone files.
+
+### 7.2. tools/qrun.sh
+
+Builds the image, boots QEMU headless, feeds a script of actions to the QEMU monitor,
+saves results. The system boots into the **kernel monitor** (text prompt `> `).
+
+```
+tools/qrun.sh [-d] [-o shot.png] [-t screen.txt] [-l console.log] [-w boot_wait_s] [-T limit_s] action...
+```
+
+| Option | Meaning |
+|---|---|
+| `-d` | build kernel with `-DDEBUGCON`: **everything printed on the console goes to the log** (`build/qrun.log`), including program output, exit codes, crash reports. Use it almost always. |
+| `-o` | final screenshot PNG (default `build/qrun.png`) |
+| `-t` | final text screen 80×25 (default `build/qrun.txt`; meaningful only in text mode) |
+| `-w` | seconds before the first action (default 4 — boot time) |
+
+| Action | Meaning |
+|---|---|
+| `type:TEXT` | type characters (letters, digits, space, `-/.,_&"!~=:;*+`) |
+| `key:NAME` | one key, QEMU names: `ret`, `esc`, `backspace`, `tab`, `f12`, `up`, `ctrl-c`, `shift-a`, `alt-f4` |
+| `sleep:S` | wait S seconds (fractions allowed) |
+| `mouseto:X,Y` | move pointer to absolute screen pixel (pixel-exact on the desktop) |
+| `mouse:DX,DY` | relative move (while `down`, this draws/drags) |
+| `click` / `click:2` / `click:4` | left / right / middle click |
+| `down` / `up` | press / release left button |
+| `shot:FILE.png` | screenshot now (several allowed) |
+| `mon:CMD` | raw QEMU monitor command |
+
+Output: paths of the files and the text screen. Look at PNGs with your image viewer
+(a multimodal read of the file).
+
+### 7.3. Recipes
+
+Console program (output in the log):
+
+```bash
+tools/qrun.sh -d "type:run sum" key:ret sleep:1
+grep -A3 'run sum' build/qrun.log
+#   > run sum
+#   sum = 55
+#   [1] exited with code 0
+```
+
+Success criteria: expected output lines, then `[pid] exited with code 0`.
+Failures look like `[2 sum] killed: #PF at EIP 0x400010AC, address 0x00000000` and
+`[2] exited with code 142 (exception #PF)`; `No such program` = not in `/BIN` (build
+failed?); `Not an AsmOS program: <reason>` = broken PE (did you forget `PE_END`?).
+
+Window program (check by screenshot):
+
+```bash
+tools/qrun.sh -d -o build/counter.png \
+    type:wm key:ret sleep:2 \
+    "type:counter &" key:ret sleep:1.5 \
+    mouseto:150,130 click click sleep:0.5
+```
+
+`wm` starts the desktop with a terminal (`term`) focused. In the terminal: `name &` starts
+a window program in background (use this for window programs), `name` runs a console
+program and shows its output in the terminal window, `ls /bin`, `cat`, `date`, `help`.
+Your window appears at the x,y you passed; client area starts at (x+4, y+22). After
+`counter &` the new window has focus, so following keys go to it.
+
+Other useful checks:
+
+- Program crashed on the desktop: the kernel report is in the log (`-d`).
+- Exit the desktop: `key:f12` — afterwards the monitor prints
+  `Window system stopped: N frames composed, M events lost`; then `type:ps key:ret` lists
+  processes (leftover zombies/hung programs).
+- `type:"run systest" key:ret` — syscall self-check, must exit with code 0.
+- Monitor commands that help debugging: `ps`, `kill <pid>`, `ls /bin`, `heap`, `mem`,
+  `progs`, `help`.
+
+### 7.4. Agent workflow
+
+1. Write `user/<name>.asm` from a template above.
+2. `make` (or `asmos make`); fix NASM errors.
+3. `tools/qrun.sh -d ...` with a scenario that exercises the program.
+4. Read `build/qrun.log` (console programs) and the PNG (window programs).
+5. Iterate. Keep `sleep` after actions that start programs (≥ 1 s) and after `wm`
+   (≥ 2 s); QEMU boot needs ~4 s (`-w`).
+
+## 8. Pitfalls
+
+- `PE_END` missing → build error; `start` missing → build error (entry point).
+- Writing to `.text` or a string defined in `.text` → `#PF`. Put mutable data in `.data`.
+- `.bss` alignment: use `alignb 4` (works; `sectalign off` is set by lib).
+- `PRINT` takes a **backquoted** string to allow `\n`: ``PRINT `text\n` ``.
+- `win.inc.asm` wrappers clobber **EAX** (result). `print*` preserve everything.
+- `SYS_WIN_EVENT` returns 0 on timeout — not an error. Negative = error.
+- Coordinates in events are `word`s: load with `movzx` (or `movsx` for captured moves).
+- `WD_LINE`'s `w,h` are the end point, not a size.
+- No FPU, no 486 instructions, no SSE.
+- 16 colours only; there is no palette syscall.
+- A program spawned with `SPAWN_DETACHED` cannot be waited for.
+- Keyboard: on the desktop STDIN is unavailable (`-E_DENIED`); use `WE_KEY`.
+- Paths are absolute; there is no `cd` for programs.
+- Stack: up to 1 MiB, but deep recursion of big frames still costs page faults — fine.
+- Big buffers: `.bss` (up to the 16 MiB image limit) or `SYS_SBRK`.
+- Total RAM in QEMU is 16 MiB; the screen buffer and each window buffer come from the
+  kernel heap (a 600×400 window = 240 KB).
