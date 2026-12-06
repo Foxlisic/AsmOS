@@ -877,6 +877,7 @@ monitor_commands:
         dd      str_cmd_date,   cmd_date,   str_help_date
         dd      str_cmd_gfx,    cmd_gfx,    str_help_gfx
         dd      str_cmd_vga,    cmd_vga,    str_help_vga
+        dd      str_cmd_mouse,  cmd_mouse,  str_help_mouse
         dd      str_cmd_progs,  cmd_progs,  str_help_progs
         dd      str_cmd_run,    cmd_run,    str_help_run
         dd      str_cmd_ps,     cmd_ps,     str_help_ps
@@ -923,6 +924,8 @@ str_cmd_reboot  db 'reboot', 0
 str_cmd_progs   db 'progs', 0
 str_cmd_gfx     db 'gfx', 0
 str_cmd_vga     db 'vga', 0
+str_cmd_mouse   db 'mouse', 0
+str_help_mouse  db 'mouse [info] - paint with the PS/2 mouse in 640x480 (Esc - exit)', 0
 str_help_gfx    db 'graphics 640x480x16 test picture (any key - back to text)', 0
 str_help_vga    db 'VGA registers: now and as left by BIOS', 0
 str_cmd_run     db 'run', 0

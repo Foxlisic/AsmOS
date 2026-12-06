@@ -120,6 +120,8 @@ kbd_irq:
         in      al, KBC_STATUS_PORT
         test    al, KBC_ST_OBF
         jz      .done                   ; байта нет — ложное срабатывание
+        test    al, KBC_ST_AUX
+        jnz     .done                   ; байт мыши — его заберёт IRQ 12
         in      al, KBC_DATA_PORT
 
         cmp     al, KBD_REPLY_ACK

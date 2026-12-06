@@ -316,6 +316,7 @@ call  sched_init "Процесс 0 (ядро), планировщик на ти�
 call  syscall_init "Шлюз INT 80h с DPL 3, обработчик #PF"
 step  -          "Разрешить NMI; STI — прерывания пошли"
 call  ata_init   "Диски: IDENTIFY, прерывания IRQ 14/15, сторож на тике"
+call  mouse_init "Мышь PS/2: второй порт 8042, сброс, колесо, IRQ 12"
 call  fs_init    "Файловая система: загрузочный раздел FAT16, FAT — в память"
 call  interrupt  "С этого момента в любой момент: прерывание"
 step  -          "[SELFTEST] самопроверка и выход из QEMU"
@@ -386,6 +387,7 @@ proc irq_handlers - - "Обработчики аппаратных прерыв�
 | Диспетчер вызывает обработчик только своей линии — по таблице int_handlers. Регистрирует их irq_set_handler.
 call  timer_irq  "IRQ 0 — таймер (timer_init)"
 call  kbd_irq    "IRQ 1 — клавиатура (kbd_init)"
+call  mouse_irq  "IRQ 12 — мышь PS/2 (mouse_init)"
 call  ata_irq    "IRQ 14 / 15 — диск (ata_init)"
 call  page_fault "Вектор 14 — #PF (syscall_init)"
 call  syscall_entry "Вектор 80h — системный вызов (syscall_init)"
@@ -436,6 +438,7 @@ end
 proc kbd_irq kernel/keyboard.inc.asm kbd_irq "kbd_irq — обработчик IRQ 1"
 | Байт из порта 60h — либо ответ клавиатуры на команду, либо скан-код.
 check kbd_irq    "В 8042 есть байт (бит 0 порта 64h)?" else=.done "Нет — ложное срабатывание"
+check -          "Байт не от мыши (бит 5 AUX = 0)?" else=.done "Мыши — оставить для IRQ 12"
 step  -          "Прочитать байт из порта 60h"
 check -          "Не FAh (подтверждение)?" else=.ack "Светодиоды: отправить следующий байт или закончить"
 check -          "Не FEh (повторить)?" else=.resend "Отправить последний байт заново"
@@ -1002,6 +1005,7 @@ check -          "Команда найдена?" fail=.unknown "«Unknown comma
 step  .found     "Взять fs_lock (кроме run), вызвать подпрограмму команды (ESI → аргументы), отпустить"
 call  cmd_run      "run — запустить программу"
 call  cmd_gfx      "gfx — графика 640×480×16"
+call  cmd_mouse    "mouse — рисование мышью"
 call  cmd_memtest  "Например, memtest"
 call  cmd_membench "или membench"
 call  cmd_vm       "или vm"
@@ -1568,4 +1572,91 @@ proc vga_set_palette kernel/vga.inc.asm vga_set_palette "vga_set_palette — 16 
 | Цвет 0..15 → регистр палитры AC → строка DAC → R, G, B по 6 бит.
 loop  .color     "Строка DAC = AC[i] из таблицы; 3C8h — индекс, 3C9h — R, G, B"
 ret   "возврат"
+end
+
+# ============================================================================
+#  Мышь PS/2 — kernel/mouse.inc.asm (шаг 17)
+# ============================================================================
+proc mouse_init kernel/mouse.inc.asm mouse_init "mouse_init — найти и включить мышь"
+| Мышь — на втором (AUX) порту того же 8042, что и клавиатура. Байт для мыши — через команду D4h, мышь подтверждает каждый байт FAh.
+step  mouse_init "CLI: A8h — включить порт мыши; конфигурация 8042: часы порта вкл., IRQ 12 пока выкл."
+check -          "A9h — проверка порта: 00h?" fail=.fail_cli "Мыши нет: mouse_present = 0"
+call  mouse_command "FFh — сброс: FAh, AAh (самотест), ID"
+step  -          "Частоты 200, 100, 80 и F2h: ID 3 — IntelliMouse, пакеты по 4 байта"
+step  .rate      "100 пакетов/с, 4 отсчёта на мм, F4h — слать пакеты"
+step  -          "Обработчик IRQ 12; CLI: конфигурация 8042 — IRQ 12 вкл.; PIC — размаскировать"
+ret   "mouse_present = 1"
+end
+
+proc mouse_command kernel/mouse.inc.asm mouse_command "mouse_command — байт мыши"
+loop  .try       "D4h в порт 64h, байт — в порт 60h"
+call  mouse_read "Ответ мыши (опрос, бит AUX, предел — 1 с)"
+check -          "FAh?" else=- "FEh — ещё раз (до 3 попыток), иначе CF = 1"
+ret   "CF = 0"
+end
+
+proc mouse_read kernel/mouse.inc.asm mouse_read "mouse_read — байт от мыши опросом"
+loop  .wait      "Порт 64h: OBF и AUX? (байты клавиатуры не трогаем)"
+check -          "Не вышло время (timer_ticks)?" fail=.timeout "CF = 1"
+step  .read      "Порт 60h"
+ret   "AL = байт"
+end
+
+proc mouse_irq kernel/mouse.inc.asm mouse_irq "mouse_irq — обработчик IRQ 12"
+check mouse_irq  "Байт есть и он от мыши (AUX)?" else=.spurious "mouse_spurious++"
+step  -          "Прочитать порт 60h"
+next  mouse_byte "Байт пакета"
+end
+
+proc mouse_byte kernel/mouse.inc.asm mouse_byte "mouse_byte — сборка пакета"
+check mouse_byte "Это не байт 0 или у него бит 3 = 1?" else=- "Граница пакета потеряна: выбросить байт, mouse_resyncs++"
+step  .store     "mouse_packet[cycle++] = байт"
+check -          "Пакет собран (3 или 4 байта)?" else=.more "Ждать следующий"
+call  mouse_packet_done "Разобрать"
+ret   "возврат"
+end
+
+proc mouse_packet_done kernel/mouse.inc.asm mouse_packet_done "mouse_packet_done — разбор пакета"
+check mouse_packet_done "Нет бита переполнения X/Y?" else=- "Пакет выбросить: mouse_overflows++"
+step  .no_overflow "dx = байт 1 − 256·Xs, dy = −(байт 2 − 256·Ys) (у мыши вверх — плюс)"
+step  .dy        "Колесо: младшие 4 бита байта 3 со знаком"
+step  .move      "x += dx, y += dy — в пределах 0..639, 0..479"
+step  .y_ok      "Кнопки: новые и изменившиеся"
+call  mouse_queue_event "Событие в очередь"
+end
+
+proc mouse_queue_event kernel/mouse.inc.asm mouse_queue_event "mouse_queue_event — событие в очередь"
+check mouse_queue_event "Простое движение и последнее непрочитанное — тоже движение?" else=.new "Новое событие"
+step  -          "Склеить: сдвиги сложить, координата — новая"
+ret   "sched_wakeup(mouse_queue)"
+check .new       "В очереди есть место?" fail=- "mouse_q_lost++"
+step  .room      "Записать событие: x, y, dx, dy, кнопки, изменения, колесо"
+step  .coords    "sched_wakeup(mouse_queue): разбудить читателя"
+ret   "возврат"
+end
+
+proc cursor_show kernel/mouse.inc.asm cursor_show "cursor_show — указатель мыши"
+| Указатель рисует тот, кто читает события (не обработчик IRQ: тот мог бы прервать другое рисование, а состояние VGA одно).
+check cursor_show "Указатель уже на экране?" else=.save "Нет"
+call  cursor_hide "Убрать со старого места"
+loop  .plane     "Сохранить фон: по каждой из 4 плоскостей (GC 4) 19 строк × 3 байта"
+step  -          "Нарисовать: чёрные точки, затем белые (Set/Reset, маска — строка стрелки со сдвигом x mod 8)"
+ret   "cursor_visible = 1"
+end
+
+proc cursor_hide kernel/mouse.inc.asm cursor_hide "cursor_hide — вернуть фон"
+check cursor_hide "Указатель на экране?" else=.done "Нечего убирать"
+step  -          "gfx_end: Set/Reset выкл., маска FFh"
+loop  .plane     "По плоскости: SEQ Map Mask = 1 << плоскость, сохранённые байты — на место"
+ret   "Map Mask = 0Fh; cursor_visible = 0"
+end
+
+proc cmd_mouse kernel/mousecmd.inc.asm cmd_mouse "mouse — рисование мышью"
+check cmd_mouse  "Не «mouse info»?" else=- "mouse_print_info"
+step  .gfx       "Графика; заголовок, холст, палитра; cursor_show"
+loop  .loop      "CLI; нажата Esc? — выход (другие клавиши выбрасываются)"
+check .no_key    "Есть событие мыши (mouse_poll)?" else=- "sched_sleep(mouse_queue, 1 тик)"
+step  .event     "cursor_hide; paint_handle: линия (левая), стёрка (правая), чистый холст (средняя), цвет (колесо, палитра)"
+step  -          "Координаты и кнопки в заголовке; cursor_show"
+step  .exit      "cursor_hide; текст; mouse_print_info"
 end

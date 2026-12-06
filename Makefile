@@ -178,8 +178,11 @@ $(PART_IMG): $(VBR_BIN) | $(BUILD)
 # 2. sfdisk пишет таблицу разделов, подпись диска и 55 AA.
 # 3. Раздел копируется на своё место (сектор 63).
 # 4. Код MBR пишется в первые 440 байт — таблица и подпись диска целы.
+# Новый образ пуст: метки скопированных файлов удаляются, чтобы файлы
+# скопировались заново (ниже образ — зависимость «только порядка»: mcopy
+# меняет время образа, и иначе копирование повторялось бы при каждом make).
 $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
-	rm -f $@
+	rm -f $@ $(FILES) $(TESTFILES)
 	dd if=/dev/zero of=$@ bs=$(SECTOR) count=$(DISK_SECTORS) status=none
 	printf 'label: dos\nlabel-id: %s\nstart=%s, size=%s, type=%s, bootable\n' \
 	       $(DISK_ID) $(PART_START) $(PART_SECTORS) $(PART_TYPE) \
@@ -192,10 +195,12 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 # файловой системы. Метка $(FILES) — пустой файл, его время изменения
 # говорит make, когда копирование выполнялось в последний раз.
 #   -o  перезаписывать существующий файл без вопросов
-$(FILES): $(DISK_IMG) $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN)
+#   mmd -D s  каталог уже есть — пропустить (без -D mmd спрашивает, что
+#             делать, и ждёт ответа с клавиатуры: make «зависает»)
+$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) | $(DISK_IMG)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
-	mmd -i $(FATVOL) ::BIN 2>/dev/null || true
+	mmd -D s -i $(FATVOL) ::BIN 2>/dev/null || true
 	for f in $(USER_BIN); do \
 	    mcopy -o -i $(FATVOL) $$f ::BIN/$$(basename $$f | tr a-z A-Z); \
 	done
@@ -212,9 +217,9 @@ $(FILES): $(DISK_IMG) $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN)
 TEST_SRC   := $(shell find files -type f | sed 's/ /\\ /g')
 MANY_FILES := 100
 
-$(TESTFILES): $(DISK_IMG) $(TEST_SRC)
+$(TESTFILES): $(TEST_SRC) | $(DISK_IMG)
 	LC_ALL=C.UTF-8 mcopy -o -s -i $(FATVOL) files/* ::/
-	mmd -i $(FATVOL) ::MANY 2>/dev/null || true
+	mmd -D s -i $(FATVOL) ::MANY 2>/dev/null || true
 	for i in $$(seq 1 $(MANY_FILES)); do \
 	    printf 'file %s\n' $$i | mcopy -o -i $(FATVOL) - "::MANY/file number $$i.txt"; \
 	done

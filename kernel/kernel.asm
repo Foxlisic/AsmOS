@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 16
+;  AsmOS — шаг 17
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -131,6 +131,9 @@ kernel_entry:
         ; --- Диски: опрос IDENTIFY ждёт по тикам таймера, поэтому —
         ;     после STI ---
         call    ata_init
+
+        ; --- Мышь PS/2: второй порт 8042, IRQ 12 (ответы ждёт по таймеру) ---
+        call    mouse_init
 
         ; --- Файловая система: загрузочный раздел FAT16 ---
         call    fs_init
@@ -394,6 +397,7 @@ print_system_info:
 %include "kernel/progs.inc.asm"
 %include "kernel/exec.inc.asm"
 %include "kernel/vga.inc.asm"
+%include "kernel/mouse.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
@@ -401,11 +405,13 @@ print_system_info:
 %include "kernel/fscmd.inc.asm"
 %include "kernel/proccmd.inc.asm"
 %include "kernel/vgacmd.inc.asm"
+%include "kernel/mousecmd.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
   %include "kernel/proctest.inc.asm"
   %include "kernel/exectest.inc.asm"
   %include "kernel/vgatest.inc.asm"
+  %include "kernel/mousetest.inc.asm"
 %endif
 
 ; ============================================================================
