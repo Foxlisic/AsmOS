@@ -2,10 +2,13 @@
 ;  AsmOS
 ;  kernel/monitor.inc.asm — монитор ядра
 ;
-;  Простая командная строка внутри ядра: прочитать строку, найти команду
-;  по первому слову, выполнить. Это не оболочка ОС (она будет программой
-;  в кольце 3), а инструмент разработчика: проверить драйверы на реальной
-;  машине, посмотреть счётчики, перезагрузить.
+;  Командная строка внутри ядра: прочитать строку, найти команду по
+;  первому слову, выполнить. Это не оболочка ОС (она будет программой
+;  в кольце 3), а постоянный инструмент самодиагностики ядра: проверить
+;  драйверы на реальной машине, посмотреть счётчики, память, таблицы
+;  страниц. Монитор остаётся в ядре и после появления рабочего стола —
+;  как запасной вход, когда остальное не работает. Описание команд —
+;  doc/monitor.md.
 ;
 ;  Добавить команду: строка в таблицу monitor_commands и подпрограмма.
 ;  Подпрограмма получает в ESI указатель на аргументы (после имени
@@ -375,6 +378,183 @@ memtest_report:
 .quiet:
         ret
 
+; ----------------------------------------------------------------------------
+;  vm — отображения каталога ядра, сжатые в непрерывные участки
+;  Участок: виртуальные страницы подряд, физические кадры подряд,
+;  одинаковые права. Отображение «один в один» даёт всего несколько строк.
+; ----------------------------------------------------------------------------
+cmd_vm:
+        mov     ebx, [kernel_page_dir]
+        xor     ecx, ecx                ; таблиц
+        xor     esi, esi
+.count:
+        test    dword [ebx + esi * 4], PG_PRESENT
+        jz      .count_next
+        inc     ecx
+.count_next:
+        inc     esi
+        cmp     esi, PG_ENTRIES
+        jb      .count
+        mov     eax, ecx
+        shl     eax, 2
+        KPRINTF `  page directory %p, %u page tables (%u KB)\n`, ebx, ecx, eax
+        KPRINTF `  virtual            physical    rights     size\n`
+
+        mov     dword [vm_run_pages], 0
+        xor     esi, esi                ; номер записи каталога
+.dir:
+        mov     edi, [ebx + esi * 4]
+        test    edi, PG_PRESENT
+        jz      .no_table
+        and     edi, PG_ADDR_MASK       ; таблица
+        xor     ecx, ecx                ; номер записи таблицы
+.page:
+        mov     edx, [edi + ecx * 4]
+        test    edx, PG_PRESENT
+        jz      .no_page
+        ; виртуальный адрес = (ESI << 22) | (ECX << 12)
+        mov     eax, esi
+        shl     eax, PG_DIR_SHIFT
+        push    ecx
+        shl     ecx, PAGE_SHIFT
+        or      eax, ecx
+        pop     ecx
+        push    ebx
+        mov     ebx, [ebx + esi * 4]    ; права: только общие с PDE
+        or      ebx, ~(PG_WRITE | PG_USER)
+        and     ebx, edx
+        and     ebx, PG_WRITE | PG_USER
+        and     edx, PG_ADDR_MASK
+        call    vm_add_page             ; EAX вирт., EDX физ., EBX права
+        pop     ebx
+        jmp     .next_page
+.no_page:
+        call    vm_flush_run
+.next_page:
+        inc     ecx
+        cmp     ecx, PG_ENTRIES
+        jb      .page
+        jmp     .next_dir
+.no_table:
+        call    vm_flush_run
+.next_dir:
+        inc     esi
+        cmp     esi, PG_ENTRIES
+        jb      .dir
+        call    vm_flush_run
+        ret
+
+; vm_add_page: EAX = виртуальный, EDX = физический адрес страницы,
+; EBX = права. Продолжить текущий участок или начать новый.
+vm_add_page:
+        cmp     dword [vm_run_pages], 0
+        je      .start
+        cmp     ebx, [vm_run_flags]
+        jne     .new
+        push    ecx
+        mov     ecx, [vm_run_pages]
+        shl     ecx, PAGE_SHIFT         ; длина участка, байт
+        push    ecx
+        add     ecx, [vm_run_virt]
+        cmp     eax, ecx                ; виртуальный — сразу за участком?
+        pop     ecx
+        jne     .new_pop
+        add     ecx, [vm_run_phys]
+        cmp     edx, ecx                ; физический — тоже?
+        jne     .new_pop
+        pop     ecx
+        inc     dword [vm_run_pages]
+        ret
+.new_pop:
+        pop     ecx
+.new:
+        call    vm_flush_run
+.start:
+        mov     [vm_run_virt], eax
+        mov     [vm_run_phys], edx
+        mov     [vm_run_flags], ebx
+        mov     dword [vm_run_pages], 1
+        ret
+
+; vm_flush_run: напечатать накопленный участок
+vm_flush_run:
+        pushad
+        mov     ecx, [vm_run_pages]
+        jecxz   .done
+        mov     eax, [vm_run_virt]
+        mov     edx, ecx
+        shl     edx, PAGE_SHIFT
+        lea     edx, [eax + edx - 1]    ; последний байт
+        mov     esi, str_vm_ro
+        test    byte [vm_run_flags], PG_WRITE
+        jz      .rw
+        mov     esi, str_vm_rw
+.rw:
+        mov     edi, str_vm_kernel
+        test    byte [vm_run_flags], PG_USER
+        jz      .user
+        mov     edi, str_vm_user
+.user:
+        shl     ecx, 2                  ; КиБ
+        KPRINTF `  %08X-%08X  %08X    %s %s  %u KB\n`, \
+                eax, edx, dword [vm_run_phys], esi, edi, ecx
+        mov     dword [vm_run_pages], 0
+.done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  virt адрес — как процессор переводит адрес (шестнадцатеричный)
+; ----------------------------------------------------------------------------
+cmd_virt:
+        call    parse_hex
+        jnc     .have
+        KPRINTF `Usage: virt <hex address>\n`
+        ret
+.have:
+        mov     ebx, [kernel_page_dir]
+        mov     ecx, eax
+        shr     ecx, PG_DIR_SHIFT       ; номер записи каталога
+        mov     edx, [ebx + ecx * 4]
+        KPRINTF `  %p: directory entry %u = %08X`, eax, ecx, edx
+        test    edx, PG_PRESENT
+        jnz     .table
+        KPRINTF ` (no page table)\n  not mapped\n`
+        ret
+.table:
+        and     edx, PG_ADDR_MASK
+        mov     ecx, eax
+        shr     ecx, PAGE_SHIFT
+        and     ecx, PG_ENTRIES - 1     ; номер записи таблицы
+        mov     edx, [edx + ecx * 4]
+        KPRINTF `, table entry %u = %08X\n`, ecx, edx
+        call    vmm_translate           ; EDX = физический, ECX = права
+        jnc     .mapped
+        KPRINTF `  not mapped\n`
+        ret
+.mapped:
+        mov     esi, str_vm_ro
+        test    ecx, PG_WRITE
+        jz      .rw
+        mov     esi, str_vm_rw
+.rw:
+        mov     edi, str_vm_kernel
+        test    ecx, PG_USER
+        jz      .user
+        mov     edi, str_vm_user
+.user:
+        KPRINTF `  -> physical %p, %s %s`, edx, esi, edi
+        test    ecx, PG_ACCESSED
+        jz      .no_a
+        KPRINTF `, accessed`
+.no_a:
+        test    ecx, PG_DIRTY
+        jz      .no_d
+        KPRINTF `, dirty`
+.no_d:
+        KPRINTF `\n`
+        ret
+
 cmd_reboot:
         KPRINTF `Rebooting...\n`
         mov     eax, 200
@@ -450,6 +630,49 @@ parse_uint:
         ret
 .none:
         pop     edx
+        stc
+        ret
+
+; parse_hex: шестнадцатеричное число из ESI (можно с префиксом 0x)
+; Выход: CF = 0 — EAX = число, ESI за ним; CF = 1 — числа нет
+parse_hex:
+        push    edx
+        cmp     word [esi], '0x'        ; в памяти: '0', затем 'x'
+        jne     .no_prefix
+        add     esi, 2
+.no_prefix:
+        xor     eax, eax
+        call    .digit                  ; хотя бы одна цифра
+        jc      .none
+.next:
+        shl     eax, 4
+        or      eax, edx
+        inc     esi
+        call    .digit
+        jnc     .next
+        pop     edx
+        clc
+        ret
+.none:
+        pop     edx
+        stc
+        ret
+; .digit: [ESI] -> EDX = значение цифры, CF = 1 — не цифра
+.digit:
+        movzx   edx, byte [esi]
+        sub     edx, '0'
+        cmp     edx, 9
+        jbe     .ok
+        movzx   edx, byte [esi]
+        or      edx, 0x20               ; A..F -> a..f
+        sub     edx, 'a'
+        cmp     edx, 5
+        ja      .bad
+        add     edx, 10
+.ok:
+        clc
+        ret
+.bad:
         stc
         ret
 
@@ -536,6 +759,8 @@ monitor_commands:
         dd      str_cmd_mem,    cmd_mem,    str_help_mem
         dd      str_cmd_memtest, cmd_memtest, str_help_memtest
         dd      str_cmd_membench, cmd_membench, str_help_membench
+        dd      str_cmd_vm,     cmd_vm,     str_help_vm
+        dd      str_cmd_virt,   cmd_virt,   str_help_virt
         dd      str_cmd_clear,  cmd_clear,  str_help_clear
         dd      str_cmd_reboot, cmd_reboot, str_help_reboot
         dd      0
@@ -551,6 +776,8 @@ str_cmd_ints    db 'ints', 0
 str_cmd_mem     db 'mem', 0
 str_cmd_memtest db 'memtest', 0
 str_cmd_membench db 'membench', 0
+str_cmd_vm      db 'vm', 0
+str_cmd_virt    db 'virt', 0
 str_cmd_clear   db 'clear', 0
 str_cmd_reboot  db 'reboot', 0
 str_help_help   db 'this list', 0
@@ -562,9 +789,15 @@ str_help_ints   db 'interrupt counters', 0
 str_help_mem    db 'physical memory and page bitmap', 0
 str_help_memtest db 'write and verify all free memory', 0
 str_help_membench db 'compare free page search methods', 0
+str_help_vm     db 'kernel page mappings', 0
+str_help_virt   db 'virt <hex> - how an address is translated', 0
 str_help_clear  db 'clear the screen', 0
 str_help_reboot db 'reboot the machine (also Ctrl+Alt+Del)', 0
 
+str_vm_rw       db 'rw', 0
+str_vm_ro       db 'ro', 0
+str_vm_kernel   db 'kernel', 0
+str_vm_user     db 'user  ', 0
 str_press       db 'press', 0
 str_release     db 'release', 0
 str_empty       db '', 0
@@ -589,5 +822,9 @@ status_text     resb 64
 memtest_start   resd 1
 memtest_pages   resd 1
 memtest_errors  resd 1
+vm_run_virt     resd 1                  ; текущий участок команды vm
+vm_run_phys     resd 1
+vm_run_flags    resd 1
+vm_run_pages    resd 1
 
         section .text

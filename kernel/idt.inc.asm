@@ -221,8 +221,11 @@ int_panic:
 ;    бит 1     IDT — индекс относится к IDT (тогда бит 2 не важен)
 ;    бит 2     TI  — 0: GDT, 1: LDT
 ;    биты 3..15 индекс дескриптора
-;  У #PF (появится со страничной организацией) — свой формат, а адрес,
-;  вызвавший ошибку, лежит в CR2.
+;  У #PF свой формат (константы PF_ERR_*), а адрес, вызвавший ошибку,
+;  лежит в CR2:
+;    бит 0  P   — 0: страницы нет; 1: страница есть, нарушены права
+;    бит 1  W/R — 0: чтение; 1: запись
+;    бит 2  U/S — 0: в кольце 0 (ядро); 1: в кольце 3 (программа)
 ; ----------------------------------------------------------------------------
 explain_error_code:
         mov     edx, [ebx + int_frame.error]
@@ -257,7 +260,25 @@ explain_error_code:
 
 .page_fault:
         mov     ecx, cr2
-        KPRINTF ` (address %p)`, ecx
+        mov     esi, str_pf_read
+        test    edx, PF_ERR_WRITE
+        jz      .pf_access
+        mov     esi, str_pf_write
+.pf_access:
+        mov     edi, str_pf_absent
+        test    edx, PF_ERR_PRESENT
+        jz      .pf_kind
+        mov     edi, str_pf_protect
+.pf_kind:
+        mov     eax, str_pf_kernel
+        test    edx, PF_ERR_USER
+        jz      .pf_who
+        mov     eax, str_pf_user
+.pf_who:
+        KPRINTF `\n  %s %p: %s, %s`, esi, ecx, edi, eax
+        cmp     ecx, PAGE_SIZE
+        jae     .done
+        KPRINTF ` (NULL pointer?)`
 .done:
         ret
 
@@ -266,6 +287,13 @@ explain_error_code:
 ; ============================================================================
         section .rodata
         align   4
+
+str_pf_read     db 'read from', 0
+str_pf_write    db 'write to', 0
+str_pf_absent   db 'page not present', 0
+str_pf_protect  db 'access rights violation', 0
+str_pf_kernel   db 'in kernel mode', 0
+str_pf_user     db 'in user mode', 0
 
 ; Адреса заглушек для idt_init
 isr_stub_table:

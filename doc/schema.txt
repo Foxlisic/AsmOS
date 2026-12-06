@@ -301,12 +301,14 @@ step  kernel_entry "Свой стек; CLD; сохранить EAX и EBX"
 call  con_init   "Консоль: адаптер, размер экрана, курсор BIOS"
 check -          "EAX = «AOSB»?" fail=- "kpanic «not started by the AsmOS loader»"
 check .magic_ok  "Сигнатура boot_info на месте?" fail=- "kpanic «Invalid boot_info structure»"
+step  .boot_info_ok "copy_boot_info: boot_info и карту памяти — из страницы 0 в BSS"
 call  pmm_init   "Физическая память: битовая карта страниц за ядром"
 call  gdt_init   "Своя GDT"
 call  idt_init   "IDT: 256 шлюзов"
 call  pic_init   "8259: IRQ → векторы 20h..2Fh"
 call  timer_init "Таймер 8254: 100 Гц, IRQ 0"
 call  kbd_init   "Клавиатура: IRQ 1, переключатели, светодиоды"
+call  paging_init "Страничная организация: «один в один», страница 0 пуста"
 step  -          "Разрешить NMI; STI — прерывания пошли"
 call  interrupt  "С этого момента в любой момент: прерывание"
 step  -          "[SELFTEST] самопроверка и выход из QEMU"
@@ -549,10 +551,60 @@ ret   "EAX = мкс (32 бита, ~71 минута)"
 end
 
 # ============================================================================
+#  Страничная организация — kernel/paging.inc.asm
+# ============================================================================
+proc paging_init kernel/paging.inc.asm paging_init "paging_init — включение страничной организации"
+| Пространство ядра 0..1 ГиБ: вся физическая память «один в один», виртуальный адрес = физическому.
+check -          "Памяти больше 1 ГиБ?" else=.fits "Нет — вся память доступна ядру"
+step  -          "pmm_mark_range: память выше 1 ГиБ не раздавать"
+step  .fits      "Каталог страниц — кадр у PMM, обнулить"
+step  .not_below "Докуда отображать: вся память, не меньше 1 МиБ, не больше 1 ГиБ"
+loop  .map       "Страницы с 0x1000: vmm_map_page, физический = виртуальный"
+step  .flags     "Образ ядра (.text, .rodata) — без PG_WRITE"
+step  .mapped    "CR3 = каталог"
+check -          "Процессор 486+?" else=.no_wp "386 — бита WP нет"
+step  -          "CR0.WP: «только чтение» и для кольца 0"
+step  .no_wp     "CR0.PG = 1; JMP — сбросить очередь предвыборки"
+ret   "paging_enabled = 1"
+end
+
+proc vmm_map_page kernel/paging.inc.asm vmm_map_page "vmm_map_page — отобразить страницу"
+check -          "Адреса кратны 4096?" fail=.fail "CF = 1"
+call  vmm_make_pte "Найти запись таблицы, при необходимости завести таблицу"
+step  -          "PTE = кадр | флаги | P (XCHG — получить старую запись)"
+check -          "Старая запись была действительна?" else=.done "Нет — TLB её не помнит"
+call  vmm_flush_tlb "Сбросить TLB"
+ret   "CF = 0"
+end
+
+proc vmm_make_pte kernel/paging.inc.asm vmm_make_pte "vmm_make_pte — запись таблицы (с созданием)"
+call  vmm_find_pte "Таблица есть?"
+check -          "Нашлась?" else=.done "Да — готово"
+step  -          "Таблица — новый кадр у PMM, обнулить"
+step  .kernel_space "PDE = таблица | P | W (| U для пространства программ)"
+call  vmm_find_pte "Теперь найдётся"
+ret   "ESI -> PTE"
+end
+
+proc vmm_find_pte kernel/paging.inc.asm vmm_find_pte "vmm_find_pte — адрес записи таблицы"
+| Таблица доступна по физическому адресу: память отображена «один в один».
+step  vmm_find_pte "PDE = каталог[адрес >> 22]"
+check -          "PDE действительна?" fail=.none "CF = 1: таблицы нет"
+ret   "ESI = таблица + ((адрес >> 12) & 3FFh) × 4"
+end
+
+proc vmm_flush_tlb kernel/paging.inc.asm vmm_flush_tlb "vmm_flush_tlb — сброс TLB"
+| У 386 нет INVLPG: сбросить можно только весь TLB.
+check -          "Страницы включены и это текущий каталог?" else=.done "Нет — сбрасывать нечего"
+step  -          "MOV CR3, CR3 — TLB пуст"
+ret   "возврат"
+end
+
+# ============================================================================
 #  Монитор ядра — kernel/monitor.inc.asm
 # ============================================================================
 proc monitor kernel/monitor.inc.asm monitor "monitor — монитор ядра"
-| Командная строка для проверки драйверов. Команды — таблица monitor_commands: имя, подпрограмма, описание.
+| Постоянный инструмент самодиагностики ядра (doc/monitor.md). Команды — таблица monitor_commands: имя, подпрограмма, описание.
 step  monitor    "kbd_idle_hook = status_update (часы и переключатели в углу экрана)"
 step  .loop      "Приглашение «> »"
 call  kbd_readline "Прочитать строку"
@@ -562,6 +614,15 @@ check -          "Команда найдена?" fail=.unknown "«Unknown comma
 step  .found     "Вызвать подпрограмму команды (ESI → аргументы)"
 call  cmd_memtest  "Например, memtest"
 call  cmd_membench "или membench"
+call  cmd_vm       "или vm"
+end
+
+proc cmd_vm kernel/monitor.inc.asm cmd_vm "vm — отображения каталога ядра"
+loop  .count     "Сколько таблиц страниц"
+loop  .dir       "Каждая запись каталога; нет таблицы — закрыть участок"
+loop  .page      "Каждая PTE: vm_add_page продолжает или начинает участок"
+step  -          "vm_flush_run: строка «виртуальные — физические — права — размер»"
+ret   "возврат"
 end
 
 proc cmd_memtest kernel/monitor.inc.asm cmd_memtest "memtest — проверка свободной памяти"

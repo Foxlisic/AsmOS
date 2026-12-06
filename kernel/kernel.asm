@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 08
+;  AsmOS — шаг 09
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -27,7 +27,7 @@
 ;    -DDEBUGCON    дублировать вывод консоли в порт E9h (отладочная
 ;                  консоль QEMU/Bochs)
 ;    -DPANIC_TEST  вызвать kpanic в конце, чтобы посмотреть на отчёт
-;    -DEXCEPTION_TEST=n  вызвать исключение n (0, 3, 6, 13) или
+;    -DEXCEPTION_TEST=n  вызвать исключение n (0, 3, 6, 13, 14) или
 ;                  прерывание без обработчика (48), чтобы увидеть отчёт
 ; ============================================================================
 
@@ -88,6 +88,12 @@ kernel_entry:
         KPANIC  `Invalid boot_info structure at %p`, ebx
 .boot_info_ok:
 
+        ; --- boot_info и карта памяти лежат в странице 0 (0x500, 0x600).
+        ;     Страница 0 после включения страниц не отображается, поэтому
+        ;     забираем их к себе в BSS ---
+        call    copy_boot_info          ; boot_info_ptr -> копия
+        mov     ebx, [boot_info_ptr]
+
         ; --- Физическая память: битовая карта страниц за ядром ---
         call    pmm_init                ; EBX -> boot_info
 
@@ -98,6 +104,11 @@ kernel_entry:
 
         call    timer_init              ; 8254: IRQ 0, 100 Гц
         call    kbd_init                ; 8042: IRQ 1
+
+        ; --- Страничная организация. После неё страница 0 с областью
+        ;     данных BIOS недоступна: драйверы, читающие BDA (консоль,
+        ;     клавиатура), инициализируются раньше ---
+        call    paging_init
 
         call    nmi_enable
         sti                             ; с этого момента прерывания идут
@@ -140,13 +151,42 @@ exception_test:
   %elif EXCEPTION_TEST == 13
         mov     ax, SELECTOR(5, 0)      ; #GP: селектор 0x28 — первый
         mov     ds, ax                  ; за концом GDT (5 дескрипторов)
+  %elif EXCEPTION_TEST == 14
+        xor     ebx, ebx                ; #PF: запись по нулевому указателю
+        mov     [ebx], al
   %elif EXCEPTION_TEST == 48
         int     0x30                    ; прерывание без обработчика
   %else
-    %error "EXCEPTION_TEST: поддерживаются 0, 3, 6, 13, 48"
+    %error "EXCEPTION_TEST: поддерживаются 0, 3, 6, 13, 14, 48"
   %endif
         ret
 %endif
+
+; ============================================================================
+;  copy_boot_info — скопировать boot_info и карту памяти в BSS ядра
+;  Вход: [boot_info_ptr] -> boot_info от загрузчика
+;  Выход: [boot_info_ptr] -> копия; mmap_addr копии -> копия карты
+; ============================================================================
+copy_boot_info:
+        pushad
+        mov     esi, [boot_info_ptr]
+        mov     edi, boot_info_copy
+        mov     ecx, boot_info_size
+        call    kmemcpy
+        mov     ecx, [edi + boot_info.mmap_count]
+        cmp     ecx, MEMMAP_MAX         ; больше записей загрузчик не кладёт,
+        jbe     .count_ok               ; но место под копию — ровно на
+        mov     ecx, MEMMAP_MAX         ; MEMMAP_MAX
+        mov     [edi + boot_info.mmap_count], ecx
+.count_ok:
+        imul    ecx, ecx, mmap_entry_size
+        mov     esi, [edi + boot_info.mmap_addr]
+        mov     dword [edi + boot_info.mmap_addr], mmap_copy
+        mov     edi, mmap_copy
+        call    kmemcpy
+        mov     dword [boot_info_ptr], boot_info_copy
+        popad
+        ret
 
 ; ============================================================================
 ;  print_system_info — что ядро знает о машине (из boot_info)
@@ -239,6 +279,16 @@ print_system_info:
         KPRINTF `  pages      : %u of %u KB free, bitmap %u bytes at %p\n`, \
                 eax, edx, ecx, dword [pmm_bitmap]
 
+        ; Страничная организация
+        mov     eax, str_wp_on
+        cmp     byte [paging_wp], 0
+        jne     .wp
+        mov     eax, str_wp_off
+.wp:
+        KPRINTF `  paging     : directory at %p, 0x1000-%p identity mapped\n`, \
+                dword [kernel_page_dir], dword [paging_identity_end]
+        KPRINTF `               page 0 unmapped, kernel code read-only %s\n`, eax
+
         ; Палитра: 16 цветов символов
         KPRINTF `  colors     : `
         xor     ecx, ecx
@@ -281,6 +331,7 @@ print_system_info:
 %include "kernel/timer.inc.asm"
 %include "kernel/keyboard.inc.asm"
 %include "kernel/pmm.inc.asm"
+%include "kernel/paging.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %ifdef SELFTEST
@@ -316,6 +367,8 @@ str_type_reserved db 'reserved', 0
 str_type_acpi     db 'ACPI reclaimable', 0
 str_type_nvs      db 'ACPI NVS', 0
 str_type_bad      db 'bad memory', 0
+str_wp_on         db '(CR0.WP on)', 0
+str_wp_off        db '(386: no CR0.WP, ring 0 ignores it)', 0
 
 ; Конец образа: последний байт последней секции с содержимым (.rodata).
 ; Эта метка должна стоять в самом конце файла, после всех модулей.
@@ -327,7 +380,10 @@ image_end:
         section .bss
         alignb  4
 boot_magic      resd 1                  ; EAX при входе
-boot_info_ptr   resd 1                  ; EBX при входе
+boot_info_ptr   resd 1                  ; EBX при входе, затем -> копия
+boot_info_copy  resb boot_info_size     ; копии из страницы 0
+        alignb  4
+mmap_copy       resb MEMMAP_MAX * mmap_entry_size
 
         alignb  16
 kernel_stack    resb KERNEL_STACK_SIZE

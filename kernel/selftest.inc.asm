@@ -11,7 +11,10 @@
 ;    - клавиатура: декодер скан-кодов (скан-коды подаются из теста) и
 ;      настоящий обмен с клавиатурой через IRQ 1 (эхо, светодиоды);
 ;    - физическая память: выделение, освобождение, проверки ошибок,
-;      исчерпание всей памяти, совпадение всех способов поиска.
+;      исчерпание всей памяти, совпадение всех способов поиска;
+;    - страничная организация: отображение «один в один», ловушка
+;      нулевого указателя, отображение, замена, снятие, сброс TLB,
+;      защита кода ядра от записи.
 ;
 ;  Результат сообщается двумя путями:
 ;    - на экран (и в отладочную консоль QEMU, если есть -DDEBUGCON);
@@ -74,6 +77,7 @@ selftest:
         call    selftest_timer
         call    selftest_keyboard
         call    selftest_pmm
+        call    selftest_paging
         KPRINTF `Total: %u passed, %u failed\n`, \
                 dword [selftest_passed], dword [selftest_failed]
         mov     eax, [selftest_failed]
@@ -718,6 +722,239 @@ selftest_pmm:
         ST_CHECK "benchmark leaves memory as it was"
         ret
 
+; ============================================================================
+;  Тесты страничной организации
+; ============================================================================
+ST_VIRT         equ USER_SPACE_START + 0x00345000   ; пустой адрес для опытов
+ST_MAGIC_1      equ 0x12345678
+ST_MAGIC_2      equ 0xCAFEBABE
+
+; ST_PF_EXPECT "описание", адрес, код ошибки — последняя страничная
+; ошибка была по этому адресу с этим кодом
+%macro ST_PF_EXPECT 3
+        mov     eax, [st_fault_count]
+        cmp     eax, 1
+        jne     %%done
+        cmp     dword [st_last_cr2], %2
+        jne     %%done
+        cmp     dword [st_last_error], %3
+%%done:
+        ST_CHECK %1
+%endmacro
+
+selftest_paging:
+        KPRINTF `Self-test: paging\n`
+        mov     ebp, [pmm_free_count]
+        mov     ebx, [kernel_page_dir]
+
+        ; --- Включено, каталог ядра загружен ---
+        mov     eax, cr0
+        test    eax, CR0_PG
+        jz      .on_bad
+        mov     eax, cr3
+        cmp     eax, ebx
+.on_bad:
+        jnz     .on_done
+        cmp     byte [paging_enabled], 1
+.on_done:
+        ST_CHECK "paging is on with the kernel page directory"
+
+        ; --- «Один в один» там, где живёт ядро ---
+        mov     eax, KERNEL_LOAD_ADDR + 0x123
+        call    st_vmm_identity
+        ST_CHECK "kernel code is identity mapped"
+        mov     eax, 0xB8000
+        call    st_vmm_identity
+        ST_CHECK "video memory is identity mapped"
+        mov     eax, [pmm_bitmap]
+        call    st_vmm_identity
+        ST_CHECK "page bitmap is identity mapped"
+        mov     eax, kernel_stack_top - 4
+        call    st_vmm_identity
+        ST_CHECK "kernel stack is identity mapped"
+        mov     eax, [paging_identity_end]
+        sub     eax, PAGE_SIZE
+        call    st_vmm_identity
+        ST_CHECK "last page of memory is identity mapped"
+
+        ; --- Права ---
+        mov     eax, selftest_paging    ; код: только чтение
+        call    vmm_translate
+        test    ecx, PG_WRITE
+        ST_CHECK "kernel code is read-only"
+        mov     eax, kernel_stack_top - 4
+        call    vmm_translate
+        test    ecx, PG_WRITE
+        setnz   al
+        cmp     al, 1
+        ST_CHECK "kernel stack is writable"
+        test    ecx, PG_USER
+        ST_CHECK "kernel pages are not accessible to ring 3"
+
+        ; --- Чего нет ---
+        xor     eax, eax
+        call    vmm_translate
+        setc    al
+        cmp     al, 1
+        ST_CHECK "page 0 is not mapped"
+        mov     eax, USER_SPACE_START
+        call    vmm_translate
+        setc    al
+        cmp     al, 1
+        ST_CHECK "user space is empty"
+
+        ; --- Ловушка нулевого указателя ---
+        mov     eax, EXC_PF
+        mov     edx, st_handler_pf
+        call    int_set_handler
+        mov     dword [st_fault_count], 0
+        xor     ebx, ebx
+        mov     [ebx], al               ; 2 байта: 88 03
+        ST_PF_EXPECT "NULL write -> #PF, CR2 = 0, write to absent page", \
+                0, PF_ERR_WRITE
+        mov     dword [st_fault_count], 0
+        mov     eax, [ebx]              ; 2 байта: 8B 03
+        ST_PF_EXPECT "NULL read -> #PF, read from absent page", 0, 0
+        mov     ebx, [kernel_page_dir]
+
+        ; --- Своё отображение: кадр F1 по адресу ST_VIRT ---
+        call    pmm_alloc_page
+        mov     esi, eax                ; ESI = F1
+        mov     dword [esi], 0          ; через «один в один»
+        mov     eax, ST_VIRT
+        mov     edx, esi
+        mov     ecx, PG_WRITE
+        call    vmm_map_page
+        setc    al
+        cmp     al, 0
+        ST_CHECK "vmm_map_page succeeds (page table created)"
+        lea     eax, [ebp - 2]          ; F1 и новая таблица
+        cmp     eax, [pmm_free_count]
+        ST_CHECK "page table came from the PMM"
+
+        mov     dword [ST_VIRT], ST_MAGIC_1
+        cmp     dword [esi], ST_MAGIC_1
+        ST_CHECK "write via virtual address lands in the frame"
+        mov     eax, ST_VIRT + 0x10
+        call    vmm_translate
+        lea     eax, [esi + 0x10]
+        cmp     edx, eax
+        ST_CHECK "vmm_translate returns frame + offset"
+
+        ; Второй виртуальный адрес на тот же кадр
+        mov     eax, ST_VIRT + PAGE_SIZE
+        mov     edx, esi
+        mov     ecx, PG_WRITE
+        call    vmm_map_page
+        cmp     dword [ST_VIRT + PAGE_SIZE], ST_MAGIC_1
+        ST_CHECK "two virtual pages share one frame"
+
+        ; Замена отображения: ST_VIRT -> F2. Перед этим читаем ST_VIRT,
+        ; чтобы перевод попал в TLB: без сброса TLB читалось бы F1
+        call    pmm_alloc_page
+        mov     edi, eax                ; EDI = F2
+        mov     dword [edi], ST_MAGIC_2
+        mov     eax, [ST_VIRT]
+        mov     eax, ST_VIRT
+        mov     edx, edi
+        mov     ecx, PG_WRITE
+        call    vmm_map_page
+        cmp     dword [ST_VIRT], ST_MAGIC_2
+        ST_CHECK "remapping takes effect (TLB flushed)"
+
+        ; Снятие отображения
+        mov     eax, ST_VIRT
+        call    vmm_unmap_page
+        jc      .unmap_bad
+        cmp     edx, edi
+.unmap_bad:
+        ST_CHECK "vmm_unmap_page returns the frame"
+        mov     eax, ST_VIRT
+        call    vmm_translate
+        setc    al
+        cmp     al, 1
+        ST_CHECK "unmapped page is not translated"
+        mov     dword [st_fault_count], 0
+        mov     ebx, ST_VIRT
+        mov     eax, [ebx]              ; был в TLB — должен быть выброшен
+        ST_PF_EXPECT "access after unmap -> #PF", ST_VIRT, 0
+        mov     ebx, [kernel_page_dir]
+
+        mov     eax, ST_VIRT
+        call    vmm_free_table
+        setc    al
+        cmp     al, 1
+        ST_CHECK "non-empty page table is not freed"
+        mov     eax, ST_VIRT + PAGE_SIZE
+        call    vmm_unmap_page
+        mov     eax, ST_VIRT
+        call    vmm_free_table
+        setc    al
+        cmp     al, 0
+        ST_CHECK "empty page table is freed"
+        mov     eax, esi
+        call    pmm_free_page
+        mov     eax, edi
+        call    pmm_free_page
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "all frames are returned"
+
+        ; Неверные аргументы
+        mov     eax, ST_VIRT + 1
+        mov     edx, 0x200000
+        xor     ecx, ecx
+        call    vmm_map_page
+        setc    al
+        cmp     al, 1
+        ST_CHECK "unaligned address is rejected"
+
+        ; --- Защита кода ядра от записи (CR0.WP, только 486+) ---
+        cmp     byte [paging_wp], 0
+        je      .no_wp
+        mov     dword [st_fault_count], 0
+        mov     ebx, selftest_paging
+        mov     al, [ebx]               ; пишем тот же байт: если защита
+        mov     [ebx], al               ; не сработает, код не испортится
+        ST_PF_EXPECT "write to kernel code -> #PF (protection)", \
+                selftest_paging, PF_ERR_PRESENT | PF_ERR_WRITE
+        jmp     .wp_done
+.no_wp:
+        KPRINTF `  (386: no CR0.WP, kernel code write protection skipped)\n`
+.wp_done:
+        xor     edx, edx
+        mov     eax, EXC_PF
+        call    int_set_handler
+        ret
+
+; st_vmm_identity: EAX = адрес. ZF = 1 — отображён в тот же физический
+st_vmm_identity:
+        push    ebx
+        push    ecx
+        push    edx
+        mov     ebx, [kernel_page_dir]
+        call    vmm_translate
+        jc      .bad
+        cmp     edx, eax
+        jmp     .done
+.bad:
+        or      esp, esp
+.done:
+        pop     edx
+        pop     ecx
+        pop     ebx
+        ret
+
+; st_handler_pf: страничная ошибка в тесте — запомнить CR2 и код ошибки,
+; пропустить 2-байтную команду
+st_handler_pf:
+        inc     dword [st_fault_count]
+        mov     eax, cr2
+        mov     [st_last_cr2], eax
+        mov     eax, [ebx + int_frame.error]
+        mov     [st_last_error], eax
+        add     dword [ebx + int_frame.eip], 2
+        ret
+
 ; st_pmm_page_ok: EAX = адрес. ZF = 1 — страница выровнена, лежит за
 ; ядром и картой и внутри описанной памяти
 st_pmm_page_ok:
@@ -833,6 +1070,7 @@ selftest_buf    resb SELFTEST_BUF_SIZE
 st_last_vector  resd 1
 st_last_error   resd 1
 st_fault_count  resd 1
+st_last_cr2     resd 1
 st_pmm_bad      resd 1
 st_pmm_sum      resd 1
 st_saved_locks  resb 1
