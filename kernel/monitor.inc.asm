@@ -60,6 +60,16 @@ monitor:
         jmp     .find
 .found:
         call    skip_spaces
+        ; Команды монитора работают с файловой системой, а программы в
+        ; фоне — тоже: монитор держит fs_lock, пока выполняет команду.
+        ; Кроме run: монитор ждёт программу, а ей может быть нужна fs
+        cmp     dword [ebx + 4], cmd_run
+        je      .no_lock
+        call    fs_lock_acquire
+        call    [ebx + 4]
+        call    fs_lock_release
+        jmp     .loop
+.no_lock:
         call    [ebx + 4]
         jmp     .loop
 .unknown:
@@ -69,16 +79,51 @@ monitor:
 ; ----------------------------------------------------------------------------
 ;  Команды
 ; ----------------------------------------------------------------------------
+; help — имена команд в колонки (на экран в 25 строк они уже не
+; помещаются по одной); help <команда> — описание одной команды
+HELP_COLUMNS    equ 7
+
 cmd_help:
         mov     ebx, monitor_commands
-.next:
+        cmp     byte [esi], 0
+        jne     .one
+        xor     ecx, ecx                ; номер в строке
+.name:
         mov     eax, [ebx]
         test    eax, eax
-        jz      .done
-        KPRINTF `  %-8s %s\n`, eax, dword [ebx + 8]
+        jz      .names_done
+        test    ecx, ecx
+        jnz     .same_line
+        KPRINTF `  `
+.same_line:
+        KPRINTF `%-10s`, eax
         add     ebx, 12
-        jmp     .next
-.done:
+        inc     ecx
+        cmp     ecx, HELP_COLUMNS
+        jb      .name
+        KPRINTF `\n`
+        xor     ecx, ecx
+        jmp     .name
+.names_done:
+        test    ecx, ecx
+        jz      .hint
+        KPRINTF `\n`
+.hint:
+        KPRINTF `  help <command> - what a command does\n`
+        ret
+.one:                                   ; описание одной команды
+        mov     edi, [ebx]
+        test    edi, edi
+        jz      .unknown
+        call    match_word
+        je      .found
+        add     ebx, 12
+        jmp     .one
+.found:
+        KPRINTF `  %s: %s\n`, edi, dword [ebx + 8]
+        ret
+.unknown:
+        KPRINTF `  no such command\n`
         ret
 
 cmd_clear:
@@ -823,6 +868,17 @@ monitor_commands:
         dd      str_cmd_cat,    cmd_cat,    str_help_cat
         dd      str_cmd_stat,   cmd_stat,   str_help_stat
         dd      str_cmd_walk,   cmd_walk,   str_help_walk
+        dd      str_cmd_write,  cmd_write,  str_help_write
+        dd      str_cmd_append, cmd_append, str_help_append
+        dd      str_cmd_mkdir,  cmd_mkdir,  str_help_mkdir
+        dd      str_cmd_rm,     cmd_rm,     str_help_rm
+        dd      str_cmd_cp,     cmd_cp,     str_help_cp
+        dd      str_cmd_fsck,   cmd_fsck,   str_help_fsck
+        dd      str_cmd_date,   cmd_date,   str_help_date
+        dd      str_cmd_progs,  cmd_progs,  str_help_progs
+        dd      str_cmd_run,    cmd_run,    str_help_run
+        dd      str_cmd_ps,     cmd_ps,     str_help_ps
+        dd      str_cmd_kill,   cmd_kill,   str_help_kill
         dd      str_cmd_clear,  cmd_clear,  str_help_clear
         dd      str_cmd_reboot, cmd_reboot, str_help_reboot
         dd      0
@@ -853,8 +909,23 @@ str_cmd_pwd     db 'pwd', 0
 str_cmd_cat     db 'cat', 0
 str_cmd_stat    db 'stat', 0
 str_cmd_walk    db 'walk', 0
+str_cmd_write   db 'write', 0
+str_cmd_append  db 'append', 0
+str_cmd_mkdir   db 'mkdir', 0
+str_cmd_rm      db 'rm', 0
+str_cmd_cp      db 'cp', 0
+str_cmd_fsck    db 'fsck', 0
+str_cmd_date    db 'date', 0
 str_cmd_clear   db 'clear', 0
 str_cmd_reboot  db 'reboot', 0
+str_cmd_progs   db 'progs', 0
+str_cmd_run     db 'run', 0
+str_cmd_ps      db 'ps', 0
+str_cmd_kill    db 'kill', 0
+str_help_progs  db 'built-in ring 3 programs', 0
+str_help_run    db 'run <program> [&] - start a process (& - in background, Ctrl+C stops)', 0
+str_help_ps     db 'process table', 0
+str_help_kill   db 'kill <pid> - terminate a process', 0
 str_help_help   db 'this list', 0
 str_help_info   db 'system information', 0
 str_help_uptime db 'time since start', 0
@@ -879,6 +950,13 @@ str_help_pwd    db 'current monitor directory', 0
 str_help_cat    db 'cat <path> - show a file (first 4 KB)', 0
 str_help_stat   db 'stat <path> - everything about a file', 0
 str_help_walk   db 'walk [path] - walk a directory with arrow keys', 0
+str_help_write  db 'write <path> <text> - replace a file with a line', 0
+str_help_append db 'append <path> <text> - add a line to a file', 0
+str_help_mkdir  db 'mkdir <path> - create a directory', 0
+str_help_rm     db 'rm <path> - delete a file or an empty directory', 0
+str_help_cp     db 'cp <from> <to> - copy a file', 0
+str_help_fsck   db 'fsck [fix] - check the volume', 0
+str_help_date   db 'date and time from the CMOS clock', 0
 str_help_clear  db 'clear the screen', 0
 str_help_reboot db 'reboot the machine (also Ctrl+Alt+Del)', 0
 

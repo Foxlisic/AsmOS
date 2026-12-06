@@ -13,7 +13,7 @@
 ;
 ;  Как у событий: устаревший номер (файл закрыли, ячейку отдали другому)
 ;  не совпадёт с номером в структуре и будет отвергнут. Программы
-;  (шаг 13) будут видеть только номера — адреса ядра им знать незачем.
+;  (шаг 14) будут видеть только номера — адреса ядра им знать незачем.
 ;
 ;  Каталог. При открытии каталог один раз читается целиком и строится
 ;  указатель (index): по записи на каждый видимый элемент — номер его
@@ -22,6 +22,8 @@
 ;  и сами записи длинных имён в указатель не попадают, а «..» попадает
 ;  (позиция 0 у подкаталога). После этого курсор ходит по каталогу
 ;  вперёд, назад и в любую позицию за O(1).
+;
+;  Запись (создание, удаление, запись в файл) — kernel/fatw.inc.asm.
 ;
 ;  Соглашение: EAX = FILE_ID, ошибка — CF = 1 и код FS_E_* в EAX.
 ;  Подпрограммы читают диск и ждут его событий — вызывать их можно
@@ -49,7 +51,14 @@ FS_E_IO         equ 8                   ; ошибка чтения диска
 FS_E_CORRUPT    equ 9                   ; испорченная цепочка кластеров
 FS_E_RANGE      equ 10                  ; позиция за концом
 FS_E_EMPTY      equ 11                  ; каталог пуст
-FS_E_LAST       equ FS_E_EMPTY
+FS_E_EXISTS     equ 12                  ; запись: уже есть
+FS_E_BADNAME    equ 13                  ; запись: недопустимое имя
+FS_E_DIRFULL    equ 14                  ; запись: корневой каталог полон
+FS_E_DISKFULL   equ 15                  ; запись: нет свободных кластеров
+FS_E_NOTEMPTY   equ 16                  ; удаление: каталог не пуст
+FS_E_BUSY       equ 17                  ; удаление: файл или каталог открыт
+FS_E_DENIED     equ 18                  ; запись: «только чтение», «..», корень
+FS_E_LAST       equ FS_E_DENIED
 
 ; Поля записи каталога сверх include/fat16.inc.asm
 DIR_NTRES       equ 12                  ; флаги строчных букв (Windows NT)
@@ -92,6 +101,7 @@ struc fsh
 .cursor         resd 1                  ; каталог: курсор
 .index          resd 1                  ; каталог: указатель (куча)
 .buf_lba        resd 1                  ; какой сектор лежит в .buf
+.buf_dirty      resd 1                  ; 1 — .buf изменён, на диск не записан
 .short          resb 16                 ; короткое имя «NAME.EXT»
 .name           resb FS_NAME_MAX + 4    ; длинное имя или короткое
                 alignb 4
@@ -176,6 +186,7 @@ fs_init:
         movzx   edx, byte [edi + BPB_NUM_FATS]
         test    edx, edx
         jz      .bad
+        mov     [fs_num_fats], edx
         imul    ecx, edx
         add     eax, ecx
         mov     [fs_root_lba], eax      ; корень — за всеми копиями FAT
@@ -360,11 +371,14 @@ cluster_lba:
         ret
 
 ; fs_load: EBX -> fsh, EAX = LBA. Прочитать сектор в .buf (если там ещё
-; не он). Выход: ESI -> .buf; CF = 1 — ошибка диска (EAX = FS_E_IO)
+; не он; изменённый прежний сектор сначала записывается).
+; Выход: ESI -> .buf; CF = 1 — ошибка диска (EAX = FS_E_IO)
 fs_load:
         lea     esi, [ebx + fsh.buf]
         cmp     eax, [ebx + fsh.buf_lba]
         je      .done
+        call    fs_buf_flush            ; изменённый сектор — сначала на диск
+        jc      .error_flush
         push    ecx
         push    edx
         push    edi
@@ -384,6 +398,7 @@ fs_load:
         ret
 .error:
         mov     dword [ebx + fsh.buf_lba], FS_NO_SECTOR
+.error_flush:
         mov     eax, FS_E_IO
         stc
         ret
@@ -1535,7 +1550,12 @@ fs_read:
         jnz     .partial
         cmp     ecx, ATA_SECTOR
         jb      .partial
-        ; --- Целые секторы — прямо в буфер ---
+        ; --- Целые секторы — прямо в буфер. Изменённый буфер дескриптора
+        ;     сначала на диск: прямое чтение его бы не увидело ---
+        push    eax
+        call    fs_buf_flush
+        pop     eax
+        jc      .io
         push    ecx
         shr     ecx, 9                  ; сколько целых секторов нужно
         mov     esi, [ebx + fsh.pos]
@@ -1690,6 +1710,8 @@ fs_error_names:
         dd      str_fs_ok, str_fs_badid, str_fs_novolume, str_fs_notfound
         dd      str_fs_notdir, str_fs_isdir, str_fs_nohandles, str_fs_nomem
         dd      str_fs_io, str_fs_corrupt, str_fs_range, str_fs_empty
+        dd      str_fs_exists, str_fs_badname, str_fs_dirfull, str_fs_diskfull
+        dd      str_fs_notempty, str_fs_busy, str_fs_denied
 str_fs_ok       db 'no error', 0
 str_fs_badid    db 'bad file ID', 0
 str_fs_novolume db 'no volume mounted', 0
@@ -1698,10 +1720,17 @@ str_fs_notdir   db 'not a directory', 0
 str_fs_isdir    db 'is a directory', 0
 str_fs_nohandles db 'too many open files', 0
 str_fs_nomem    db 'out of memory', 0
-str_fs_io       db 'disk read error', 0
+str_fs_io       db 'disk I/O error', 0
 str_fs_corrupt  db 'broken cluster chain', 0
 str_fs_range    db 'position out of range', 0
 str_fs_empty    db 'directory is empty', 0
+str_fs_exists   db 'already exists', 0
+str_fs_badname  db 'invalid name', 0
+str_fs_dirfull  db 'root directory is full', 0
+str_fs_diskfull db 'disk is full', 0
+str_fs_notempty db 'directory is not empty', 0
+str_fs_busy     db 'file or directory is open', 0
+str_fs_denied   db 'access denied', 0
 
         section .bss
         alignb  4
@@ -1714,6 +1743,7 @@ fs_cluster_bytes resd 1
 fs_cluster_mask resd 1                  ; байт в кластере - 1
 fs_fat_lba      resd 1                  ; первая копия FAT
 fs_fat_sectors  resd 1
+fs_num_fats     resd 1                  ; копий FAT (обычно 2)
 fs_root_lba     resd 1                  ; корневой каталог
 fs_root_entries resd 1
 fs_data_lba     resd 1                  ; кластер 2

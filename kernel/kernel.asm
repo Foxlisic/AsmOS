@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 12
+;  AsmOS — шаг 14
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -35,6 +35,7 @@
 %include "boot_proto.inc.asm"
 %include "keys.inc.asm"
 %include "fat16.inc.asm"
+%include "syscall.inc.asm"
 
         cpu     386
         bits    32
@@ -113,6 +114,12 @@ kernel_entry:
 
         ; --- Куча ядра: kmalloc / kfree ---
         call    kheap_init
+
+        ; --- Процессы: процесс 0 (ядро), планировщик на таймере,
+        ;     INT 80h и обработчик страничных ошибок. До STI и до
+        ;     первого ожидания: event_wait уже усыпляет процесс ---
+        call    sched_init
+        call    syscall_init
 
         call    nmi_enable
         sti                             ; с этого момента прерывания идут
@@ -347,7 +354,7 @@ print_system_info:
         KPRINTF `\n`
 
         ; Таблицы ядра и устройства
-        KPRINTF `  GDT        : %u descriptors at %p\n`, GDT_ENTRIES, kernel_gdt
+        KPRINTF `  GDT        : %u descriptors at %p, TSS at %p (only for ESP0)\n`, GDT_ENTRIES, gdt_table, tss
         KPRINTF `  IDT        : %u gates at %p, IRQ 0-15 at vectors 0x%02X-0x%02X\n`, \
                 IDT_ENTRIES, idt, IRQ_BASE, IRQ_BASE + IRQ_COUNT - 1
         KPRINTF `  timer      : 8254 channel 0, %u Hz (divisor %u), IRQ %u\n`, \
@@ -374,14 +381,22 @@ print_system_info:
 %include "kernel/heap.inc.asm"
 %include "kernel/event.inc.asm"
 %include "kernel/ata.inc.asm"
+%include "kernel/rtc.inc.asm"
 %include "kernel/fat.inc.asm"
+%include "kernel/fatw.inc.asm"
+%include "kernel/fsck.inc.asm"
+%include "kernel/sched.inc.asm"
+%include "kernel/syscall.inc.asm"
+%include "kernel/progs.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
 %include "kernel/disktest.inc.asm"
 %include "kernel/fscmd.inc.asm"
+%include "kernel/proccmd.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
+  %include "kernel/proctest.inc.asm"
 %endif
 
 ; ============================================================================

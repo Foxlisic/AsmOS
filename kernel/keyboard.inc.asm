@@ -410,6 +410,23 @@ kbd_translate:
 ;  событие, потом сдвигает хвост.
 ; ----------------------------------------------------------------------------
 kbd_push:
+        ; Ctrl+C при работающей на переднем плане программе — не символ,
+        ; а приказ: программу завершить (как в терминалах Unix)
+        mov     edx, eax
+        and     edx, KEV_RELEASED | KEV_CHAR_MASK
+        cmp     edx, 3                  ; нажатие, символ 03h
+        jne     .store
+        mov     edx, [foreground]
+        test    edx, edx
+        jz      .store                  ; переднего плана нет — монитору
+        push    eax
+        push    ebx
+        mov     eax, edx
+        call    proc_kill
+        pop     ebx
+        pop     eax
+        ret
+.store:
         mov     edx, [kbd_head]
         lea     ecx, [edx + 1]
         and     ecx, KBD_BUFFER_SIZE - 1
@@ -417,6 +434,10 @@ kbd_push:
         je      .full                   ; голова догнала хвост
         mov     [kbd_buffer + edx * 4], eax
         mov     [kbd_head], ecx
+        push    eax
+        mov     eax, kbd_buffer         ; канал ожидающих клавиатуру
+        call    sched_wakeup
+        pop     eax
         ret
 .full:
         inc     dword [kbd_overflows]   ; событие теряется
@@ -446,20 +467,34 @@ kbd_poll:
 ; ----------------------------------------------------------------------------
 ;  kbd_wait_event — дождаться события
 ;  Выход: EAX = событие
-;  Пока ждём, процессор спит на HLT. Если задан kbd_idle_hook, он
-;  вызывается при каждом пробуждении (так обновляется строка состояния).
+;  Пока ждём, процесс спит на канале kbd_buffer (kbd_push будит). Если
+;  задан kbd_idle_hook, процесс просыпается и по таймеру, раз в тик, и
+;  вызывает его (так обновляется строка состояния монитора).
 ; ----------------------------------------------------------------------------
 kbd_wait_event:
-        call    kbd_poll
+        push    edx
+        pushfd
+.again:
+        cli                             ; проверка и засыпание — без
+        call    kbd_poll                ; прерываний между ними
         jnz     .done
+        xor     edx, edx                ; без хука — спать до клавиши
         mov     eax, [kbd_idle_hook]
         test    eax, eax
         jz      .sleep
+        sti
         call    eax
+        cli
+        call    kbd_poll                ; пока работал хук, могли нажать
+        jnz     .done
+        mov     edx, 1                  ; с хуком — не дольше тика
 .sleep:
-        hlt
-        jmp     kbd_wait_event
+        mov     eax, kbd_buffer
+        call    sched_sleep
+        jmp     .again
 .done:
+        popfd
+        pop     edx
         ret
 
 ; ----------------------------------------------------------------------------

@@ -106,6 +106,7 @@ GATE_INT32      equ 0x0E                ; 32-битный шлюз прерыв�
 GATE_TRAP32     equ 0x0F                ; 32-битный шлюз ловушки
 
 GATE_KERNEL_INT equ GATE_PRESENT | GATE_DPL0 | GATE_INT32   ; 0x8E
+GATE_USER_INT   equ GATE_PRESENT | GATE_DPL3 | GATE_INT32   ; 0xEE
 
 IDT_ENTRIES     equ 256
 

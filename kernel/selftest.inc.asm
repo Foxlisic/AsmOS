@@ -21,7 +21,9 @@
 ;    - диск ATA: чтение по прерываниям, очередь, CHS, запись с
 ;      восстановлением, отказы, сторож зависшего диска;
 ;    - FAT16: пути, длинные имена, чтение файлов, курсор каталога,
-;      ошибки, дескрипторы (файлы — из каталога files/ и KERNEL.SYS).
+;      ошибки, дескрипторы (файлы — из каталога files/ и KERNEL.SYS);
+;    - FAT16, запись: создание, запись, усечение, каталоги, удаление,
+;      имена, переполнение диска, согласование дескрипторов, fs_check.
 ;
 ;  Результат сообщается двумя путями:
 ;    - на экран (и в отладочную консоль QEMU, если есть -DDEBUGCON);
@@ -89,6 +91,8 @@ selftest:
         call    selftest_events
         call    selftest_ata
         call    selftest_fs
+        call    selftest_fsw
+        call    selftest_procs
         KPRINTF `Total: %u passed, %u failed\n`, \
                 dword [selftest_passed], dword [selftest_failed]
         mov     eax, [selftest_failed]
@@ -541,7 +545,10 @@ DISK_SECTORS_EXPECTED equ 32 * 16 * 63  ; геометрия образа из M
 ST_ATA_FAKE_IO      equ 0x1E8           ; третий канал IDE: в QEMU пуст
 SECT_PER_CLUS_EXPECTED equ 4            ; из Makefile
 MANY_FILES_EXPECTED equ 100             ; из Makefile
-ST_FS_BUF           equ 64 * 1024       ; больше KERNEL.SYS
+ST_FS_BUF           equ 128 * 1024      ; больше KERNEL.SYS
+ST_FSW_PATCH_AT     equ 1000            ; перезапись середины большого файла
+ST_FSW_PATCH_LEN    equ 3000
+ST_FSW_TRUNC        equ 5000            ; усечение
 
 selftest_pmm:
         KPRINTF `Self-test: physical memory\n`
@@ -937,7 +944,7 @@ selftest_paging:
 .no_wp:
         KPRINTF `  (386: no CR0.WP, kernel code write protection skipped)\n`
 .wp_done:
-        xor     edx, edx
+        mov     edx, page_fault         ; вернуть штатный обработчик
         mov     eax, EXC_PF
         call    int_set_handler
         ret
@@ -2176,6 +2183,589 @@ selftest_fs:
         ST_CHECK "no heap memory leaked"
         ret
 
+; ============================================================================
+;  Тесты записи FAT16 (всё создаётся в /T13 и /T13FILE.TXT и удаляется)
+; ============================================================================
+ST_FSW_DIRFILES equ 25                  ; 25 * 3 записи > кластера (64)
+ST_FSW_CHUNK    equ ST_FS_BUF       ; больше KERNEL.SYS
+
+; ST_FSW_RM "путь" — удалить, ошибки не важны
+%macro ST_FSW_RM 1
+        [section .rodata]
+%%p     db %1, 0
+        __?SECT?__
+        mov     esi, %%p
+        xor     eax, eax
+        call    fs_remove
+%endmacro
+
+; ST_FSW_CREATE "путь" — создать файл; FILE_ID в EAX
+%macro ST_FSW_CREATE 1
+        [section .rodata]
+%%p     db %1, 0
+        __?SECT?__
+        mov     esi, %%p
+        xor     eax, eax
+        call    fs_create
+%endmacro
+
+; ST_FSW_NAME_CHECK "путь", "имя", "короткое" — создать, сверить имена,
+; закрыть; ZF = 1 — всё совпало
+%macro ST_FSW_NAME_CHECK 3
+        ST_FSW_CREATE %1
+        jc      %%bad
+        mov     ebx, eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     eax, ebx
+        call    fs_close
+        ST_STR_EQ [st_fs_stat + fs_stat.name], %2
+        jne     %%done
+        ST_STR_EQ [st_fs_stat + fs_stat.short], %3
+        jmp     %%done
+%%bad:
+        or      esp, esp
+%%done:
+%endmacro
+
+selftest_fsw:
+        KPRINTF `Self-test: FAT16 writing\n`
+        mov     byte [fsck_verbose], 0
+        mov     byte [fsck_fix], 0
+        call    st_fsw_cleanup          ; остатки прерванного прогона
+        call    kheap_check
+        mov     eax, [heap_stat_used_bytes]
+        mov     [st_fs_heap0], eax
+        call    fs_free_clusters
+        mov     [st_fsw_free0], eax
+        mov     ecx, ST_FSW_CHUNK
+        call    kmalloc
+        mov     [st_fs_buf], eax
+
+        call    fs_check
+        jc      .initial_bad
+        cmp     dword [fsck_lost], 0
+.initial_bad:
+        ST_CHECK "fs_check: the volume is clean before the tests"
+
+        ; --- fs_check ловит порчу: HELLO.TXT -> кластер readme.md ---
+        ST_FS_OPEN "/HELLO.TXT", 0
+        mov     ebx, eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     eax, [st_fs_stat + fs_stat.first_cluster]
+        mov     [st_fsw_c1], eax
+        mov     eax, ebx
+        call    fs_close
+        ST_FS_OPEN "/docs/readme.md", 0
+        mov     ebx, eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     edx, [st_fs_stat + fs_stat.first_cluster]
+        mov     eax, ebx
+        call    fs_close
+        mov     esi, [st_fsw_c1]
+        mov     edi, [fs_fat]
+        mov     cx, [edi + esi * 2]     ; было: конец цепочки
+        mov     [edi + esi * 2], dx     ; только в памяти, без fat_set
+        call    fs_check
+        setc    al
+        mov     [edi + esi * 2], cx     ; вернуть
+        cmp     al, 1
+        ST_CHECK "fs_check detects a cross-link and a wrong chain length"
+
+        ; --- Потерянный кластер: занят в FAT, ничей ---
+        call    fat_alloc
+        call    fat_flush
+        call    fs_check
+        cmp     dword [fsck_lost], 1
+        ST_CHECK "fs_check counts a lost cluster"
+        mov     byte [fsck_fix], 1
+        call    fs_check
+        mov     byte [fsck_fix], 0
+        call    fs_check
+        jc      .fix_bad
+        cmp     dword [fsck_lost], 0
+.fix_bad:
+        ST_CHECK "fs_check fix frees it"
+
+        ; --- Создание файла ---
+        ST_FSW_CREATE "/T13FILE.TXT"
+        mov     [st_fs_id], eax
+        jc      .create_bad
+        mov     edi, st_fs_stat
+        call    fs_info
+        cmp     dword [st_fs_stat + fs_stat.size], 0
+        jne     .create_bad
+        cmp     dword [st_fs_stat + fs_stat.first_cluster], 0
+        jne     .create_bad
+        ST_STR_EQ [st_fs_stat + fs_stat.name], "T13FILE.TXT"
+.create_bad:
+        ST_CHECK "fs_create: empty file without clusters, 8.3 name"
+        mov     ax, [st_fs_stat + fs_stat.cdate]
+        xor     edx, edx
+        call    fs_date_decode
+        cmp     ecx, 2024
+        setae   al
+        cmp     al, 1
+        ST_CHECK "creation date comes from the RTC"
+        ST_FSW_CREATE "/t13file.txt"
+        cmp     eax, FS_E_EXISTS
+        ST_CHECK "creating it again (any case): FS_E_EXISTS"
+
+        ; --- Запись и чтение ---
+        mov     eax, [st_fs_id]
+        mov     esi, st_fsw_digits
+        mov     ecx, 10
+        call    fs_write
+        jc      .w_bad
+        cmp     eax, 10
+.w_bad:
+        ST_CHECK "fs_write returns the number of bytes written"
+        mov     eax, [st_fs_id]
+        xor     edx, edx
+        call    fs_seek
+        mov     edi, [st_fs_buf]
+        mov     ecx, 100
+        call    fs_read
+        mov     esi, st_fsw_digits
+        mov     ecx, 10
+        call    st_fs_compare
+        ST_CHECK "the same handle reads it back"
+        mov     eax, [st_fs_id]
+        call    fs_close
+        ST_FS_OPEN "/T13FILE.TXT", 0
+        mov     [st_fs_id], eax
+        mov     edi, [st_fs_buf]
+        mov     ecx, 100
+        call    fs_read
+        mov     esi, st_fsw_digits
+        mov     ecx, 10
+        call    st_fs_compare
+        ST_CHECK "after close and reopen: size and data are on disk"
+        mov     eax, [st_fs_id]
+        call    fs_close
+
+        ; --- Большой файл в подкаталоге: ядро кусками по 777 байт ---
+        ST_FS_OPEN "/T13", 0            ; (его ещё нет)
+        cmp     eax, FS_E_NOTFOUND
+        jne     .mkdir_bad
+        mov     esi, st_fsw_dir
+        xor     eax, eax
+        call    fs_mkdir
+        jc      .mkdir_bad
+        ST_FS_OPEN "/T13", 0
+        jc      .mkdir_bad
+        mov     ebx, eax
+        call    fs_dir_count
+        push    ecx
+        mov     edi, st_fs_stat
+        mov     eax, ebx
+        call    fs_dir_info             ; позиция 0
+        mov     eax, ebx
+        call    fs_close
+        pop     ecx
+        cmp     ecx, 1
+        jne     .mkdir_bad
+        ST_STR_EQ [st_fs_stat + fs_stat.name], ".."
+        jne     .mkdir_bad
+        cmp     dword [st_fs_stat + fs_stat.first_cluster], 0 ; родитель — корень
+.mkdir_bad:
+        ST_CHECK "fs_mkdir: new directory holds only .. pointing to its parent"
+        mov     esi, st_fsw_dir
+        xor     eax, eax
+        call    fs_mkdir
+        cmp     eax, FS_E_EXISTS
+        ST_CHECK "fs_mkdir again: FS_E_EXISTS"
+
+        ST_FSW_CREATE "/T13/big.bin"
+        mov     [st_fs_id], eax
+        mov     esi, KERNEL_LOAD_ADDR
+        mov     edx, image_end - KERNEL_LOAD_ADDR
+.big:
+        mov     ecx, 777
+        cmp     ecx, edx
+        jbe     .big_write
+        mov     ecx, edx
+.big_write:
+        mov     eax, [st_fs_id]
+        call    fs_write
+        jc      .big_done
+        add     esi, eax
+        sub     edx, eax
+        jnz     .big
+.big_done:
+        mov     eax, [st_fs_id]
+        call    fs_close
+        ST_FS_OPEN "/T13/big.bin", 0
+        mov     [st_fs_id], eax
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FSW_CHUNK
+        call    fs_read
+        mov     esi, KERNEL_LOAD_ADDR
+        mov     ecx, image_end - KERNEL_LOAD_ADDR
+        call    st_fs_compare
+        ST_CHECK "multi-cluster file written in 777-byte pieces reads back"
+        call    fs_check
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "fs_check: chain length matches the new size"
+
+        ; --- Перезапись середины: размер не меняется ---
+        mov     eax, [st_fs_id]
+        mov     edx, ST_FSW_PATCH_AT
+        call    fs_seek
+        mov     edi, [st_fs_buf]        ; образец 0xA5
+        mov     al, 0xA5
+        mov     ecx, ST_FSW_PATCH_LEN
+        rep     stosb
+        mov     eax, [st_fs_id]
+        mov     esi, [st_fs_buf]
+        mov     ecx, ST_FSW_PATCH_LEN
+        call    fs_write
+        mov     eax, [st_fs_id]
+        xor     edx, edx
+        call    fs_seek
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FSW_CHUNK
+        call    fs_read
+        cmp     eax, image_end - KERNEL_LOAD_ADDR
+        jne     .patch_bad
+        mov     esi, KERNEL_LOAD_ADDR   ; до заплатки — ядро
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FSW_PATCH_AT
+        repe    cmpsb
+        jne     .patch_bad
+        mov     al, 0xA5                ; заплатка
+        mov     ecx, ST_FSW_PATCH_LEN
+        repe    scasb
+        jne     .patch_bad
+        add     esi, ST_FSW_PATCH_LEN   ; после — снова ядро
+        mov     ecx, image_end - KERNEL_LOAD_ADDR - ST_FSW_PATCH_AT - ST_FSW_PATCH_LEN
+        repe    cmpsb
+.patch_bad:
+        ST_CHECK "overwriting the middle changes only those bytes"
+
+        ; --- Усечение ---
+        call    fs_free_clusters
+        mov     ebx, eax
+        mov     eax, [st_fs_id]
+        mov     edx, ST_FSW_TRUNC
+        call    fs_seek
+        call    fs_truncate
+        mov     edi, st_fs_stat
+        call    fs_info
+        cmp     dword [st_fs_stat + fs_stat.size], ST_FSW_TRUNC
+        jne     .trunc_bad
+        call    fs_free_clusters        ; освободилось столько кластеров
+        sub     eax, ebx
+        mov     ecx, eax
+        mov     eax, image_end - KERNEL_LOAD_ADDR + 2047
+        shr     eax, 11
+        sub     eax, (ST_FSW_TRUNC + 2047) >> 11
+        cmp     ecx, eax
+.trunc_bad:
+        ST_CHECK "fs_truncate: new size, clusters past it are freed"
+        call    fs_check
+        jc      .trunc_check_bad
+        cmp     dword [fsck_lost], 0
+.trunc_check_bad:
+        ST_CHECK "fs_check after truncation: clean, nothing lost"
+        mov     eax, [st_fs_id]
+        call    fs_close
+
+        ; --- Диск полон: писать, пока пишется ---
+        ST_FSW_CREATE "/T13/fill.bin"
+        mov     [st_fs_id], eax
+        xor     ebx, ebx                ; записано
+.fill:
+        mov     eax, [st_fs_id]
+        mov     esi, [st_fs_buf]
+        mov     ecx, ST_FSW_CHUNK
+        call    fs_write
+        jc      .filled
+        add     ebx, eax
+        cmp     eax, ST_FSW_CHUNK
+        je      .fill
+        mov     eax, [st_fs_id]         ; короткая запись — следующая
+        mov     ecx, 1                  ; должна сказать «диск полон»
+        call    fs_write
+.filled:
+        cmp     eax, FS_E_DISKFULL
+        jne     .full_bad
+        call    fs_free_clusters
+        test    eax, eax
+.full_bad:
+        ST_CHECK "disk full: short write, then FS_E_DISKFULL, 0 clusters free"
+        mov     edi, st_fs_stat
+        mov     eax, [st_fs_id]
+        call    fs_info
+        cmp     [st_fs_stat + fs_stat.size], ebx
+        ST_CHECK "file size = bytes actually written"
+        mov     esi, st_fsw_mkdir_full
+        xor     eax, eax
+        call    fs_mkdir
+        cmp     eax, FS_E_DISKFULL
+        ST_CHECK "fs_mkdir on a full disk: FS_E_DISKFULL"
+        mov     eax, [st_fs_id]
+        call    fs_close
+        call    fs_check
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "fs_check on a full disk: consistent"
+        ; Удалить сразу: свободные кластеры теперь заполнены данными,
+        ; и каталог, который вырастет дальше, обязан обнулять новый
+        ; кластер — иначе мусор станет «записями»
+        ST_FSW_RM "/T13/fill.bin"
+
+        ; --- Имена ---
+        ST_FSW_NAME_CHECK "/T13/A new long name.txt", "A new long name.txt", "ANEWLO~1.TXT"
+        ST_CHECK "long name gets the short name ANEWLO~1.TXT"
+        ST_FSW_NAME_CHECK "/T13/A new long name 2.txt", "A new long name 2.txt", "ANEWLO~2.TXT"
+        ST_CHECK "the next one with the same start gets ~2"
+        ST_FSW_NAME_CHECK "/T13/lower.md", "lower.md", "LOWER.MD"
+        ST_CHECK "lowercase 8.3 name: short name + NT flags, no long name"
+        ST_FSW_NAME_CHECK "/T13/MiXed.Txt", "MiXed.Txt", "MIXED~1.TXT"
+        ST_CHECK "mixed case needs a long name"
+        ST_FSW_NAME_CHECK "/T13/.profile", ".profile", "PROFIL~1"
+        ST_CHECK "name starting with a dot: long name, short PROFIL~1"
+        xor     ebx, ebx
+.badname:
+        mov     esi, [st_fsw_badnames + ebx * 4]
+        test    esi, esi
+        jz      .badnames_ok
+        xor     eax, eax
+        call    fs_create
+        jnc     .badnames_bad
+        cmp     eax, FS_E_BADNAME
+        jne     .badnames_bad
+        inc     ebx
+        jmp     .badname
+.badnames_ok:
+        cmp     eax, eax
+        jmp     .badnames_done
+.badnames_bad:
+        or      esp, esp
+.badnames_done:
+        ST_CHECK "invalid names are refused (: ? * trailing dot, too long)"
+
+        ; --- Каталог растёт: 25 файлов с длинными именами в /T13/sub ---
+        mov     esi, st_fsw_sub
+        xor     eax, eax
+        call    fs_mkdir
+        ST_FS_OPEN "/T13/sub", 0
+        mov     [st_fs_docs], eax       ; открытый каталог должен видеть
+        xor     ebx, ebx                ; новые файлы
+.many:
+        call    st_fsw_many_name        ; EBX -> «/T13/sub/entry number N»
+        xor     eax, eax
+        call    fs_create
+        jc      .many_bad
+        call    fs_close
+        inc     ebx
+        cmp     ebx, ST_FSW_DIRFILES
+        jb      .many
+        mov     eax, [st_fs_docs]
+        call    fs_dir_count
+        cmp     ecx, ST_FSW_DIRFILES + 1
+        jmp     .many_done
+.many_bad:
+        or      esp, esp
+.many_done:
+        ST_CHECK "directory grows past one cluster; open handle sees all files"
+        call    fs_check
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "fs_check: grown directory is consistent"
+
+        ; --- Удаление ---
+        mov     eax, [st_fs_docs]       ; открытый каталог — FS_E_BUSY
+        call    fs_close                ; раньше, чем «не пуст»; закрыть
+        mov     esi, st_fsw_sub
+        xor     eax, eax
+        call    fs_remove
+        cmp     eax, FS_E_NOTEMPTY
+        ST_CHECK "removing a non-empty directory: FS_E_NOTEMPTY"
+        ST_FS_OPEN "/T13/sub", 0        ; и снова открыть: он должен
+        mov     [st_fs_docs], eax       ; увидеть удаление файлов
+        xor     ebx, ebx
+        call    st_fsw_many_name
+        xor     eax, eax
+        call    fs_open                 ; держим файл открытым
+        mov     edi, eax
+        xor     eax, eax
+        call    fs_remove
+        cmp     eax, FS_E_BUSY
+        pushfd
+        mov     eax, edi
+        call    fs_close
+        popfd
+        ST_CHECK "removing an open file: FS_E_BUSY"
+        xor     ebx, ebx
+        xor     edx, edx                ; ошибок
+.unmany:
+        call    st_fsw_many_name
+        xor     eax, eax
+        call    fs_remove
+        adc     edx, 0
+        inc     ebx
+        cmp     ebx, ST_FSW_DIRFILES
+        jb      .unmany
+        mov     eax, [st_fs_docs]
+        call    fs_dir_count
+        test    edx, edx
+        jnz     .unmany_bad
+        cmp     ecx, 1                  ; осталось «..»
+.unmany_bad:
+        ST_CHECK "all files removed; the open directory sees it"
+        ; Сырые записи: живы только «.» и «..» — записи длинных имён
+        ; удалены вместе с короткими
+        mov     eax, [st_fs_docs]
+        call    fs_get
+        xor     ecx, ecx                ; номер записи
+        xor     edx, edx                ; живых
+.raw:
+        mov     eax, ecx
+        call    fs_raw
+        jc      .raw_done
+        mov     al, [esi]
+        cmp     al, DIR_END_MARK
+        je      .raw_done
+        cmp     al, DIR_DELETED_MARK
+        je      .raw_next
+        inc     edx
+.raw_next:
+        inc     ecx
+        jmp     .raw
+.raw_done:
+        cmp     edx, 2
+        ST_CHECK "no live entries left except . and .. (long names removed too)"
+        mov     esi, st_fsw_sub
+        xor     eax, eax
+        call    fs_remove
+        cmp     eax, FS_E_BUSY          ; он же открыт у нас
+        ST_CHECK "removing an open directory: FS_E_BUSY"
+        mov     eax, [st_fs_docs]
+        call    fs_close
+        mov     esi, st_fsw_sub
+        xor     eax, eax
+        call    fs_remove
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "empty closed directory is removed"
+        ST_FS_OPEN "/T13/..", 0         ; «..» удалять нельзя
+        call    fs_close
+        mov     esi, st_fsw_dotdot
+        xor     eax, eax
+        call    fs_remove
+        cmp     eax, FS_E_DENIED
+        ST_CHECK "removing .. is denied"
+
+        ; --- Два дескриптора одного файла ---
+        ST_FS_OPEN "/T13FILE.TXT", 0
+        mov     [st_fs_id], eax
+        ST_FS_OPEN "/T13FILE.TXT", 0
+        mov     ebx, eax
+        mov     edi, [st_fs_buf]        ; второй прочитал — сектор в его
+        mov     ecx, 100                ; буфере
+        call    fs_read
+        mov     eax, [st_fs_id]
+        mov     edx, 10
+        call    fs_seek
+        mov     esi, st_fsw_digits
+        mov     ecx, 10
+        call    fs_write                ; первый дописал
+        mov     eax, ebx
+        mov     edi, st_fs_stat
+        call    fs_info
+        cmp     dword [st_fs_stat + fs_stat.size], 20
+        jne     .two_bad
+        mov     eax, ebx
+        xor     edx, edx
+        call    fs_seek
+        mov     edi, [st_fs_buf]
+        mov     ecx, 100
+        call    fs_read
+        cmp     eax, 20
+        jne     .two_bad
+        mov     esi, st_fsw_digits
+        mov     edi, [st_fs_buf]
+        add     edi, 10
+        mov     ecx, 10
+        repe    cmpsb
+.two_bad:
+        ST_CHECK "second handle sees the new size and the new data"
+        mov     eax, ebx
+        call    fs_close
+        mov     eax, [st_fs_id]
+        call    fs_close
+
+        ; --- Уборка: всё удалить, том как был ---
+        call    st_fsw_cleanup
+        call    fs_free_clusters
+        cmp     eax, [st_fsw_free0]
+        ST_CHECK "after removing everything free space is as before"
+        call    fs_check
+        jc      .final_bad
+        cmp     dword [fsck_lost], 0
+.final_bad:
+        ST_CHECK "fs_check: clean at the end (both FAT copies on disk match)"
+        mov     eax, [st_fs_buf]
+        call    kfree
+        call    kheap_check
+        mov     eax, [st_fs_heap0]
+        cmp     eax, [heap_stat_used_bytes]
+        ST_CHECK "no heap memory leaked by writing"
+        ret
+
+; st_fsw_cleanup: удалить всё, что создают тесты записи
+st_fsw_cleanup:
+        pushad
+        xor     ebx, ebx
+.many:
+        call    st_fsw_many_name
+        xor     eax, eax
+        call    fs_remove
+        inc     ebx
+        cmp     ebx, ST_FSW_DIRFILES
+        jb      .many
+        ST_FSW_RM "/T13/sub"
+        ST_FSW_RM "/T13/big.bin"
+        ST_FSW_RM "/T13/fill.bin"
+        ST_FSW_RM "/T13/A new long name.txt"
+        ST_FSW_RM "/T13/A new long name 2.txt"
+        ST_FSW_RM "/T13/lower.md"
+        ST_FSW_RM "/T13/MiXed.Txt"
+        ST_FSW_RM "/T13/.profile"
+        ST_FSW_RM "/T13"
+        ST_FSW_RM "/T13FILE.TXT"
+        ST_FSW_RM "/FULLDIR"
+        popad
+        ret
+
+; st_fsw_many_name: EBX = номер -> ESI -> «/T13/sub/entry number N»
+st_fsw_many_name:
+        push    eax
+        push    edi
+        mov     edi, st_fsw_name_buf
+        mov     esi, st_fsw_many_prefix
+.copy:
+        lodsb
+        stosb
+        test    al, al
+        jnz     .copy
+        dec     edi
+        mov     eax, ebx                ; номер: две цифры
+        aam                             ; AH = десятки, AL = единицы
+        add     ax, '00'
+        xchg    al, ah
+        stosw
+        mov     byte [edi], 0
+        mov     esi, st_fsw_name_buf
+        pop     edi
+        pop     eax
+        ret
+
 ; st_fs_compare: EAX = прочитано (CF от fs_read), EDI -> прочитанное,
 ; ESI -> ожидаемое, ECX = его длина. ZF = 1 — совпало и длина та же
 st_fs_compare:
@@ -2380,6 +2970,23 @@ st_end_txt_end:
 st_many_100     db 'file 100', 10           ; как в Makefile: printf 'file %s\n'
 st_many_100_end:
 st_name_deep    db 'deep', 0
+st_fsw_digits   db '0123456789'
+st_fsw_dir      db '/T13', 0
+st_fsw_sub      db '/T13/sub', 0
+st_fsw_dotdot   db '/T13/..', 0
+st_fsw_mkdir_full db '/FULLDIR', 0
+st_fsw_many_prefix db '/T13/sub/entry number ', 0
+st_fsw_bad1     db '/T13/a:b', 0
+st_fsw_bad2     db '/T13/what?', 0
+st_fsw_bad3     db '/T13/star*', 0
+st_fsw_bad4     db '/T13/dot.', 0
+st_fsw_bad5     db '/T13/', 0
+st_fsw_bad6     db '/T13/', 'x' * 0
+                times 256 db 'x'
+                db 0
+        align   4
+st_fsw_badnames dd st_fsw_bad1, st_fsw_bad2, st_fsw_bad3, st_fsw_bad4
+                dd st_fsw_bad5, st_fsw_bad6, 0
 st_longname_q   db 'A long file name.txt', 0
         align   4
 st_fs_root_names dd st_n_hello, st_n_docs, st_n_many, st_n_loader, st_n_kernel, 0
@@ -2411,6 +3018,9 @@ st_fs_docs      resd 1
 st_fs_handles0  resd 1
 st_fs_heap0     resd 1
 st_fs_stat      resb fs_stat_size
+st_fsw_free0    resd 1
+st_fsw_c1       resd 1
+st_fsw_name_buf resb 64
 st_pmm_bad      resd 1
 st_pmm_sum      resd 1
 st_saved_locks  resb 1

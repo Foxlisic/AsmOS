@@ -1,11 +1,11 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 07: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
-#          (консоль, прерывания, таймер 8254, клавиатура, монитор ядра)
+#  Шаг 14: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#          + программы кольца 3 (user/*.asm), встроенные в ядро
 #
 #  Используются только стандартные инструменты:
 #    nasm, dd, sfdisk (util-linux), mkfs.fat (dosfstools),
-#    mcopy/mdir/mshowfat (mtools), qemu-system-i386, cmp
+#    mcopy/mdir/mshowfat (mtools), fsck.fat (dosfstools), qemu-system-i386, cmp
 #
 #  Цели:
 #    make            — собрать образ диска и скопировать на него файлы
@@ -40,7 +40,10 @@ NASMFLAGS := -f bin -w+all -w-unknown-warning -I include/ -I boot/ -I ./
 QEMU      := qemu-system-i386
 # QEMU не эмулирует 80386, самая старая доступная модель — 486.
 # Соответствие 386 гарантирует директива CPU 386 в исходниках.
-QEMUFLAGS := -cpu 486 -m 16M -boot c
+# -rtc base=localtime: в часах CMOS — местное время, как на PC с DOS и
+# Windows (по умолчанию QEMU ставит UTC, и даты файлов, созданных ядром,
+# разошлись бы с датами файлов, скопированных mtools)
+QEMUFLAGS := -cpu 486 -m 16M -boot c -rtc base=localtime
 
 # Звук системного динамика. По умолчанию QEMU его не выводит: динамику
 # нужен звуковой драйвер хоста. AUDIO=1 подключает PulseAudio (в Ubuntu
@@ -111,7 +114,7 @@ SECT_PER_CLUS := 4
 FATVOL    = $(DISK_IMG)@@$$(( $(PART_START) * $(SECTOR) ))
 
 # ============================================================================
-.PHONY: all run run-debug run-chs check test frag ls fat schema info dump clean
+.PHONY: all run run-debug run-chs check test fsck frag ls fat schema info dump clean
 
 all: $(FILES)
 
@@ -135,7 +138,22 @@ $(VBR_BIN): boot/vbr.asm $(COMMON_INC) | $(BUILD)
 $(LDR_BIN): boot/loader.asm $(LOADER_INC) $(COMMON_INC) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(LOADERFLAGS) $< -o $@
 
-$(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) | $(BUILD)
+# --- Программы кольца 3 (шаг 14) ---------------------------------------------
+# Каждая user/<имя>.asm — отдельная программа, плоский образ с ORG
+# USER_BASE. Пока своего формата исполняемых файлов нет (шаг 15), они
+# встраиваются в ядро (incbin в kernel/progs.inc.asm) и запускаются по
+# имени: run hello. user/*.inc.asm — общие подпрограммы, не программы.
+USER_SRC  := $(filter-out %.inc.asm,$(wildcard user/*.asm))
+USER_BIN  := $(patsubst user/%.asm,$(BUILD)/user/%.bin,$(USER_SRC))
+USER_INC  := $(wildcard user/*.inc.asm)
+
+$(BUILD)/user:
+	mkdir -p $@
+
+$(BUILD)/user/%.bin: user/%.asm $(USER_INC) include/syscall.inc.asm | $(BUILD)/user
+	$(NASM) -f bin -w+all -I include/ -I user/ $< -o $@
+
+$(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(KERNELFLAGS) $< -o $@
 
 # --- Образ раздела FAT16 -----------------------------------------------------
@@ -273,6 +291,8 @@ test: $(DISK_IMG)
 	cat $(TEST_LOG); echo; \
 	if [ $$status -eq 1 ]; then echo "SELFTEST PASSED"; \
 	else echo "SELFTEST FAILED (QEMU exit code $$status)"; exit 1; fi
+	@# Самопроверка пишет на диск — независимая проверка тома после неё
+	$(MAKE) --no-print-directory fsck
 
 # --- Проверка фрагментации ---------------------------------------------------
 # mtools занимает первые свободные кластеры. Удаляем файлы и чередуем
@@ -305,7 +325,7 @@ SCHEMA_AWK    := tools/schema/schema.awk
 SCHEMA_VIEWER := tools/schema/viewer.html
 SCHEMA_LABELS := $(BUILD)/labels.txt
 SCHEMA_DATA   := $(BUILD)/schema_data.js
-ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm)
+ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm)
 
 schema: $(SCHEMA_HTML)
 
@@ -316,6 +336,18 @@ $(SCHEMA_HTML): $(SCHEMA_SRC) $(SCHEMA_AWK) $(SCHEMA_VIEWER) $(ALL_ASM) | $(BUIL
 	    '/\/\*SCHEMA_DATA\*\// { while ((getline l < data) > 0) print l; next } { print }' \
 	    $(SCHEMA_VIEWER) > $@
 	@echo "Схема готова: $@"
+
+# --- Проверка тома чужим инструментом --------------------------------------
+# fsck.fat (dosfstools) проверяет раздел, вырезанный из образа: всё, что
+# записала AsmOS (монитором или самопроверкой), должно быть корректной
+# FAT16 и для других систем. -n — только проверка, ничего не исправлять.
+FSCK_IMG := $(BUILD)/fsck_part.img
+
+fsck: $(FILES)
+	dd if=$(DISK_IMG) of=$(FSCK_IMG) bs=$(SECTOR) skip=$(PART_START) \
+	   count=$(PART_SECTORS) status=none
+	fsck.fat -n $(FSCK_IMG)
+	rm -f $(FSCK_IMG)
 
 # --- Диагностика -------------------------------------------------------------
 ls: $(FILES)

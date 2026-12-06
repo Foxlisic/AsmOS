@@ -88,6 +88,16 @@ isr_common:
         mov     ebx, esp                ; EBX -> кадр
         call    int_dispatch
 
+        ; Возврат в программу (кольцо 3)? Тогда это точка вытеснения:
+        ; истёк квант или процесс убит — разбирается sched_user_return
+        mov     ebx, esp
+        test    byte [ebx + int_frame.cs], 3
+        jz      isr_return
+        call    sched_user_return
+
+        ; Сюда же приходит новый процесс: первый sched_switch на него
+        ; «возвращается» в proc_first_run, а та — сюда, к IRETD в кольцо 3
+isr_return:
         popad                           ; регистры — из кадра: обработчик
         pop     gs                      ; мог их изменить
         pop     fs
@@ -183,6 +193,13 @@ idt_init:
 ;  прерывания, а не диспетчера.
 ; ============================================================================
 int_panic:
+        ; Исключение в программе (кольцо 3) — не паника: виновата программа,
+        ; а не ядро. Её завершают, система работает дальше
+        test    byte [ebx + int_frame.cs], 3
+        jz      .kernel
+        cmp     dword [ebx + int_frame.vector], EXC_COUNT
+        jb      proc_fault
+.kernel:
         call    panic_begin
         mov     eax, [ebx + int_frame.vector]
         cmp     eax, EXC_COUNT

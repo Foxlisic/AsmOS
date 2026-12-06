@@ -10,6 +10,15 @@
 ;    walk [путь]      ходить по каталогу клавишами: стрелки — шаг,
 ;                     Home/End — края, Enter — открыть, Backspace —
 ;                     наверх, Esc — выход
+;    date             дата и время часов RTC
+;    write <путь> <текст>   записать строку в файл (создать или заменить)
+;    append <путь> <текст>  дописать строку в конец файла
+;    mkdir <путь>     создать каталог
+;    rm <путь>        удалить файл или пустой каталог
+;    cp <откуда> <куда>     скопировать файл
+;    fsck [fix]       проверить том; fix — освободить потерянные кластеры
+;  Путь в командах с двумя аргументами можно взять в кавычки:
+;  cp "A long file name.txt" copy.txt
 ;  Относительные пути считаются от текущего каталога монитора.
 ; ============================================================================
 
@@ -564,7 +573,309 @@ cmd_walk:
 .done:
         ret
 
+; ----------------------------------------------------------------------------
+;  Разбор аргументов: fscmd_token — слово или "строка в кавычках"
+;  Вход: ESI -> аргументы, EDI -> буфер (FS_PATH_MAX)
+;  Выход: ESI -> за словом и пробелами; CF = 1 — слова нет
+; ----------------------------------------------------------------------------
+fscmd_token:
+        push    eax
+        push    ecx
+        push    edi
+        call    skip_spaces
+        xor     ecx, ecx
+        mov     ah, ' '                 ; конец слова
+        cmp     byte [esi], '"'
+        jne     .copy
+        mov     ah, '"'
+        inc     esi
+.copy:
+        mov     al, [esi]
+        test    al, al
+        jz      .end
+        cmp     al, ah
+        je      .close
+        cmp     ecx, FS_PATH_MAX - 1
+        jae     .skip
+        stosb
+        inc     ecx
+.skip:
+        inc     esi
+        jmp     .copy
+.close:
+        inc     esi                     ; закрывающая кавычка или пробел
+.end:
+        mov     byte [edi], 0
+        call    skip_spaces
+        pop     edi
+        test    ecx, ecx
+        jz      .empty
+        pop     ecx
+        pop     eax
+        clc
+        ret
+.empty:
+        pop     ecx
+        pop     eax
+        stc
+        ret
+
+; ----------------------------------------------------------------------------
+;  date
+; ----------------------------------------------------------------------------
+cmd_date:
+        call    rtc_read
+        movzx   eax, byte [rtc_now_month]
+        movzx   edx, byte [rtc_now_day]
+        movzx   ebx, byte [rtc_now_hour]
+        movzx   esi, byte [rtc_now_minute]
+        movzx   edi, byte [rtc_now_second]
+        KPRINTF `  %04u-%02u-%02u %02u:%02u:%02u (CMOS RTC)\n`, \
+                dword [rtc_now_year], eax, edx, ebx, esi, edi
+        ret
+
+; ----------------------------------------------------------------------------
+;  write <путь> <текст>, append <путь> <текст>
+;  write заменяет содержимое (fs_truncate с позиции 0), append дописывает
+;  (fs_seek в конец). Файла нет — создаётся. К тексту добавляется \n.
+; ----------------------------------------------------------------------------
+cmd_write:
+        mov     byte [fscmd_append], 0
+        jmp     fscmd_write_common
+cmd_append:
+        mov     byte [fscmd_append], 1
+fscmd_write_common:
+        mov     edi, fscmd_path
+        call    fscmd_token
+        jc      .usage
+        mov     [fscmd_text], esi       ; остаток строки — текст
+        ; Открыть, а если нет — создать
+        mov     esi, fscmd_path
+        mov     eax, [mon_cwd]
+        call    fs_open
+        jnc     .opened
+        cmp     eax, FS_E_NOTFOUND
+        jne     .error
+        mov     esi, fscmd_path
+        mov     eax, [mon_cwd]
+        call    fs_create
+        jc      .error
+.opened:
+        mov     ebx, eax
+        mov     edi, fscmd_stat
+        call    fs_info
+        jc      .error_close
+        cmp     byte [fscmd_append], 0
+        je      .replace
+        mov     edx, [fscmd_stat + fs_stat.size]
+        mov     eax, ebx
+        call    fs_seek                 ; в конец
+        jc      .error_close
+        jmp     .write
+.replace:
+        mov     eax, ebx                ; позиция 0: обрезать всё
+        call    fs_truncate
+        jc      .error_close
+.write:
+        mov     esi, [fscmd_text]
+        call    kstrlen                 ; EAX = длина текста
+        mov     ecx, eax
+        mov     eax, ebx
+        call    fs_write
+        jc      .error_close
+        mov     edx, eax
+        mov     esi, str_newline
+        mov     ecx, 1
+        mov     eax, ebx
+        call    fs_write
+        jc      .error_close
+        inc     edx
+        mov     edi, fscmd_stat
+        mov     eax, ebx
+        call    fs_info
+        KPRINTF `  %u bytes written, file size %u\n`, edx, \
+                dword [fscmd_stat + fs_stat.size]
+        mov     eax, ebx
+        call    fs_close
+        ret
+.error_close:
+        call    fscmd_error
+        mov     eax, ebx
+        call    fs_close
+        ret
+.error:
+        call    fscmd_error
+        ret
+.usage:
+        KPRINTF `Usage: write|append <path> <text>\n`
+        ret
+
+; ----------------------------------------------------------------------------
+;  mkdir <путь>, rm <путь>
+; ----------------------------------------------------------------------------
+cmd_mkdir:
+        cmp     byte [esi], 0
+        je      .usage
+        mov     eax, [mon_cwd]
+        call    fs_mkdir
+        jc      .error
+        ret
+.error:
+        call    fscmd_error
+        ret
+.usage:
+        KPRINTF `Usage: mkdir <path>\n`
+        ret
+
+cmd_rm:
+        cmp     byte [esi], 0
+        je      .usage
+        mov     eax, [mon_cwd]
+        call    fs_remove
+        jc      .error
+        ret
+.error:
+        call    fscmd_error
+        ret
+.usage:
+        KPRINTF `Usage: rm <path>\n`
+        ret
+
+; ----------------------------------------------------------------------------
+;  cp <откуда> <куда> — копировать файл (куда уже есть — заменить)
+; ----------------------------------------------------------------------------
+CP_CHUNK        equ 8192
+
+cmd_cp:
+        mov     edi, fscmd_path
+        call    fscmd_token
+        jc      .usage
+        mov     edi, fscmd_path2
+        call    fscmd_token
+        jc      .usage
+        mov     esi, fscmd_path
+        mov     eax, [mon_cwd]
+        call    fs_open
+        jc      .error
+        mov     ebx, eax                ; EBX = откуда
+        mov     esi, fscmd_path2
+        mov     eax, [mon_cwd]
+        call    fs_open
+        jnc     .dst_open
+        cmp     eax, FS_E_NOTFOUND
+        jne     .error_src
+        mov     esi, fscmd_path2
+        mov     eax, [mon_cwd]
+        call    fs_create
+        jc      .error_src
+.dst_open:
+        mov     ebp, eax                ; EBP = куда
+        call    fs_truncate
+        jc      .error_both
+        mov     ecx, CP_CHUNK
+        call    kmalloc
+        jc      .nomem
+        mov     edi, eax                ; EDI = буфер
+        call    timer_get_us
+        mov     [fscmd_time], eax
+        xor     edx, edx                ; скопировано
+.chunk:
+        mov     eax, ebx
+        mov     ecx, CP_CHUNK
+        call    fs_read
+        jc      .error_buf
+        test    eax, eax
+        jz      .copied
+        mov     ecx, eax
+        mov     esi, edi
+        mov     eax, ebp
+        call    fs_write
+        jc      .error_buf
+        add     edx, eax
+        cmp     eax, ecx
+        je      .chunk
+        mov     eax, FS_E_DISKFULL      ; записалось не всё
+        jmp     .error_buf
+.copied:
+        call    timer_get_us
+        sub     eax, [fscmd_time]
+        mov     ecx, eax
+        shr     ecx, 10                 ; ~мс (делитель 1024 — достаточно)
+        KPRINTF `  %u bytes copied in about %u ms\n`, edx, ecx
+        mov     eax, edi
+        call    kfree
+        mov     eax, ebp
+        call    fs_close
+        mov     eax, ebx
+        call    fs_close
+        ret
+.error_buf:
+        call    fscmd_error
+        mov     eax, edi
+        call    kfree
+        jmp     .close_both
+.nomem:
+        mov     eax, FS_E_NOMEM
+.error_both:
+        call    fscmd_error
+.close_both:
+        mov     eax, ebp
+        call    fs_close
+        mov     eax, ebx
+        call    fs_close
+        ret
+.error_src:
+        call    fscmd_error
+        mov     eax, ebx
+        call    fs_close
+        ret
+.error:
+        call    fscmd_error
+        ret
+.usage:
+        KPRINTF `Usage: cp <from> <to>  (paths with spaces in "quotes")\n`
+        ret
+
+; ----------------------------------------------------------------------------
+;  fsck [fix]
+; ----------------------------------------------------------------------------
+cmd_fsck:
+        mov     byte [fsck_verbose], 1
+        mov     byte [fsck_fix], 0
+        cmp     dword [esi], 'fix'      ; «fix» и 0 — ровно 4 байта
+        jne     .run
+        mov     byte [fsck_fix], 1
+.run:
+        call    timer_get_us
+        mov     ebx, eax
+        call    fs_check
+        pushfd
+        call    timer_get_us
+        sub     eax, ebx
+        shr     eax, 10
+        KPRINTF `  %u files, %u directories, %u clusters in use, %u lost\n`, \
+                dword [fsck_files], dword [fsck_dirs], dword [fsck_used], \
+                dword [fsck_lost]
+        popfd
+        jc      .errors
+        KPRINTF `  no errors (about %u ms)\n`, eax
+        jmp     .lost
+.errors:
+        KPRINTF `  %u ERRORS\n`, dword [fsck_errors]
+.lost:
+        cmp     dword [fsck_lost], 0
+        je      .done
+        cmp     byte [fsck_fix], 0
+        jne     .fixed
+        KPRINTF `  lost clusters can be freed with: fsck fix\n`
+        ret
+.fixed:
+        KPRINTF `  lost clusters freed\n`
+.done:
+        ret
+
         section .rodata
+str_newline     db 10, 0
 str_dot         db '.', 0
 str_dotdot      db '..', 0
 str_root        db '/', 0
@@ -583,6 +894,11 @@ mon_cwd_path    resb MON_PATH_MAX
 fscmd_year      resd 1
 fscmd_month     resd 1
 fscmd_attr      resb 8
+fscmd_text      resd 1
+fscmd_time      resd 1
+fscmd_append    resb 1
+fscmd_path      resb FS_PATH_MAX
+fscmd_path2     resb FS_PATH_MAX
         alignb  4
 fscmd_stat      resb fs_stat_size
 
