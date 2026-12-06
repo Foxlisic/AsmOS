@@ -9,7 +9,9 @@
 ;      прерванного кода, исключения перехватываются, таймер тикает;
 ;    - таймер 8254: задержка timer_sleep;
 ;    - клавиатура: декодер скан-кодов (скан-коды подаются из теста) и
-;      настоящий обмен с клавиатурой через IRQ 1 (эхо, светодиоды).
+;      настоящий обмен с клавиатурой через IRQ 1 (эхо, светодиоды);
+;    - физическая память: выделение, освобождение, проверки ошибок,
+;      исчерпание всей памяти, совпадение всех способов поиска.
 ;
 ;  Результат сообщается двумя путями:
 ;    - на экран (и в отладочную консоль QEMU, если есть -DDEBUGCON);
@@ -71,6 +73,7 @@ selftest:
         call    selftest_interrupts
         call    selftest_timer
         call    selftest_keyboard
+        call    selftest_pmm
         KPRINTF `Total: %u passed, %u failed\n`, \
                 dword [selftest_passed], dword [selftest_failed]
         mov     eax, [selftest_failed]
@@ -263,6 +266,38 @@ selftest_timer:
         cmp     eax, eax                ; ZF = 1
 .sleep_bad:
         ST_CHECK "timer_sleep(50 ms) takes 5..6 ticks"
+
+        ; timer_get_us никогда не идёт назад (2000 чтений подряд —
+        ; среди них наверняка есть чтения на границе тика)
+        call    timer_get_us
+        mov     ebx, eax
+        mov     ecx, 2000
+.monotonic:
+        call    timer_get_us
+        mov     edx, eax
+        sub     edx, ebx                ; разность со знаком
+        js      .monotonic_bad
+        mov     ebx, eax
+        loop    .monotonic
+.monotonic_bad:
+        test    ecx, ecx                ; ECX = 0 — дошли до конца
+        ST_CHECK "timer_get_us never goes backwards"
+
+        ; timer_sleep(30) ждёт 3 тика, но первый может наступить сразу:
+        ; проходит от 2 до 3 тиков = 20000..30000 мкс
+        call    timer_get_us
+        mov     ebx, eax
+        mov     eax, 30
+        call    timer_sleep
+        call    timer_get_us
+        sub     eax, ebx
+        cmp     eax, 19000              ; запас на округление
+        jb      .us_bad
+        cmp     eax, 31000
+        ja      .us_bad
+        cmp     eax, eax
+.us_bad:
+        ST_CHECK "timer_get_us measures timer_sleep(30 ms)"
         ret
 
 ; ============================================================================
@@ -483,6 +518,254 @@ st_handler_skip2:
         add     dword [ebx + int_frame.eip], 2
         ret
 
+; ============================================================================
+;  Тесты менеджера физической памяти
+; ============================================================================
+ST_BENCH_ALLOCS     equ 500
+
+selftest_pmm:
+        KPRINTF `Self-test: physical memory\n`
+        mov     ebp, [pmm_free_count]   ; EBP = исходное число свободных
+
+        ; --- Устройство карты ---
+        mov     eax, [pmm_bitmap]
+        test    eax, PAGE_SIZE - 1
+        jnz     .layout_bad
+        cmp     eax, bss_end
+        jb      .layout_bad
+        mov     eax, [pmm_first_frame]
+        shl     eax, PAGE_SHIFT
+        cmp     eax, [pmm_bitmap_end]
+        jb      .layout_bad
+        cmp     ebp, 0
+        je      .layout_bad
+        cmp     eax, eax
+.layout_bad:
+        ST_CHECK "bitmap is page-aligned, after the kernel; memory is free"
+
+        ; --- Одна страница ---
+        call    pmm_alloc_page
+        mov     ebx, eax                ; EBX = A
+        jc      .one_bad
+        call    st_pmm_page_ok
+.one_bad:
+        ST_CHECK "pmm_alloc_page returns a valid page"
+        lea     eax, [ebp - 1]
+        cmp     eax, [pmm_free_count]
+        ST_CHECK "free count decreases"
+
+        call    pmm_alloc_page
+        mov     edi, eax                ; EDI = B
+        cmp     eax, ebx
+        jne     .differ
+        or      eax, eax                ; совпали: ZF = 0 (адрес не 0)
+        jmp     .differ_done
+.differ:
+        call    st_pmm_page_ok
+.differ_done:
+        ST_CHECK "second page differs from the first"
+
+        ; --- Проверки освобождения ---
+        mov     eax, edi
+        call    pmm_check_free
+        setnc   al
+        cmp     al, 1
+        ST_CHECK "allocated page may be freed"
+        lea     eax, [edi + 1]
+        call    st_pmm_rejected
+        ST_CHECK "unaligned address is rejected"
+        mov     eax, [pmm_total_frames]
+        shl     eax, PAGE_SHIFT
+        call    st_pmm_rejected
+        ST_CHECK "address beyond memory is rejected"
+        mov     eax, KERNEL_LOAD_ADDR
+        call    st_pmm_rejected
+        ST_CHECK "kernel page is rejected"
+        mov     eax, [pmm_bitmap]
+        call    st_pmm_rejected
+        ST_CHECK "bitmap page is rejected"
+
+        mov     eax, ebx
+        call    pmm_free_page           ; освободили A
+        call    pmm_check_free          ; повторно — нельзя
+        setc    al
+        cmp     al, 1
+        ST_CHECK "double free is detected"
+
+        call    pmm_alloc_page          ; подсказка вернулась к A
+        cmp     eax, ebx
+        ST_CHECK "freed page is reused first"
+        call    pmm_free_page
+        mov     eax, edi
+        call    pmm_free_page
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "free count is restored"
+        call    st_pmm_hint_ok
+        ST_CHECK "hint invariant holds"
+
+        ; --- Несколько страниц подряд ---
+        mov     ecx, 16
+        call    pmm_alloc_pages
+        jc      .run_bad
+        mov     ebx, eax
+        shr     eax, PAGE_SHIFT
+        mov     edx, ecx
+.run_frame:
+        call    pmm_frame_used
+        jnc     .run_bad
+        inc     eax
+        dec     edx
+        jnz     .run_frame
+        lea     eax, [ebp - 16]
+        cmp     eax, [pmm_free_count]
+        jmp     .run_done
+.run_bad:
+        or      esp, esp                ; ZF = 0
+.run_done:
+        ST_CHECK "pmm_alloc_pages(16) takes 16 consecutive pages"
+        mov     eax, ebx
+        mov     ecx, 16
+        call    pmm_free_pages
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "pmm_free_pages returns them"
+
+        xor     ecx, ecx
+        call    pmm_alloc_pages
+        setc    al
+        cmp     al, 1
+        ST_CHECK "pmm_alloc_pages(0) fails"
+        mov     ecx, [pmm_total_frames]
+        call    pmm_alloc_pages
+        setc    al
+        cmp     al, 1
+        ST_CHECK "pmm_alloc_pages(more than exists) fails"
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "failed allocation changes nothing"
+
+        ; --- Вся память: выделять, пока не кончится ---
+        xor     ebx, ebx                ; список страниц через первое слово
+        xor     ecx, ecx                ; сколько выделено
+        mov     dword [st_pmm_bad], 0
+.grab:
+        call    pmm_alloc_page
+        jc      .grabbed
+        call    st_pmm_page_ok
+        jz      .grab_ok
+        inc     dword [st_pmm_bad]
+.grab_ok:
+        mov     [eax], ebx
+        mov     ebx, eax
+        inc     ecx
+        jmp     .grab
+.grabbed:
+        cmp     ecx, ebp
+        ST_CHECK "all free pages can be allocated"
+        cmp     dword [st_pmm_bad], 0
+        ST_CHECK "no page outside free memory is ever returned"
+        cmp     dword [pmm_free_count], 0
+        ST_CHECK "free count is zero when memory is exhausted"
+.release:
+        test    ebx, ebx
+        jz      .released
+        mov     eax, ebx
+        mov     ebx, [eax]
+        call    pmm_free_page
+        jmp     .release
+.released:
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "all pages are returned"
+        call    st_pmm_hint_ok
+        ST_CHECK "hint invariant holds after freeing everything"
+
+        ; --- Все способы поиска из membench находят одно и то же ---
+        mov     ecx, [pmm_bitmap_dwords]
+        add     ecx, PAGE_SIZE / 4 - 1
+        shr     ecx, PAGE_SHIFT - 2
+        call    pmm_alloc_pages
+        mov     [bench_buffer], eax
+        mov     [bench_buffer_pages], ecx
+        mov     edi, eax
+        call    bench_save
+        mov     esi, bench_methods
+        mov     dword [st_pmm_bad], 0
+.method:
+        mov     ebx, [esi]
+        test    ebx, ebx
+        jz      .methods_done
+        push    esi
+        mov     esi, [bench_buffer]
+        call    bench_restore
+        pop     esi
+        mov     ecx, ST_BENCH_ALLOCS
+        call    bench_run
+        jc      .method_bad
+        cmp     esi, bench_methods
+        jne     .method_compare
+        mov     [st_pmm_sum], eax
+.method_compare:
+        cmp     eax, [st_pmm_sum]
+        je      .method_next
+.method_bad:
+        inc     dword [st_pmm_bad]
+.method_next:
+        add     esi, 8
+        jmp     .method
+.methods_done:
+        call    bench_cleanup
+        cmp     dword [st_pmm_bad], 0
+        ST_CHECK "all search methods return the same pages"
+        cmp     ebp, [pmm_free_count]
+        ST_CHECK "benchmark leaves memory as it was"
+        ret
+
+; st_pmm_page_ok: EAX = адрес. ZF = 1 — страница выровнена, лежит за
+; ядром и картой и внутри описанной памяти
+st_pmm_page_ok:
+        push    eax
+        test    eax, PAGE_SIZE - 1
+        jnz     .done
+        shr     eax, PAGE_SHIFT
+        cmp     eax, [pmm_first_frame]
+        jb      .bad
+        cmp     eax, [pmm_total_frames]
+        jae     .bad
+        cmp     eax, eax
+        jmp     .done
+.bad:
+        or      esp, esp
+.done:
+        pop     eax
+        ret
+
+; st_pmm_rejected: EAX = адрес. ZF = 1 — pmm_check_free его отверг
+st_pmm_rejected:
+        push    esi
+        call    pmm_check_free
+        setc    al
+        cmp     al, 1
+        pop     esi
+        ret
+
+; st_pmm_hint_ok: ZF = 1 — все слова карты до подсказки полные
+st_pmm_hint_ok:
+        pushad
+        mov     edi, [pmm_bitmap]
+        mov     ecx, [pmm_hint]
+        cmp     ecx, [pmm_bitmap_dwords]
+        ja      .bad
+        or      eax, -1
+        jecxz   .ok
+        repe    scasd
+        jne     .bad
+.ok:
+        cmp     eax, eax
+        popad
+        ret
+.bad:
+        or      esp, esp
+        popad
+        ret
+
 ; ----------------------------------------------------------------------------
 ;  selftest_result — засчитать проверку
 ;  Вход: ZF = 1 — успех, ESI -> описание
@@ -550,6 +833,8 @@ selftest_buf    resb SELFTEST_BUF_SIZE
 st_last_vector  resd 1
 st_last_error   resd 1
 st_fault_count  resd 1
+st_pmm_bad      resd 1
+st_pmm_sum      resd 1
 st_saved_locks  resb 1
 
         section .text

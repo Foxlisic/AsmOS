@@ -180,6 +180,201 @@ cmd_ints:
                 dword [spurious_irqs], dword [kbd_overflows]
         ret
 
+; ----------------------------------------------------------------------------
+;  mem — состояние физической памяти и карта занятости
+;  Строка из MEM_MAP_WIDTH символов: каждый — 1/64 всей памяти.
+;      #  всё занято     .  всё свободно     +  поровну не скажешь: смесь
+; ----------------------------------------------------------------------------
+MEM_MAP_WIDTH   equ 64
+
+cmd_mem:
+        mov     eax, [pmm_total_frames]
+        shl     eax, 2
+        mov     edx, [pmm_usable_frames]
+        shl     edx, 2
+        KPRINTF `  memory   : %u KB described, %u KB usable\n`, eax, edx
+        mov     eax, [pmm_free_count]
+        mov     edx, eax
+        shl     edx, 2
+        mov     ecx, [pmm_usable_frames]
+        sub     ecx, eax
+        KPRINTF `  pages    : %u free (%u KB), %u used\n`, eax, edx, ecx
+        mov     eax, [pmm_bitmap_dwords]
+        mov     edx, eax
+        shl     edx, 2
+        KPRINTF `  bitmap   : %p, %u bytes (%u dwords), search hint: dword %u\n`, \
+                dword [pmm_bitmap], edx, eax, dword [pmm_hint]
+        mov     eax, [pmm_first_frame]
+        shl     eax, PAGE_SHIFT
+        KPRINTF `  first allocatable page: %p\n`, eax
+
+        mov     eax, [pmm_total_frames]
+        shl     eax, PAGE_SHIFT - 10
+        KPRINTF `  map      : 0 KB .. %u KB\n  [`, eax
+        xor     ebx, ebx                ; номер символа
+.cell:
+        ; Кадры клетки: от total*i/64 до total*(i+1)/64
+        mov     eax, [pmm_total_frames]
+        mul     ebx
+        mov     ecx, MEM_MAP_WIDTH
+        div     ecx
+        mov     esi, eax                ; первый кадр
+        lea     eax, [ebx + 1]
+        mul     dword [pmm_total_frames]
+        div     ecx
+        mov     edi, eax                ; кадр за последним
+        xor     ecx, ecx                ; занятых
+        xor     edx, edx                ; свободных
+        mov     eax, esi
+        jmp     .test
+.frame:
+        call    pmm_frame_used
+        jc      .used
+        inc     edx
+        jmp     .counted
+.used:
+        inc     ecx
+.counted:
+        inc     eax
+.test:
+        cmp     eax, edi
+        jb      .frame
+        mov     al, '+'
+        test    ecx, ecx
+        jnz     .some_used
+        mov     al, '.'                 ; ни одного занятого
+        jmp     .put
+.some_used:
+        test    edx, edx
+        jnz     .put
+        mov     al, '#'                 ; ни одного свободного
+.put:
+        movzx   eax, al
+        KPRINTF `%c`, eax
+        inc     ebx
+        cmp     ebx, MEM_MAP_WIDTH
+        jb      .cell
+        KPRINTF `]\n  (# used, . free, + mixed; one cell = 1/64 of memory)\n`
+        ret
+
+; ----------------------------------------------------------------------------
+;  memtest — проверка всей свободной памяти
+;
+;  1. Выделить все свободные страницы. Они связываются в список через
+;     первое двойное слово каждой: там адрес следующей (0 — конец).
+;  2. Два прохода по остальным 1023 словам каждой страницы:
+;     записать в каждое слово его собственный адрес и проверить; затем
+;     инверсию адреса — и снова проверить. Адрес в качестве образца
+;     ловит не только «битые» биты, но и замкнутые или оборванные
+;     адресные линии: тогда два адреса попадают в одну ячейку и
+;     запись во вторую портит первую.
+;  3. Вернуть все страницы и сверить счётчик свободных.
+; ----------------------------------------------------------------------------
+MEMTEST_SHOW_ERRORS equ 8
+
+cmd_memtest:
+        mov     ebp, [pmm_free_count]
+        mov     eax, ebp
+        shl     eax, 2
+        KPRINTF `Testing %u free pages (%u KB)...\n`, ebp, eax
+        call    timer_get_us
+        mov     [memtest_start], eax
+
+        xor     ebx, ebx                ; голова списка
+        xor     ecx, ecx                ; страниц в списке
+.grab:
+        call    pmm_alloc_page
+        jc      .grabbed
+        mov     [eax], ebx              ; связать
+        mov     ebx, eax
+        inc     ecx
+        jmp     .grab
+.grabbed:
+        mov     [memtest_pages], ecx
+        mov     dword [memtest_errors], 0
+
+        xor     edx, edx                ; проход 0: адрес
+        call    memtest_pass
+        or      edx, -1                 ; проход 1: инверсия адреса
+        call    memtest_pass
+
+        ; Вернуть всё
+.release:
+        test    ebx, ebx
+        jz      .released
+        mov     eax, ebx
+        mov     ebx, [eax]
+        call    pmm_free_page
+        jmp     .release
+.released:
+        call    timer_get_us
+        sub     eax, [memtest_start]
+        xor     edx, edx
+        mov     ecx, 1000
+        div     ecx                     ; мс
+        mov     ecx, [memtest_pages]
+        shl     ecx, 2
+        KPRINTF `  %u KB tested in %u ms, %u errors\n`, \
+                ecx, eax, dword [memtest_errors]
+        cmp     ebp, [pmm_free_count]
+        jne     .leak
+        KPRINTF `  all pages returned, %u free\n`, dword [pmm_free_count]
+        ret
+.leak:
+        KPRINTF `  ERROR: free page count %u, was %u\n`, \
+                dword [pmm_free_count], ebp
+        ret
+
+; memtest_pass: EBX = голова списка страниц, EDX = 0 или 0FFFFFFFFh —
+; образец «адрес XOR EDX». Сначала запись во все страницы, потом
+; проверка: так ошибка адресации (запись в одну ячейку попала в
+; другую) успевает проявиться.
+memtest_pass:
+        pushad
+        mov     esi, ebx
+.write_page:
+        test    esi, esi
+        jz      .verify
+        lea     edi, [esi + 4]          ; слово 0 — ссылка, пропускаем
+        mov     ecx, PAGE_SIZE / 4 - 1
+.write:
+        mov     eax, edi
+        xor     eax, edx
+        stosd
+        loop    .write
+        mov     esi, [esi]
+        jmp     .write_page
+.verify:
+        mov     esi, ebx
+.verify_page:
+        test    esi, esi
+        jz      .done
+        lea     edi, [esi + 4]
+        mov     ecx, PAGE_SIZE / 4 - 1
+.check:
+        mov     eax, edi
+        xor     eax, edx
+        cmp     [edi], eax
+        je      .ok
+        call    memtest_report
+.ok:
+        add     edi, 4
+        loop    .check
+        mov     esi, [esi]
+        jmp     .verify_page
+.done:
+        popad
+        ret
+
+; memtest_report: EDI = адрес, EAX = ожидаемое значение
+memtest_report:
+        inc     dword [memtest_errors]
+        cmp     dword [memtest_errors], MEMTEST_SHOW_ERRORS
+        ja      .quiet
+        KPRINTF `  error at %p: wrote %08X, read %08X\n`, edi, eax, dword [edi]
+.quiet:
+        ret
+
 cmd_reboot:
         KPRINTF `Rebooting...\n`
         mov     eax, 200
@@ -338,6 +533,9 @@ monitor_commands:
         dd      str_cmd_keys,   cmd_keys,   str_help_keys
         dd      str_cmd_beep,   cmd_beep,   str_help_beep
         dd      str_cmd_ints,   cmd_ints,   str_help_ints
+        dd      str_cmd_mem,    cmd_mem,    str_help_mem
+        dd      str_cmd_memtest, cmd_memtest, str_help_memtest
+        dd      str_cmd_membench, cmd_membench, str_help_membench
         dd      str_cmd_clear,  cmd_clear,  str_help_clear
         dd      str_cmd_reboot, cmd_reboot, str_help_reboot
         dd      0
@@ -350,6 +548,9 @@ str_cmd_uptime  db 'uptime', 0
 str_cmd_keys    db 'keys', 0
 str_cmd_beep    db 'beep', 0
 str_cmd_ints    db 'ints', 0
+str_cmd_mem     db 'mem', 0
+str_cmd_memtest db 'memtest', 0
+str_cmd_membench db 'membench', 0
 str_cmd_clear   db 'clear', 0
 str_cmd_reboot  db 'reboot', 0
 str_help_help   db 'this list', 0
@@ -358,6 +559,9 @@ str_help_uptime db 'time since start', 0
 str_help_keys   db 'show keyboard events (Esc to stop)', 0
 str_help_beep   db 'beep [Hz] - sound from the PC speaker', 0
 str_help_ints   db 'interrupt counters', 0
+str_help_mem    db 'physical memory and page bitmap', 0
+str_help_memtest db 'write and verify all free memory', 0
+str_help_membench db 'compare free page search methods', 0
 str_help_clear  db 'clear the screen', 0
 str_help_reboot db 'reboot the machine (also Ctrl+Alt+Del)', 0
 
@@ -381,5 +585,9 @@ str_scroll_off  db 'scrl', 0
 monitor_line    resb MONITOR_LINE_SIZE
 uptime_text     resb 32
 status_text     resb 64
+        alignb  4
+memtest_start   resd 1
+memtest_pages   resd 1
+memtest_errors  resd 1
 
         section .text

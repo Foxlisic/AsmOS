@@ -32,6 +32,7 @@ PIT_COMMAND     equ 0x43
 
 PIT_CMD_CH0     equ 00b << 6
 PIT_CMD_CH2     equ 10b << 6
+PIT_CMD_LATCH   equ 00b << 4            ; защёлкнуть текущее значение
 PIT_CMD_LOHI    equ 11b << 4            ; младший, затем старший байт
 PIT_CMD_RATE    equ 010b << 1           ; режим 2: генератор импульсов
 PIT_CMD_SQUARE  equ 011b << 1           ; режим 3: меандр
@@ -99,6 +100,68 @@ timer_irq:
 timer_uptime_ms:
         mov     eax, [timer_ticks]
         imul    eax, TIMER_MS
+        ret
+
+; ----------------------------------------------------------------------------
+;  timer_get_us — время с запуска таймера в микросекундах
+;  Выход: EAX = микросекунды (32 бита: переполняется через 71 минуту,
+;         для измерения интервалов берите разность — она верна и после
+;         переполнения, если интервал короче 71 минуты)
+;
+;  Тик — 10 мс, а замерять хочется быстрее. Счётчик канала 0 тикает
+;  с частотой 1 193 182 Гц (шаг 0,84 мкс) от TIMER_DIVISOR вниз до 1,
+;  и его можно прочитать на ходу:
+;      мкс = тики * 10000 + (TIMER_DIVISOR - счётчик) * 10000 / TIMER_DIVISOR
+;
+;  Защёлка (latch). Команда «защёлкнуть» в порт 43h фиксирует значение
+;  счётчика, и два чтения порта 40h возвращают его младший и старший
+;  байты — без защёлки счётчик мог бы измениться между ними.
+;
+;  Тонкость: счётчик уже перезарядился, а IRQ 0 ещё не обработан
+;  (прерывания запрещены — мы сами сделали CLI). Тогда timer_ticks
+;  отстаёт на один тик, и время «прыгнуло» бы назад на 10 мс. Признак:
+;  запрос IRQ 0 висит в регистре IRR контроллера, а счётчик только что
+;  начал новый круг (больше половины делителя). Тогда добавляем тик.
+; ----------------------------------------------------------------------------
+timer_get_us:
+        push    ebx
+        push    ecx
+        push    edx
+        pushfd
+        cli
+        mov     al, PIT_CMD_CH0 | PIT_CMD_LATCH
+        out     PIT_COMMAND, al
+        in      al, PIT_CHANNEL0        ; младший байт
+        mov     cl, al
+        in      al, PIT_CHANNEL0        ; старший байт
+        mov     ch, al
+        movzx   ecx, cx                 ; ECX = счётчик (TIMER_DIVISOR..1)
+        mov     ebx, [timer_ticks]
+
+        mov     al, OCW3_READ_IRR       ; есть необработанный IRQ 0?
+        out     PIC1_COMMAND, al
+        in      al, PIC1_COMMAND
+        test    al, 1 << IRQ_TIMER
+        jz      .compute
+        cmp     ecx, TIMER_DIVISOR / 2
+        jbe     .compute
+        inc     ebx                     ; тик уже наступил, но не сосчитан
+.compute:
+        popfd
+        mov     eax, TIMER_DIVISOR
+        sub     eax, ecx                ; прошло отсчётов в текущем тике
+        jnc     .in_range
+        xor     eax, eax                ; на всякий случай (счётчик > делителя)
+.in_range:
+        imul    eax, eax, TIMER_MS * 1000 ; < 11932 * 10000: в 32 бита влезает
+        xor     edx, edx
+        mov     ecx, TIMER_DIVISOR
+        div     ecx                     ; EAX = мкс внутри тика
+        imul    ebx, ebx, TIMER_MS * 1000
+        add     eax, ebx
+        pop     edx
+        pop     ecx
+        pop     ebx
         ret
 
 ; ----------------------------------------------------------------------------

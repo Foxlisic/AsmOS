@@ -301,6 +301,7 @@ step  kernel_entry "Свой стек; CLD; сохранить EAX и EBX"
 call  con_init   "Консоль: адаптер, размер экрана, курсор BIOS"
 check -          "EAX = «AOSB»?" fail=- "kpanic «not started by the AsmOS loader»"
 check .magic_ok  "Сигнатура boot_info на месте?" fail=- "kpanic «Invalid boot_info structure»"
+call  pmm_init   "Физическая память: битовая карта страниц за ядром"
 call  gdt_init   "Своя GDT"
 call  idt_init   "IDT: 256 шлюзов"
 call  pic_init   "8259: IRQ → векторы 20h..2Fh"
@@ -484,6 +485,70 @@ halt  -          "Не сработало: пустая IDT и INT3 — трой
 end
 
 # ============================================================================
+#  Физическая память — kernel/pmm.inc.asm
+# ============================================================================
+proc pmm_init kernel/pmm.inc.asm pmm_init "pmm_init — битовая карта физических страниц"
+| Один бит на страницу 4 КиБ: 1 — занята или её нет, 0 — свободна. Одно двойное слово — 32 страницы (128 КиБ).
+loop  .size_loop    "Конец самой верхней usable-области → сколько кадров описывать"
+check .have_memory  "Есть память выше 1 МиБ?" fail=.no_memory "kpanic «No usable memory above 1 MB»"
+step  -             "Карта — сразу за bss_end, с границы страницы"
+check .bitmap_fits  "Карта помещается в память?" fail=- "kpanic «Not enough memory for the page bitmap»"
+step  -             "REP STOSD: все биты = 1 (всё занято)"
+loop  .free_loop    "Usable-области: BTR для целых страниц внутри, счёт по CF"
+loop  .mark_loop    "Прочие области: BTS для всех задетых страниц (reserved побеждает)"
+step  -             "Занять 0..1 МиБ, ядро и саму карту; подсказка = 0"
+ret   "pmm_free_count, pmm_first_frame готовы"
+end
+
+proc pmm_alloc_page kernel/pmm.inc.asm pmm_alloc_page "pmm_alloc_page — выделить страницу"
+| Инвариант: все двойные слова карты раньше pmm_hint заполнены целиком.
+step  pmm_alloc_page "PUSHFD / CLI: карта не должна меняться посреди поиска"
+check -             "Остались слова после подсказки?" fail=.none "CF = 1: памяти нет"
+loop  -             "REPE SCASD с EAX = 0FFFFFFFFh: пропустить полные слова (32 кадра за сравнение)"
+check -             "Нашлось неполное слово?" fail=.none "CF = 1: памяти нет"
+step  -             "NOT + BSF: номер первого свободного бита"
+step  -             "Подсказка = номер этого слова; BTS — занять; pmm_free_count--"
+ret   "EAX = номер кадра × 4096, CF = 0"
+end
+
+proc pmm_free_page kernel/pmm.inc.asm pmm_free_page "pmm_free_page — вернуть страницу"
+call  pmm_check_free "Проверить адрес"
+check .ok           "Адрес допустим?" fail=- "kpanic: не выровнен, вне памяти, ядро, двойное освобождение"
+step  -             "BTR — освободить; pmm_free_count++"
+check -             "Слово раньше подсказки?" else=.done "Нет — подсказка не меняется"
+step  -             "Подсказка = это слово"
+ret   "возврат"
+end
+
+proc pmm_check_free kernel/pmm.inc.asm pmm_check_free "pmm_check_free — можно ли освободить"
+check -             "Адрес кратен 4096?" fail=.misaligned "ESI → «not page-aligned»"
+check -             "Кадр меньше pmm_total_frames?" fail=.out_of_range "ESI → «beyond the end of memory»"
+check -             "Кадр не ниже pmm_first_frame?" fail=.kernel "ESI → «low memory or the kernel»"
+check -             "Бит установлен (страница занята)?" fail=.double_free "ESI → «double free»"
+ret   "CF = 0"
+end
+
+proc pmm_alloc_pages kernel/pmm.inc.asm pmm_alloc_pages "pmm_alloc_pages — несколько страниц подряд"
+| Первый подходящий участок (first fit), начиная с подсказки.
+check -             "ECX > 0?" fail=.none "CF = 1"
+loop  .find_start   "Найти свободный кадр: полное слово — пропустить 32 кадра"
+loop  .extend       "Растить участок: пустое слово (0) — сразу +32"
+check -             "Кадр свободен?" else=.busy "Занят — новый кандидат за ним"
+step  .found        "pmm_mark_range: занять ровно ECX кадров"
+ret   "EAX = адрес первого"
+end
+
+proc timer_get_us kernel/timer.inc.asm timer_get_us "timer_get_us — время в микросекундах"
+| мкс = тики × 10000 + (11932 − счётчик) × 10000 / 11932
+step  timer_get_us  "CLI; защёлкнуть счётчик канала 0 (команда 00h в порт 43h)"
+step  -             "Прочитать младший и старший байт из порта 40h"
+check -             "IRQ 0 висит в IRR и счётчик только начал круг?" else=.compute "Нет — тики верны"
+step  -             "Тик наступил, но не сосчитан: +1"
+step  .compute      "Пересчитать в микросекунды"
+ret   "EAX = мкс (32 бита, ~71 минута)"
+end
+
+# ============================================================================
 #  Монитор ядра — kernel/monitor.inc.asm
 # ============================================================================
 proc monitor kernel/monitor.inc.asm monitor "monitor — монитор ядра"
@@ -495,5 +560,31 @@ step  -          "Пропустить пробелы; пустая строка
 loop  .find      "Искать первое слово в таблице команд (match_word)"
 check -          "Команда найдена?" fail=.unknown "«Unknown command»"
 step  .found     "Вызвать подпрограмму команды (ESI → аргументы)"
+call  cmd_memtest  "Например, memtest"
+call  cmd_membench "или membench"
+end
+
+proc cmd_memtest kernel/monitor.inc.asm cmd_memtest "memtest — проверка свободной памяти"
+loop  .grab      "pmm_alloc_page до отказа; страницы — в список через первое слово"
+call  memtest_pass "Проход 1: в каждое слово — его адрес; затем проверка"
+call  memtest_pass "Проход 2: инверсия адреса; затем проверка"
+loop  .release   "Вернуть все страницы по списку"
+ret   "Время, число ошибок, сверка счётчика свободных"
+end
+
+proc memtest_pass kernel/monitor.inc.asm memtest_pass "memtest_pass — запись и проверка"
+loop  .write_page  "Записать образец во все страницы (кроме слова-ссылки)"
+loop  .verify_page "Прочитать и сравнить; ошибки — memtest_report"
+ret   "возврат"
+end
+
+proc cmd_membench kernel/membench.inc.asm cmd_membench "membench — сравнение способов поиска"
+| K выделений одним и тем же способом из одного и того же состояния карты.
+step  cmd_membench "Выделить страницы под снимок карты"
+step  .have_buffer "bench_save: снимок карты, счётчика и подсказки"
+loop  .method      "Для каждого способа: bench_restore, bench_run (K выделений, timer_get_us)"
+step  -            "Сравнить сумму адресов с первым способом"
+step  .finish      "bench_cleanup: вернуть карту, освободить снимок"
+ret   "Таблица: время, нс на страницу, ускорение"
 end
 

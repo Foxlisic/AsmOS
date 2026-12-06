@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 07
+;  AsmOS — шаг 08
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -87,6 +87,9 @@ kernel_entry:
         je      .boot_info_ok
         KPANIC  `Invalid boot_info structure at %p`, ebx
 .boot_info_ok:
+
+        ; --- Физическая память: битовая карта страниц за ядром ---
+        call    pmm_init                ; EBX -> boot_info
 
         ; --- Таблицы дескрипторов и прерывания ---
         call    gdt_init                ; своя GDT вместо загрузчиковой
@@ -226,6 +229,16 @@ print_system_info:
         KPRINTF `  kernel     : image %p-%p, BSS up to %p, %u KB in total\n`, \
                 KERNEL_LOAD_ADDR, image_end, bss_end, eax
 
+        ; Физическая память
+        mov     eax, [pmm_free_count]
+        shl     eax, 2                  ; кадр = 4 КиБ
+        mov     edx, [pmm_usable_frames]
+        shl     edx, 2
+        mov     ecx, [pmm_bitmap_dwords]
+        shl     ecx, 2                  ; байт
+        KPRINTF `  pages      : %u of %u KB free, bitmap %u bytes at %p\n`, \
+                eax, edx, ecx, dword [pmm_bitmap]
+
         ; Палитра: 16 цветов символов
         KPRINTF `  colors     : `
         xor     ecx, ecx
@@ -267,7 +280,9 @@ print_system_info:
 %include "kernel/pic.inc.asm"
 %include "kernel/timer.inc.asm"
 %include "kernel/keyboard.inc.asm"
+%include "kernel/pmm.inc.asm"
 %include "kernel/monitor.inc.asm"
+%include "kernel/membench.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
 %endif
