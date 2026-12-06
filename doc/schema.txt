@@ -1,0 +1,371 @@
+# ============================================================================
+#  AsmOS — описание интерактивной схемы исполнения
+#
+#  Из этого файла make schema собирает doc/schema.html (просмотрщик —
+#  tools/schema/viewer.html, сборщик — tools/schema/schema.awk). Сборщик
+#  находит каждую упомянутую метку в исходниках и подставляет файл и номер
+#  строки. Метки нет — make schema сообщит об ошибке с номером строки.
+#
+#  ФОРМАТ
+#    proc ID ФАЙЛ МЕТКА "заголовок"    начало схемы процедуры
+#                                      (ФАЙЛ и МЕТКА: "-" — нет)
+#    step  МЕТКА "текст"               шаг
+#    loop  МЕТКА "текст"               повторяющийся шаг (цикл)
+#    call  ID "текст"                  вызов процедуры ID (раскрывается)
+#    check МЕТКА "условие" fail=МЕТКА "текст ошибки"
+#                                      проверка; «нет» — ошибка (красный)
+#    check МЕТКА "условие" else=МЕТКА "что делается иначе"
+#                                      проверка; «нет» — другой путь
+#    next  ID "текст"                  передача управления в стадию ID
+#    ret   "текст"                     возврат из процедуры
+#    halt  МЕТКА "текст"               останов машины
+#    end                               конец процедуры
+#    | текст                           описание: к процедуре (если узлов
+#                                      ещё нет) или к последнему узлу
+#    # ...                             комментарий
+#
+#  МЕТКА — глобальная (relocated) или локальная (.scan). Локальная ищется
+#  после начальной метки процедуры, в её файле. "-" — шаг без метки.
+#  В строках: \n — перевод строки, \" — кавычка.
+#
+#  Первая процедура в файле — корень схемы.
+#
+#  ПРАВИЛО: каждый шаг проекта, меняющий поток исполнения, обновляет и
+#  этот файл.
+# ============================================================================
+
+
+# ============================================================================
+#  Обзор
+# ============================================================================
+proc overview - - "AsmOS: от включения питания до ядра"
+| Четыре стадии загрузки. Каждая загружает следующую и передаёт ей управление.
+| Щёлкните стадию, чтобы раскрыть её схему.
+step  - "BIOS: самотестирование (POST), сектор 0 диска → 0x7C00"
+| BIOS проверяет сигнатуру 55 AA и передаёт управление на 0000:7C00 (или 07C0:0000), DL = номер диска.
+call  mbr     "MBR — сектор 0 диска\nнаходит активный раздел, грузит его первый сектор"
+call  vbr     "VBR — сектор 63, первый сектор раздела FAT16\nнаходит и грузит LOADER.SYS"
+call  loader  "LOADER.SYS — загрузчик, реальный режим\nпамять, A20, ядро, переход в защищённый режим"
+call  kernel  "KERNEL.SYS — ядро, 32-битный защищённый режим"
+end
+
+
+# ============================================================================
+#  MBR — boot/mbr.asm
+# ============================================================================
+proc mbr boot/mbr.asm start "MBR: главная загрузочная запись"
+| Сектор 0 диска. BIOS загружает его на 0x7C00. Код — 440 байт, затем подпись диска и таблица разделов.
+step  start      "Сегменты = 0, стек SS:SP = 0000:7C00"
+step  start      "Перенести себя 0x7C00 → 0x0600 (512 байт)"
+| VBR тоже рассчитан на адрес 0x7C00. Если не уйти оттуда, чтение VBR затрёт исполняющийся код.
+step  relocated  "Дальний переход в копию: CS = 0\nзапомнить номер диска из DL"
+loop  .scan      "Просмотреть 4 записи таблицы разделов"
+check .scan      "Флаги только 00 или 80, активный не больше одного?" fail=error_bad_table "«MBR: bad table»"
+check -          "Активный раздел найден?" fail=error_no_active "«MBR: no active»"
+call  mbr_detect "Выбрать способ чтения диска: EDD (LBA) или CHS"
+call  mbr_read   "Прочитать первый сектор раздела в 0x7C00"
+check -          "Прочитан без ошибок?" fail=error_read "«MBR: read error»"
+check -          "Сигнатура 55 AA на месте?" fail=error_no_os "«MBR: no OS»"
+next  vbr        "Переход на 0000:7C00\nDL = диск, DS:SI → запись раздела"
+end
+
+proc mbr_detect boot/mbr.asm detect_disk_access "detect_disk_access — LBA или CHS"
+| BIOS эпохи 386 умели читать только по CHS. Расширения EDD (чтение по LBA) появились около 1995 года.
+check detect_disk_access "INT 13h AH=41h: есть расширения EDD?" else=.no_edd "Нет — нужна геометрия для CHS (ниже)"
+step  -          "use_edd = 1"
+ret   "возврат"
+step  .no_edd    "INT 13h AH=08h: геометрию диска — у BIOS"
+check .no_edd    "BIOS ответил?" fail=error_read "«MBR: read error»"
+step  -          "Запомнить секторов на дорожку и число головок"
+ret   "возврат"
+end
+
+proc mbr_read boot/mbr.asm read_sector "read_sector — чтение сектора (MBR)"
+| Вход: EAX = LBA, ES:BX = буфер. Выход: CF = 1 — ошибка после трёх попыток.
+step  read_sector "Заполнить пакет DAP: LBA и буфер; попыток = 3"
+check .attempt   "Режим EDD?" else=.chs "Нет — CHS (ниже)"
+step  .attempt   "INT 13h AH=42h, DS:SI → DAP"
+check -          "Успешно?" else=.failed "Повторить (ниже)"
+ret   "CF = 0"
+step  .chs       "LBA → цилиндр, головка, сектор"
+check .chs       "Цилиндр ≤ 1023?" fail=.error "CF = 1, без повторов"
+step  -          "INT 13h AH=02h, 1 сектор"
+check -          "Успешно?" else=.failed "Повторить (ниже)"
+ret   "CF = 0"
+loop  .failed    "Ошибка: сброс контроллера (AH=00h) и повтор — всего 3 попытки"
+check -          "Попытки остались?" fail=.error "CF = 1"
+step  -          "Снова с начала (.attempt)"
+end
+
+
+# ============================================================================
+#  VBR — boot/vbr.asm
+# ============================================================================
+proc vbr boot/vbr.asm start "VBR: загрузочный сектор FAT16"
+| Сектор 63 — первый сектор раздела. Байты 3..61 — BPB от mkfs.fat, код — 448 байт после него.
+step  start      "Сегменты = 0, стек под 0x7BF8, BP = 0x7C00 (база BPB)"
+step  start      "Номер диска из DL — в BPB"
+check start      "INT 13h AH=41h: есть EDD?" else=.no_edd "Нет: геометрию у BIOS (AH=08h) — в BPB"
+step  .layout    "Вычислить по BPB: fat_lba, data_lba"
+| fat_lba = hidden + reserved; root = fat_lba + fats * fat_size; data_lba = root + root_entries / 16
+loop  .read_dir_sector "Читать корневой каталог по сектору, сравнивать имена с «LOADER  SYS»"
+check -          "LOADER.SYS найден?" fail=error_not_found "«No LOADER.SYS»"
+loop  .load_cluster "По цепочке FAT: каждый кластер — по сектору в 0800:0000 и дальше"
+check .load_cluster "Номер кластера допустим?" fail=error_fat "«Bad FAT»"
+check .load_sector  "Ещё в пределах 32 КиБ?" fail=error_too_big "«Too big» (или цепочка зациклена)"
+call  vbr_read   "Чтение сектора"
+next  loader     "Переход на 0000:8000\nDL = диск, DS:SI → BPB"
+end
+
+proc vbr_read boot/vbr.asm read_sector "read_sector — чтение сектора (VBR)"
+| Вход: EAX = LBA, ES:BX = буфер. При ошибке — «Disk error» и останов. Повторов нет: не хватило места.
+check read_sector "Режим EDD?" else=- "Нет — CHS: LBA → C/H/S, INT 13h AH=02h"
+step  .lba       "Собрать пакет DAP прямо в стеке, INT 13h AH=42h"
+| Шесть push кладут поля пакета в обратном порядке; убирается LEA SP, [SI+16] — LEA не трогает флаг CF.
+check .check     "Успешно?" fail=error_read "«Disk error»"
+ret   "возврат"
+end
+
+
+# ============================================================================
+#  LOADER.SYS — boot/loader.asm и boot/loader/*.inc.asm
+# ============================================================================
+proc loader boot/loader.asm start "LOADER.SYS: загрузчик второй стадии"
+| Реальный режим, адрес 0x8000. Готовит всё для защищённого режима и загружает ядро.
+step  start      "Сегменты = 0, стек 0000:7C00; обнулить boot_info (0x500) и карту памяти"
+call  detect_cpu "Процессор: 386 или 486+"
+call  enable_a20 "Включить линию A20"
+check -          "Включилась?" fail=fatal "«cannot enable A20 line»"
+call  detect_memory "Объём и карта памяти"
+check -          "BIOS что-то сообщил?" fail=fatal "«BIOS reports no memory information»"
+call  disk_init  "Чтение диска: EDD или CHS"
+call  fat_init   "Разобрать BPB, проверить FAT16"
+call  fat_find   "Найти KERNEL.SYS в корневом каталоге"
+call  check_kernel_size "Помещается в буфер 0x10000..0x8FFFF?"
+call  fat_read_file "Загрузить KERNEL.SYS в 0x10000"
+call  check_kernel_header "Проверить заголовок ядра и хватит ли памяти"
+call  enter_pmode "Переход в защищённый режим"
+end
+
+proc detect_cpu boot/loader/cpu.inc.asm detect_cpu "detect_cpu — 386 или 486+"
+| CPUID у 386 нет. Модель различают по флагу AC (бит 18 EFLAGS): он появился в 486.
+step  detect_cpu "Попробовать инвертировать бит AC в EFLAGS"
+check -          "Бит изменился?" else=- "Нет — это 386"
+ret   "AL = CPU_486 (или CPU_386)"
+end
+
+proc enable_a20 boot/loader/a20.inc.asm enable_a20 "enable_a20 — включение линии A20"
+| Пока A20 выключена, бит 20 адреса всегда 0: обращение к 1 МиБ попадает в 0. Четыре способа по очереди, после каждого — проверка.
+call  a20_check  "Уже включена?"
+step  -          "BIOS: INT 15h AX=2401h"
+call  a20_wait   "Дождаться и проверить"
+call  a20_kbc    "Через контроллер клавиатуры 8042"
+call  a20_wait   "Дождаться и проверить"
+step  a20_fast   "Через порт 92h (fast A20)"
+call  a20_wait   "Дождаться и проверить"
+ret   "CF = 0, AL = способ (A20_*); CF = 1 — не включилась"
+end
+
+proc a20_check boot/loader/a20.inc.asm a20_check "a20_check — включена ли A20"
+step  a20_check  "Записать 00 в 0000:7DFE и FF в FFFF:7E0E (это 0x107DFE)"
+check -          "В 0000:7DFE осталось 00?" else=.disabled "Там FF — адрес «завернулся»: выключена"
+step  -          "Восстановить оба байта"
+ret   "CF = 0 — включена"
+end
+
+proc a20_wait boot/loader/a20.inc.asm a20_wait "a20_wait — дождаться A20"
+loop  .retry     "До 65535 раз: a20_check, пауза ~1 мкс (запись в порт 80h)"
+ret   "CF = 0 — включилась, CF = 1 — нет"
+end
+
+proc a20_kbc boot/loader/a20.inc.asm a20_kbc "a20_kbc — A20 через 8042"
+| Бит 1 выходного порта 8042 — A20, бит 0 — сброс процессора. Поэтому: прочитать, установить бит 1, записать обратно.
+step  a20_kbc    "CLI; команда ADh — отключить клавиатуру"
+step  -          "Выбросить старые байты из буфера (kbc_flush)"
+step  -          "Команда D0h — прочитать выходной порт"
+step  -          "Команда D1h — записать выходной порт с битом 1"
+step  .enable_kbd "Команда AEh — включить клавиатуру; STI"
+| Перед каждой записью ждём, пока 8042 освободит буфер (не дольше 65535 опросов).
+ret   "возврат"
+end
+
+proc detect_memory boot/loader/memory.inc.asm detect_memory "detect_memory — карта памяти"
+| Результат всегда в формате E820 по адресу 0x600: для E801h и 88h записи составляются из чисел.
+step  detect_memory "INT 12h: обычная память, КиБ"
+call  mem_e820   "INT 15h EAX=E820h — полная карта"
+check -          "Получилось?" else=- "Нет — INT 15h AX=E801h, затем AH=88h"
+call  mem_ext_size "Непрерывная память от 1 МиБ"
+ret   "boot_info заполнена"
+end
+
+proc mem_e820 boot/loader/memory.inc.asm mem_e820 "mem_e820 — карта через E820h"
+loop  .next      "Вызывать E820h, пока EBX ≠ 0; каждый раз заново EAX, ECX, EDX"
+check -          "Ответ «SMAP»?" else=.end "Функции нет — CF = 1"
+check -          "Длина ≠ 0 и attr.бит0 = 1?" else=.skip "Пропустить запись"
+ret   "CF = 1, если записей 0"
+end
+
+proc mem_ext_size boot/loader/memory.inc.asm mem_ext_size "mem_ext_size — память подряд от 1 МиБ"
+loop  .search    "Найти свободную область, содержащую конец текущей, и продлить"
+| E820 нередко дробит одну память на соседние записи — продлеваем, пока продлевается.
+ret   "EAX = КиБ от 1 МиБ"
+end
+
+proc disk_init boot/loader/disk.inc.asm disk_init "disk_init — подготовка к чтению"
+step  disk_init  "Номер диска и геометрия — из BPB (VBR уже записал туда геометрию BIOS)"
+step  -          "INT 13h AH=41h: есть ли EDD"
+ret   "возврат"
+end
+
+proc disk_read boot/loader/disk.inc.asm disk_read "disk_read — чтение сектора (загрузчик)"
+| Как в MBR: LBA через EDD или CHS, три попытки со сбросом. Ошибка: CF = 1, SI → сообщение.
+check .attempt   "Режим EDD?" else=.chs "Нет — CHS: LBA → C/H/S, AH=02h"
+step  .attempt   "INT 13h AH=42h"
+check -          "Успешно?" else=.retry "Сброс и повтор (до 3 раз)"
+ret   "CF = 0"
+end
+
+proc fat_init boot/loader/fat.inc.asm fat_init "fat_init — разбор BPB"
+check fat_init   "Сектор 512 байт?" fail=.bad_sector "«FAT: sector size is not 512 bytes»"
+step  -          "fat_lba, root_lba, data_lba, число секторов каталога"
+step  .have_total "Число кластеров = (всего − служебные) / сектора в кластере"
+check -          "4085 ≤ кластеров ≤ 65524?" fail=.not_fat16 "«FAT: volume is not FAT16»"
+| По спецификации тип FAT определяется только числом кластеров, а не строкой «FAT16» в BPB.
+ret   "кэш FAT пуст, CF = 0"
+end
+
+proc fat_find boot/loader/fat.inc.asm fat_find "fat_find — поиск файла в корневом каталоге"
+loop  .read_sector "Читать каталог по сектору"
+call  disk_read  "Чтение сектора"
+check .check_entry "Не конец каталога (первый байт ≠ 0)?" fail=.not_found "«file not found»"
+step  .check_entry "Пропустить удалённые, метку тома, каталоги, длинные имена"
+check -          "Имя совпало (11 байт)?" else=.next_entry "Следующая запись"
+ret   "AX = первый кластер, ECX = размер"
+end
+
+proc fat_read_file boot/loader/fat.inc.asm fat_read_file "fat_read_file — загрузка файла"
+| Читается ровно ⌈размер / 512⌉ секторов. Конец цепочки обязан совпасть с концом файла.
+step  fat_read_file "Секторов = (размер + 511) / 512"
+check .cluster   "Кластер в пределах 2..max?" fail=.bad_cluster "«FAT: invalid cluster number in chain»"
+loop  .sector    "Сектор в ES:0000, ES += 20h (следующие 512 байт)"
+call  disk_read  "Чтение сектора"
+call  fat_next   "Следующий кластер из FAT"
+check -          "Цепочка не кончилась раньше файла?" fail=.error "«chain is shorter than file»"
+check .last_sector "После последнего сектора — конец цепочки?" fail=.error "«chain is longer than file»"
+ret   "CF = 0"
+end
+
+proc fat_next boot/loader/fat.inc.asm fat_next "fat_next — элемент FAT"
+step  fat_next   "Сектор FAT = fat_lba + N / 256, смещение = (N mod 256) * 2"
+check -          "Этот сектор уже в кэше?" else=- "Нет — прочитать его в fat_buf"
+step  .cached    "AX = FAT[N]"
+ret   "AX = следующий кластер или ≥ FFF8h (конец)"
+end
+
+proc check_kernel_size boot/loader.asm check_kernel_size "check_kernel_size"
+check check_kernel_size "Не меньше заголовка (24 байта)?" fail=.fail "«KERNEL.SYS is too small»"
+check -          "Не больше 512 КиБ и ниже конца обычной памяти?" fail=.fail "«does not fit into 0x10000..0x8FFFF»"
+ret   "CF = 0"
+end
+
+proc check_kernel_header boot/loader.asm check_kernel_header "check_kernel_header — заголовок ядра"
+| Заголовок читается через FS = 1000h. Формат — include/boot_proto.inc.asm.
+check check_kernel_header "Сигнатура «AOSK», версия 1?" fail=.fail "«bad signature» / «unsupported header version»"
+check -          "load_addr = 0x100000?" fail=.fail "«not linked at 1 MB»"
+check -          "image_end − load_addr = размер файла?" fail=.fail "«image size in header does not match file size»"
+check -          "Точка входа внутри образа?" fail=.fail "«entry point outside of image»"
+check -          "[1 МиБ, bss_end) помещается в память?" fail=.fail "«not enough memory above 1 MB»"
+ret   "CF = 0"
+end
+
+proc enter_pmode boot/loader/pmode.inc.asm enter_pmode "enter_pmode — в защищённый режим"
+| Порядок — по Intel 386 Programmer's Reference, раздел 10.3.
+step  enter_pmode "CLI; запретить NMI (бит 7 порта 70h)"
+step  -          "Замаскировать все линии 8259 (порты 21h и A1h)"
+step  -          "LGDT: GDT загрузчика (нулевой, код 08h, данные 10h)"
+step  -          "CR0.PE = 1"
+step  -          "Сразу дальний переход: CS = 08h, сброс очереди предвыборки"
+step  pm_entry   "32 бита: DS, ES, FS, GS, SS = 10h"
+step  -          "Перенести ядро 0x10000 → 0x100000 (rep movsd)"
+step  -          "Обнулить BSS ядра"
+next  kernel     "Переход на точку входа ядра\nEAX = «AOSB», EBX = 0x500 (boot_info)"
+end
+
+
+# ============================================================================
+#  KERNEL.SYS — kernel/kernel.asm и kernel/*.inc.asm
+# ============================================================================
+proc kernel kernel/kernel.asm kernel_entry "KERNEL.SYS: инициализация ядра"
+| 32-битный защищённый режим, адрес 0x100000. Состояние на входе — include/boot_proto.inc.asm.
+step  kernel_entry "Свой стек; CLD; сохранить EAX и EBX"
+call  con_init   "Консоль: адаптер, размер экрана, курсор BIOS"
+check -          "EAX = «AOSB»?" fail=- "kpanic «not started by the AsmOS loader»"
+check .magic_ok  "Сигнатура boot_info на месте?" fail=- "kpanic «Invalid boot_info structure»"
+call  gdt_init   "Своя GDT"
+call  idt_init   "IDT: 256 шлюзов"
+call  pic_init   "8259: IRQ → векторы 20h..2Fh"
+step  -          "Обработчик IRQ 0 (timer_irq), открыть линию 0"
+step  -          "Разрешить NMI; STI — прерывания пошли"
+call  interrupt  "С этого момента в любой момент: прерывание"
+step  -          "[SELFTEST] самопроверка и выход из QEMU"
+step  -          "print_system_info: сведения из boot_info"
+loop  .idle      "Цикл простоя: HLT до прерывания, обновить счётчик тиков на экране"
+end
+
+proc con_init kernel/console.inc.asm con_init "con_init — инициализация консоли"
+check con_init   "BDA 463h = 3D4h (цветной адаптер)?" else=- "Монохромный: видеопамять B0000h, CRTC 3B4h"
+step  .size      "Размер экрана из BDA (44Ah, 484h); вне 40..132 × 25..60 — 80×25"
+step  .rows_ok   "Позиция курсора BIOS (450h, 451h)"
+ret   "возврат"
+end
+
+proc gdt_init kernel/gdt.inc.asm gdt_init "gdt_init — своя GDT"
+| Код 08h и данные 10h кольца 0 (как у загрузчика), код 1Bh и данные 23h кольца 3. Бит accessed стоит заранее — процессор в таблицу не пишет.
+step  gdt_init   "LGDT kernel_gdt"
+step  -          "Дальний переход: перезагрузить CS"
+step  .reload_cs "DS, ES, FS, GS, SS = 10h"
+ret   "возврат"
+end
+
+proc idt_init kernel/idt.inc.asm idt_init "idt_init — таблица прерываний"
+loop  .gate      "256 шлюзов прерывания (8Eh): адрес isr_stub_N, селектор 08h"
+step  -          "LIDT"
+ret   "возврат"
+end
+
+proc pic_init kernel/pic.inc.asm pic_init "pic_init — контроллеры 8259"
+| BIOS направил IRQ 0..7 на векторы 08h..0Fh — в защищённом режиме это исключения процессора.
+step  pic_init   "ICW1 (11h): начать инициализацию обоих"
+step  -          "ICW2: базы векторов 20h и 28h"
+step  -          "ICW3: ведомый на линии 2"
+step  -          "ICW4: режим 8086"
+step  -          "Маски: всё закрыто, кроме каскада (IRQ 2)"
+ret   "возврат"
+end
+
+proc interrupt kernel/idt.inc.asm isr_common "Прерывание: путь от процессора до обработчика"
+| Исключение, IRQ или команда INT. Процессор находит в IDT шлюз и переходит на заглушку isr_stub_N.
+step  -          "Процессор: EFLAGS, CS, EIP (и код ошибки) в стек; IF = 0"
+step  -          "isr_stub_N: фиктивный код ошибки 0 (если нужно) и номер вектора"
+step  isr_common "isr_common: DS..GS, PUSHAD — кадр int_frame; DS = ES = 10h"
+call  int_dispatch "Диспетчер, EBX → кадр"
+step  -          "POPAD, сегменты — из кадра (обработчик мог их изменить)"
+ret   "IRETD"
+end
+
+proc int_dispatch kernel/idt.inc.asm int_dispatch "int_dispatch — диспетчер прерываний"
+step  int_dispatch "int_counts[вектор]++"
+check -          "Вектор не IRQ (вне 20h..2Fh)?" else=.irq "IRQ: ложное? → обработчик → EOI (pic_eoi)"
+check -          "Обработчик зарегистрирован?" fail=.unhandled "int_panic: отчёт об исключении или «has no handler»"
+step  -          "call обработчик (EBX → кадр)"
+ret   "возврат в isr_common"
+end
+
+proc kpanic kernel/panic.inc.asm kpanic "kpanic — аварийный останов"
+| Строит в стеке такой же кадр, как прерывание, и печатает его той же подпрограммой, что и отчёт об исключении.
+step  kpanic     "PUSHFD, CLI, CS, адрес возврата, 0, вектор −1, сегменты, PUSHAD"
+step  panic_begin "Красная полоса «KERNEL PANIC»"
+step  -          "Сообщение: kvprintf с аргументами самого kpanic"
+step  panic_dump_frame "Регистры из кадра, CR0, CR2, CR3, сегменты"
+halt  .stop      "CLI; HLT навсегда"
+end

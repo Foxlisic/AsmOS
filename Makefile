@@ -21,6 +21,8 @@
 #                      были разорваны (проверка FAT-кода)
 #    make ls         — содержимое корневого каталога
 #    make fat        — цепочки кластеров LOADER.SYS и KERNEL.SYS
+#    make schema     — собрать интерактивную схему doc/schema.html
+#                      из doc/schema.txt
 #    make info       — таблица разделов и параметры FAT
 #    make dump       — шестнадцатеричный дамп MBR и VBR на диске
 #    make clean      — удалить build/ и disk/
@@ -100,7 +102,7 @@ SECT_PER_CLUS := 4
 FATVOL    = $(DISK_IMG)@@$$(( $(PART_START) * $(SECTOR) ))
 
 # ============================================================================
-.PHONY: all run run-debug run-chs check test frag ls fat info dump clean
+.PHONY: all run run-debug run-chs check test frag ls fat schema info dump clean
 
 all: $(FILES)
 
@@ -262,6 +264,32 @@ frag: $(FILES)
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	mshowfat -i $(FATVOL) ::LOADER.SYS ::KERNEL.SYS
 
+# --- Интерактивная схема исполнения ----------------------------------------
+# 1. grep составляет указатель всех меток исходников: файл:строка:метка:
+# 2. schema.awk читает указатель и doc/schema.txt, находит каждую метку
+#    схемы в исходниках и печатает данные для просмотрщика (JavaScript).
+#    Метка не найдена или ошибка в формате — awk завершается с ошибкой,
+#    и make останавливается: схема не может разойтись с кодом незаметно.
+# 3. Ещё один awk вставляет данные в шаблон просмотрщика вместо строки
+#    с маркером SCHEMA_DATA.
+SCHEMA_SRC    := doc/schema.txt
+SCHEMA_HTML   := doc/schema.html
+SCHEMA_AWK    := tools/schema/schema.awk
+SCHEMA_VIEWER := tools/schema/viewer.html
+SCHEMA_LABELS := $(BUILD)/labels.txt
+SCHEMA_DATA   := $(BUILD)/schema_data.js
+ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm)
+
+schema: $(SCHEMA_HTML)
+
+$(SCHEMA_HTML): $(SCHEMA_SRC) $(SCHEMA_AWK) $(SCHEMA_VIEWER) $(ALL_ASM) | $(BUILD)
+	grep -nH -E '^[.A-Za-z_][A-Za-z0-9_.]*:' $(ALL_ASM) > $(SCHEMA_LABELS)
+	awk -f $(SCHEMA_AWK) $(SCHEMA_LABELS) $(SCHEMA_SRC) > $(SCHEMA_DATA)
+	awk -v data=$(SCHEMA_DATA) \
+	    '/\/\*SCHEMA_DATA\*\// { while ((getline l < data) > 0) print l; next } { print }' \
+	    $(SCHEMA_VIEWER) > $@
+	@echo "Схема готова: $@"
+
 # --- Диагностика -------------------------------------------------------------
 ls: $(FILES)
 	mdir -i $(FATVOL) ::
@@ -281,4 +309,4 @@ dump: $(DISK_IMG)
 	dd if=$(DISK_IMG) bs=$(SECTOR) skip=$(PART_START) count=1 status=none | xxd
 
 clean:
-	rm -rf $(BUILD) $(DISK)
+	rm -rf $(BUILD) $(DISK) $(SCHEMA_HTML)

@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AsmOS — схема исполнения</title>
+<!--
+  AsmOS: просмотрщик схемы исполнения.
+  Этот файл — шаблон (tools/schema/viewer.html). Итоговый doc/schema.html
+  собирает make schema: на место строки с маркером SCHEMA_DATA подставляются
+  данные из doc/schema.txt. Внешних зависимостей нет, файл открывается
+  в браузере двойным щелчком.
+-->
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a64;
+    --line: #d8d6ce; --arrow: #8a887f; --accent: #2f5fd0;
+    --step: #ffffff;   --step-b: #b9b6ab;
+    --call: #eef2ff;   --call-b: #5b6fd6;
+    --check: #fff7e0;  --check-b: #c99a1e;
+    --fail: #fdecec;   --fail-b: #c94a4a;
+    --next: #e8f6ec;   --next-b: #3a9a5b;
+    --term: #efeeea;   --term-b: #8a887f;
+    --entry: #1d1d1b;  --entry-ink: #ffffff;
+    --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", "DejaVu Sans Mono", Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17171a; --panel: #202024; --ink: #e8e6e1; --muted: #9a988f;
+      --line: #34343a; --arrow: #6f6e68; --accent: #7aa0ff;
+      --step: #232328;   --step-b: #4a4a52;
+      --call: #1f2440;   --call-b: #6f82ea;
+      --check: #2e2715;  --check-b: #c99a1e;
+      --fail: #33191a;   --fail-b: #d86a6a;
+      --next: #16291d;   --next-b: #4fb874;
+      --term: #29292e;   --term-b: #6f6e68;
+      --entry: #e8e6e1;  --entry-ink: #17171a;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans);
+    display: grid; grid-template-rows: auto 1fr auto; min-height: 100vh;
+  }
+
+  /* --- Шапка --- */
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .01em; white-space: nowrap; }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  nav.crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; flex: 1; min-width: 200px; }
+  nav.crumbs a {
+    color: var(--accent); text-decoration: none; padding: 2px 6px; border-radius: 4px; cursor: pointer;
+  }
+  nav.crumbs a:hover { background: var(--call); }
+  nav.crumbs a.current { color: var(--ink); font-weight: 600; cursor: default; }
+  nav.crumbs a.current:hover { background: none; }
+  nav.crumbs .sep { color: var(--muted); }
+  header select, header button {
+    font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 8px;
+  }
+  header button { cursor: pointer; }
+  header button:disabled { opacity: .4; cursor: default; }
+
+  /* --- Рабочая область --- */
+  main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+  #scroll { overflow: auto; min-height: 0; }
+  #canvas { position: relative; margin: 24px auto 40px; }
+  #canvas svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+
+  .node {
+    position: absolute; border: 1.5px solid var(--step-b); background: var(--step);
+    border-radius: 6px; padding: 8px 12px 7px; box-shadow: 0 1px 2px rgba(0,0,0,.05);
+    cursor: pointer; transition: box-shadow .12s, transform .12s;
+  }
+  .node:hover { box-shadow: 0 2px 10px rgba(0,0,0,.12); }
+  .node.selected { outline: 2.5px solid var(--accent); outline-offset: 2px; }
+  .node .text { white-space: pre-line; }
+  .node .meta {
+    margin-top: 4px; font: 11.5px/1.3 var(--mono); color: var(--muted);
+    display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline;
+  }
+  .node .file-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: none; }
+  .node .open {
+    float: right; margin: -1px -4px 0 8px; font-size: 12px; color: var(--accent); font-weight: 600;
+  }
+  .node .open.info { color: var(--muted); font-weight: 400; font-size: 13px; }
+
+  .node.entry { background: var(--entry); color: var(--entry-ink); border-color: var(--entry); border-radius: 18px; text-align: center; cursor: default; }
+  .node.entry .meta { color: inherit; opacity: .75; justify-content: center; }
+  .node.step  { }
+  .node.loop  { border-style: dashed; }
+  .node.loop .text::before { content: "↻ "; color: var(--muted); }
+  /* Вызов — «предопределённый процесс» блок-схем: две вертикальные черты */
+  .node.call  { background-color: var(--call); border-color: var(--call-b); padding-left: 20px; padding-right: 20px;
+                background-image: linear-gradient(var(--call-b), var(--call-b)), linear-gradient(var(--call-b), var(--call-b));
+                background-size: 1.5px 100%; background-repeat: no-repeat;
+                background-position: 8px 0, calc(100% - 8px) 0; }
+  .node.check { background: var(--check); border-color: var(--check-b); border-radius: 22px; }
+  .node.check .text::before { content: "◆ "; color: var(--check-b); }
+  .node.fail  { background: var(--fail); border-color: var(--fail-b); }
+  .node.alt   { background: var(--step); border-color: var(--step-b); border-style: dashed; color: var(--muted); }
+  .node.next  { background: var(--next); border-color: var(--next-b); border-width: 2px; font-weight: 600; }
+  .node.next .text::before { content: "⇒ "; color: var(--next-b); }
+  .node.ret, .node.halt { background: var(--term); border-color: var(--term-b); border-radius: 18px; text-align: center; }
+  .node.halt .text::before { content: "■ "; color: var(--fail-b); }
+  .node.missing { opacity: .55; cursor: default; }
+
+  .edge-label { font: 11px var(--sans); fill: var(--muted); }
+
+  /* --- Панель сведений --- */
+  aside {
+    border-left: 1px solid var(--line); background: var(--panel); overflow: auto;
+    padding: 18px 20px 24px; min-height: 0;
+  }
+  aside h2 { font-size: 16px; margin: 0 0 4px; }
+  aside h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 6px; font-weight: 600; }
+  aside .where { font: 12px var(--mono); color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  aside .desc { white-space: pre-line; margin-top: 10px; }
+  aside .kind { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); margin-bottom: 8px; }
+  aside ul { margin: 0; padding: 0; list-style: none; }
+  aside li { margin: 3px 0; }
+  aside li a { color: var(--accent); cursor: pointer; text-decoration: none; }
+  aside li a:hover { text-decoration: underline; }
+  aside .btn {
+    display: inline-block; margin-top: 12px; padding: 5px 12px; border-radius: 6px; cursor: pointer;
+    background: var(--accent); color: #fff; font-weight: 600; border: 0; font: inherit;
+  }
+  aside .hint { color: var(--muted); font-size: 12.5px; }
+
+  /* --- Легенда --- */
+  footer {
+    border-top: 1px solid var(--line); background: var(--panel); padding: 8px 20px;
+    display: flex; gap: 22px; flex-wrap: wrap; font-size: 12px; color: var(--muted); align-items: center;
+  }
+  footer .lg { display: flex; align-items: center; gap: 6px; }
+  footer .sw { width: 22px; height: 13px; border-radius: 3px; border: 1.5px solid; display: inline-block; }
+  footer .files { display: flex; gap: 14px; flex-wrap: wrap; }
+  footer .files span { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); }
+  footer .files i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+    aside { border-left: 0; border-top: 1px solid var(--line); max-height: 40vh; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AsmOS <span>· схема исполнения</span></h1>
+  <nav class="crumbs" id="crumbs"></nav>
+  <button id="up" title="На уровень выше (Esc)">↑ Выше</button>
+  <select id="index" title="Все процедуры"></select>
+</header>
+
+<main>
+  <div id="scroll"><div id="canvas"></div></div>
+  <aside id="details"></aside>
+</main>
+
+<footer>
+  <div class="lg"><span class="sw" style="background:var(--step);border-color:var(--step-b)"></span>шаг</div>
+  <div class="lg"><span class="sw" style="background:var(--step);border-color:var(--step-b);border-style:dashed"></span>цикл</div>
+  <div class="lg"><span class="sw" style="background:var(--call);border-color:var(--call-b)"></span>вызов — раскрывается</div>
+  <div class="lg"><span class="sw" style="background:var(--check);border-color:var(--check-b);border-radius:7px"></span>проверка</div>
+  <div class="lg"><span class="sw" style="background:var(--fail);border-color:var(--fail-b)"></span>ошибка</div>
+  <div class="lg"><span class="sw" style="background:var(--step);border-color:var(--step-b);border-style:dashed"></span>другой путь</div>
+  <div class="lg"><span class="sw" style="background:var(--next);border-color:var(--next-b)"></span>передача управления</div>
+  <div class="lg"><span class="sw" style="background:var(--term);border-color:var(--term-b);border-radius:7px"></span>возврат / останов</div>
+  <div class="lg">ⓘ есть подробности</div>
+  <div class="files" id="files"></div>
+</footer>
+
+<script>
+/*SCHEMA_DATA*/
+</script>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+//  Подготовка данных
+// ---------------------------------------------------------------------------
+const PROCS = SCHEMA.procs;
+const IDS = Object.keys(PROCS);
+
+// Цвет для каждого файла — по порядку появления. Оттенки идут с шагом
+// «золотого угла» (137,5°): соседние по номеру файлы получают далёкие
+// цвета, и повторов не бывает при любом числе файлов.
+const FILES = [];
+for (const id of IDS) {
+  const f = PROCS[id].file;
+  if (f && !FILES.includes(f)) FILES.push(f);
+}
+const fileColor = f => {
+  const i = FILES.indexOf(f);
+  return i < 0 ? "transparent" : `hsl(${(i * 137.508 + 10) % 360}, 62%, 50%)`;
+};
+
+// Кто вызывает каждую процедуру (обратные ссылки)
+const CALLERS = {};
+for (const id of IDS) CALLERS[id] = [];
+for (const id of IDS) {
+  for (const n of PROCS[id].nodes) {
+    if (n.target && CALLERS[n.target] && !CALLERS[n.target].includes(id)) CALLERS[n.target].push(id);
+  }
+}
+
+const KIND_NAMES = {
+  entry: "вход", step: "шаг", loop: "цикл", call: "вызов процедуры", check: "проверка",
+  fail: "ошибка", alt: "другой путь", next: "передача управления", ret: "возврат", halt: "останов"
+};
+
+// ---------------------------------------------------------------------------
+//  Навигация: путь от корня хранится в адресной строке (#mbr/detect_disk_access)
+// ---------------------------------------------------------------------------
+let path = [];
+
+function readHash() {
+  const h = decodeURIComponent(location.hash.replace(/^#/, ""));
+  const p = h ? h.split("/").filter(id => PROCS[id]) : [];
+  return p.length ? p : [SCHEMA.root];
+}
+
+function go(newPath) {
+  location.hash = newPath.map(encodeURIComponent).join("/");
+}
+
+function openProc(id) {
+  if (!PROCS[id]) return;
+  const i = path.indexOf(id);           // уже в пути — вернуться к нему
+  go(i >= 0 ? path.slice(0, i + 1) : path.concat(id));
+}
+
+window.addEventListener("hashchange", () => { path = readHash(); render(); });
+document.addEventListener("keydown", e => {
+  if ((e.key === "Escape" || e.key === "Backspace") && path.length > 1 &&
+      !(e.target instanceof HTMLSelectElement)) {
+    e.preventDefault(); go(path.slice(0, -1));
+  }
+});
+document.getElementById("up").onclick = () => { if (path.length > 1) go(path.slice(0, -1)); };
+
+// Список всех процедур, сгруппированный по файлам
+const index = document.getElementById("index");
+index.innerHTML = '<option value="">Все процедуры…</option>';
+const groups = {};
+for (const id of IDS) (groups[PROCS[id].file || "обзор"] ||= []).push(id);
+for (const [file, ids] of Object.entries(groups)) {
+  const og = document.createElement("optgroup");
+  og.label = file;
+  for (const id of ids) {
+    const o = document.createElement("option");
+    o.value = id; o.textContent = PROCS[id].title;
+    og.appendChild(o);
+  }
+  index.appendChild(og);
+}
+index.onchange = () => {
+  const id = index.value; index.value = "";
+  if (!id) return;
+  // Путь до процедуры: по первым вызывающим вверх до корня
+  const chain = [id];
+  const seen = new Set(chain);
+  while (chain[0] !== SCHEMA.root) {
+    const c = (CALLERS[chain[0]] || []).find(x => !seen.has(x));
+    if (!c) break;
+    chain.unshift(c); seen.add(c);
+  }
+  go(chain);
+};
+
+// Легенда файлов: только те, что встречаются на текущей схеме
+function renderFileLegend(id) {
+  const p = PROCS[id];
+  const used = [];
+  const add = f => { if (f && !used.includes(f)) used.push(f); };
+  add(p.file);
+  for (const n of p.nodes) add(n.target ? PROCS[n.target] && PROCS[n.target].file : p.file);
+  document.getElementById("files").innerHTML = used.map(f =>
+    `<span><i style="background:${fileColor(f)}"></i>${f}</span>`).join("");
+}
+
+// ---------------------------------------------------------------------------
+//  Отрисовка
+// ---------------------------------------------------------------------------
+const W_MAIN = 360;     // ширина узла основного потока
+const W_FAIL = 250;     // ширина узла ошибки
+const GAP_Y = 30;       // расстояние между узлами
+const GAP_X = 64;       // от основного потока до ветки ошибки
+const PAD = 24;
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const base = f => f.split("/").pop();
+
+function where(file, label, line) {
+  if (!file) return "";
+  return `<span class="file-dot" style="background:${fileColor(file)}"></span>` +
+         (label ? `<span>${esc(label)}</span>` : "") +
+         `<span>${esc(base(file))}:${line}</span>`;
+}
+
+function makeNode(cls, html, w) {
+  const d = document.createElement("div");
+  d.className = "node " + cls;
+  d.style.width = w + "px";
+  d.innerHTML = html;
+  return d;
+}
+
+function render() {
+  const id = path[path.length - 1];
+  const proc = PROCS[id];
+
+  // Хлебные крошки
+  const crumbs = document.getElementById("crumbs");
+  crumbs.innerHTML = path.map((p, i) => {
+    const cur = i === path.length - 1;
+    return (i ? '<span class="sep">›</span>' : "") +
+      `<a class="${cur ? "current" : ""}" data-i="${i}">${esc(PROCS[p].title)}</a>`;
+  }).join("");
+  crumbs.querySelectorAll("a:not(.current)").forEach(a =>
+    a.onclick = () => go(path.slice(0, +a.dataset.i + 1)));
+  document.getElementById("up").disabled = path.length <= 1;
+  document.title = proc.title + " — AsmOS";
+
+  const canvas = document.getElementById("canvas");
+  canvas.innerHTML = "";
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  canvas.appendChild(svg);
+
+  // Узлы: сначала создаём, потом измеряем высоту и расставляем
+  const items = [];
+  const entry = makeNode("entry",
+    `<div class="text"><b>${esc(proc.title)}</b></div>` +
+    (proc.file ? `<div class="meta">${where(proc.file, proc.label, proc.line)}</div>` : ""), W_MAIN);
+  items.push({ el: entry, kind: "entry", data: null });
+
+  proc.nodes.forEach(n => {
+    const target = n.target ? PROCS[n.target] : null;
+    let meta = "";
+    if (n.label) meta = where(proc.file, n.label, n.line);
+    if (target) meta = where(target.file, target.label, target.line) || `<span>${esc(n.target)}</span>`;
+    const open = target ? '<span class="open">▸</span>'
+               : n.desc ? '<span class="open info" title="Есть подробности">ⓘ</span>' : "";
+    const el = makeNode(n.kind,
+      `${open}<div class="text">${esc(n.text)}</div>` + (meta ? `<div class="meta">${meta}</div>` : ""), W_MAIN);
+    const item = { el, kind: n.kind, data: n };
+    if (n.kind === "check") {
+      const f = n.fail;
+      item.fail = makeNode(f.kind === "alt" ? "alt" : "fail",
+        `<div class="text">${esc(f.text)}</div>` +
+        (f.label ? `<div class="meta">${where(proc.file, f.label, f.line)}</div>` : ""), W_FAIL);
+      item.fail.onclick = ev => { ev.stopPropagation(); select(item.fail, { kind: f.kind === "alt" ? "alt" : "fail", text: f.text, label: f.label, line: f.line }); };
+      canvas.appendChild(item.fail);
+    }
+    el.onclick = () => {
+      if (target) openProc(n.target);
+      else select(el, n);
+    };
+    items.push(item);
+  });
+  items.forEach(it => canvas.appendChild(it.el));
+
+  // Раскладка: основной поток — столбцом сверху вниз, ошибки — справа
+  const hasFail = items.some(it => it.fail);
+  const width = PAD * 2 + W_MAIN + (hasFail ? GAP_X + W_FAIL : 0);
+  const x0 = PAD;
+  let y = PAD;
+  let sideBottom = -Infinity;           // низ последнего бокового блока
+  for (const it of items) {
+    const h = it.el.offsetHeight;
+    if (it.fail) {
+      // Боковой блок центрируется по проверке, но не может начаться выше
+      // конца предыдущего — иначе высокие блоки налезут друг на друга.
+      // Если не помещается, опускаем саму проверку.
+      const fh = it.fail.offsetHeight;
+      let fy = y + h / 2 - fh / 2;
+      const minFy = sideBottom + 12;
+      if (fy < minFy) { y += minFy - fy; fy = minFy; }
+      it.fail.style.left = (x0 + W_MAIN + GAP_X) + "px";
+      it.fail.style.top = fy + "px";
+      it.fy = fy; it.fh = fh;
+      sideBottom = fy + fh;
+    }
+    it.x = x0; it.y = y; it.h = h;
+    it.el.style.left = x0 + "px";
+    it.el.style.top = y + "px";
+    y += h + GAP_Y;
+  }
+  y = Math.max(y, sideBottom + GAP_Y);
+  const height = y - GAP_Y + PAD;
+  canvas.style.width = width + "px";
+  canvas.style.height = height + "px";
+  svg.setAttribute("width", width);
+  svg.setAttribute("height", height);
+
+  // Стрелки
+  const NS = "http://www.w3.org/2000/svg";
+  svg.innerHTML =
+    '<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+    '<path d="M0,0 L10,5 L0,10 z" fill="var(--arrow)"/></marker></defs>';
+  const line = (x1, y1, x2, y2) => {
+    const l = document.createElementNS(NS, "line");
+    l.setAttribute("x1", x1); l.setAttribute("y1", y1);
+    l.setAttribute("x2", x2); l.setAttribute("y2", y2);
+    l.setAttribute("stroke", "var(--arrow)"); l.setAttribute("stroke-width", "1.5");
+    l.setAttribute("marker-end", "url(#ah)");
+    svg.appendChild(l);
+  };
+  const label = (x, y, text, anchor) => {
+    const t = document.createElementNS(NS, "text");
+    t.setAttribute("x", x); t.setAttribute("y", y);
+    t.setAttribute("class", "edge-label");
+    if (anchor) t.setAttribute("text-anchor", anchor);
+    t.textContent = text;
+    svg.appendChild(t);
+  };
+  const cx = x0 + W_MAIN / 2;
+  for (let i = 0; i < items.length - 1; i++) {
+    const a = items[i], b = items[i + 1];
+    if (["ret", "halt", "next"].includes(a.kind)) continue;   // дальше потока нет
+    line(cx, a.y + a.h, cx, b.y - 1);
+    if (a.kind === "check") label(cx + 6, a.y + a.h + 16, "да");
+  }
+  for (const it of items) {
+    if (!it.fail) continue;
+    const my = it.y + it.h / 2;
+    line(x0 + W_MAIN, my, x0 + W_MAIN + GAP_X - 1, my);
+    label(x0 + W_MAIN + GAP_X / 2, my - 6, "нет", "middle");
+  }
+
+  showProcDetails(id);
+  renderFileLegend(id);
+  document.getElementById("scroll").scrollTop = 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Панель сведений
+// ---------------------------------------------------------------------------
+const details = document.getElementById("details");
+let selectedEl = null;
+
+function procLink(id) {
+  return `<a data-proc="${esc(id)}">${esc(PROCS[id].title)}</a>`;
+}
+
+function bindLinks() {
+  details.querySelectorAll("a[data-proc]").forEach(a => a.onclick = () => openProc(a.dataset.proc));
+}
+
+function showProcDetails(id) {
+  if (selectedEl) selectedEl.classList.remove("selected");
+  selectedEl = null;
+  const p = PROCS[id];
+  const calls = [...new Set(p.nodes.filter(n => n.target).map(n => n.target))];
+  let html = `<span class="kind">процедура</span><h2>${esc(p.title)}</h2>`;
+  if (p.file) html += `<div class="where">${where(p.file, p.label, p.line)}</div>`;
+  if (p.desc) html += `<div class="desc">${esc(p.desc)}</div>`;
+  if (CALLERS[id].length) html += `<h3>Вызывается из</h3><ul>${CALLERS[id].map(c => `<li>${procLink(c)}</li>`).join("")}</ul>`;
+  if (calls.length) html += `<h3>Вызывает</h3><ul>${calls.map(c => `<li>${procLink(c)}</li>`).join("")}</ul>`;
+  html += `<h3>Как читать</h3><div class="hint">Щелчок по шагу — подробности здесь. Щелчок по вызову (▸) — раскрыть его схему. Esc — на уровень выше.</div>`;
+  details.innerHTML = html;
+  bindLinks();
+}
+
+function select(el, n) {
+  if (selectedEl) selectedEl.classList.remove("selected");
+  selectedEl = el;
+  el.classList.add("selected");
+  const p = PROCS[path[path.length - 1]];
+  let html = `<span class="kind">${KIND_NAMES[n.kind] || n.kind}</span><h2>${esc(n.text)}</h2>`;
+  if (n.label) html += `<div class="where">${where(p.file, n.label, n.line)}</div>`;
+  if (n.kind === "check" && n.fail) {
+    html += `<h3>${n.fail.kind === "alt" ? "Если нет" : "Если нет — ошибка"}</h3><div>${esc(n.fail.text)}</div>`;
+    if (n.fail.label) html += `<div class="where">${where(p.file, n.fail.label, n.fail.line)}</div>`;
+  }
+  if (n.desc) html += `<div class="desc">${esc(n.desc)}</div>`;
+  html += `<div><button class="btn" id="back">К описанию процедуры</button></div>`;
+  details.innerHTML = html;
+  document.getElementById("back").onclick = () => showProcDetails(path[path.length - 1]);
+}
+
+// ---------------------------------------------------------------------------
+path = readHash();
+render();
+</script>
+</body>
+</html>
