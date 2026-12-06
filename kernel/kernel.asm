@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 15
+;  AsmOS — шаг 16
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -115,6 +115,9 @@ kernel_entry:
 
         ; --- Куча ядра: kmalloc / kfree ---
         call    kheap_init
+
+        ; --- VGA: регистры, оставленные BIOS, и шрифт из плоскости 2 ---
+        call    vga_init
 
         ; --- Процессы: процесс 0 (ядро), планировщик на таймере,
         ;     INT 80h и обработчик страничных ошибок. До STI и до
@@ -390,16 +393,19 @@ print_system_info:
 %include "kernel/syscall.inc.asm"
 %include "kernel/progs.inc.asm"
 %include "kernel/exec.inc.asm"
+%include "kernel/vga.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
 %include "kernel/disktest.inc.asm"
 %include "kernel/fscmd.inc.asm"
 %include "kernel/proccmd.inc.asm"
+%include "kernel/vgacmd.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
   %include "kernel/proctest.inc.asm"
   %include "kernel/exectest.inc.asm"
+  %include "kernel/vgatest.inc.asm"
 %endif
 
 ; ============================================================================

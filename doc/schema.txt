@@ -311,6 +311,7 @@ call  timer_init "Таймер 8254: 100 Гц, IRQ 0"
 call  kbd_init   "Клавиатура: IRQ 1, переключатели, светодиоды"
 call  paging_init "Страничная организация: «один в один», страница 0 пуста"
 call  kheap_init "Куча ядра: окно 0x30000000, первые 16 КиБ"
+call  vga_init   "VGA: регистры, оставленные BIOS, и шрифт из плоскости 2"
 call  sched_init "Процесс 0 (ядро), планировщик на тике таймера, CR0.EM"
 call  syscall_init "Шлюз INT 80h с DPL 3, обработчик #PF"
 step  -          "Разрешить NMI; STI — прерывания пошли"
@@ -393,7 +394,7 @@ end
 proc kpanic kernel/panic.inc.asm kpanic "kpanic — аварийный останов"
 | Строит в стеке такой же кадр, как прерывание, и печатает его той же подпрограммой, что и отчёт об исключении.
 step  kpanic     "PUSHFD, CLI, CS, адрес возврата, 0, вектор −1, сегменты, PUSHAD"
-step  panic_begin "Красная полоса «KERNEL PANIC»"
+step  panic_begin "В графике — vga_panic_text (обратно в текст); красная полоса «KERNEL PANIC»"
 step  -          "Сообщение: kvprintf с аргументами самого kpanic"
 step  panic_dump_frame "Регистры из кадра, CR0, CR2, CR3, сегменты"
 halt  .stop      "CLI; HLT навсегда"
@@ -1000,6 +1001,7 @@ loop  .find      "Искать первое слово в таблице ком�
 check -          "Команда найдена?" fail=.unknown "«Unknown command»"
 step  .found     "Взять fs_lock (кроме run), вызвать подпрограмму команды (ESI → аргументы), отпустить"
 call  cmd_run      "run — запустить программу"
+call  cmd_gfx      "gfx — графика 640×480×16"
 call  cmd_memtest  "Например, memtest"
 call  cmd_membench "или membench"
 call  cmd_vm       "или vm"
@@ -1476,4 +1478,94 @@ end
 proc user_wrcode user/wrcode.asm start "wrcode — запись в собственный код"
 | Только на диске. .text без IMAGE_SCN_MEM_WRITE отображена только для чтения.
 step  start      "MOV [start], 90h — #PF, код 0x8E"
+end
+
+# ============================================================================
+#  VGA — kernel/vga.inc.asm (шаг 16)
+# ============================================================================
+proc vga_init kernel/vga.inc.asm vga_init "vga_init — состояние после BIOS"
+check vga_init   "Цветной текст 80×25 (con_mono = 0, 80 столбцов, 25 строк)?" fail=.done "vga_mode = NONE: режимы не переключаются"
+call  vga_read_regs "Регистры, оставленные BIOS, — в vga_bios_regs (для команды vga)"
+call  vga_plane2_open "Плоскость 2 — в окно A0000h"
+step  -          "Шрифт: 256 символов по 32 байта → vga_font (8 КиБ)"
+step  -          "vga_plane2_close; vga_mode = TEXT"
+ret   "возврат"
+end
+
+proc vga_set_mode kernel/vga.inc.asm vga_set_mode "vga_set_mode — включить режим"
+| Не спит и не требует прерываний: годится и для паники.
+check vga_set_mode "VGA есть и режим известен?" fail=.fail "CF = 1"
+check -          "В графику?" else=.text "В текст — ниже"
+step  -          "CLI: экран консоли → vga_shadow; con_vram = vga_shadow"
+call  vga_write_regs "Таблица vga_mode_gfx (режим 12h)"
+call  vga_set_palette "16 цветов в DAC"
+call  gfx_fill   "gfx_clear(0): все 4 плоскости — нули; gfx_end"
+ret   "CF = 0"
+step  .text      "В текст:"
+call  vga_write_regs "Таблица vga_mode_text (режим 03h)"
+call  vga_plane2_open "Шрифт из vga_font — обратно в плоскость 2"
+step  -          "vga_plane2_close"
+step  -          "CLI: vga_shadow → B8000h; con_vram = B8000h; курсор"
+ret   "CF = 0"
+end
+
+proc vga_write_regs kernel/vga.inc.asm vga_write_regs "vga_write_regs — записать режим"
+| Таблица — 61 байт: MISC, SEQ 0..4, CRTC 0..24, GC 0..8, AC 0..20.
+step  vga_write_regs "SEQ 0 = 01h: синхронный сброс на время смены частоты"
+step  -          "MISC (3C2h): частота пикселей, полярность синхронизации"
+loop  .seq       "SEQ 1..4 (3C4h/3C5h), затем SEQ 0 из таблицы — снять сброс"
+step  -          "CRTC: бит 7 рег. 03h = 1, бит 7 рег. 11h = 0 — снять защиту 0..7"
+loop  .crtc      "CRTC 0..24 (3D4h/3D5h): развёртка, символ, курсор"
+loop  .gc        "GC 0..8 (3CEh/3CFh): чтение/запись плоскостей, окно памяти"
+loop  .ac        "AC 0..20: чтение 3DAh — триггер на индекс; индекс и данные в 3C0h"
+step  -          "AC: индекс 20h (PAS) — палитра снова у экрана"
+ret   "возврат"
+end
+
+proc vga_plane2_open kernel/vga.inc.asm vga_plane2_open "vga_plane2_open — доступ к шрифту"
+| В тексте память «чёт-нечет»: чётные адреса — плоскость 0 (символы), нечётные — 1 (атрибуты), окно B8000h. Шрифт — в плоскости 2.
+step  vga_plane2_open "Запомнить SEQ 2, SEQ 4, GC 4, GC 5, GC 6"
+step  -          "SEQ 2 = 04h (писать в плоскость 2), SEQ 4 = 06h (плоская адресация)"
+step  -          "GC 4 = 2 (читать плоскость 2), GC 5 = 0, GC 6 = 04h (окно A0000h)"
+ret   "vga_plane2_close вернёт пять регистров"
+end
+
+proc gfx_fill kernel/vga.inc.asm gfx_fill "gfx_fill — прямоугольник 640×480×16"
+| Запись режимом 0 с Set/Reset: цвет — в GC 0, во все 4 плоскости (GC 1 = 0Fh); GC 8 — какие пиксели байта менять, остальные — из защёлок.
+step  gfx_fill   "Обрезать по краям экрана"
+step  .y_ok      "Левый и правый байт строки, маски краёв"
+step  .colors    "gfx_begin: Set/Reset = цвет"
+loop  .row       "Строка: левый байт (маска, чтение — защёлки, запись)"
+step  -          "Полные байты: маска FFh, REP STOSB"
+step  .right     "Правый байт (маска)"
+ret   "возврат"
+end
+
+proc gfx_char kernel/vga.inc.asm gfx_char "gfx_char — символ 8×16"
+check gfx_char   "Фон прозрачный?" else=- "gfx_fill 8×16 цветом фона"
+step  .glyph     "Строки символа — из vga_font; сдвиг = x mod 8"
+loop  .row       "Строка шрифта << 8 >> сдвиг: левая часть — в байт x/8, правая — в следующий (маски GC 8)"
+ret   "возврат"
+end
+
+proc cmd_gfx kernel/vgacmd.inc.asm cmd_gfx "gfx — графика в мониторе"
+call  vga_set_mode "VGA_MODE_GFX"
+check -          "Включилась?" else=- "«VGA is not available»"
+step  .draw      "gfx_demo: 16 цветов, веер линий, шрифт, рамки, текст не по границе байта"
+step  -          "kbd_wait_event: нажатие любой клавиши (вывод консоли тем временем — в теневой буфер)"
+call  vga_set_mode "VGA_MODE_TEXT: регистры, шрифт, экран"
+ret   "возврат"
+end
+
+proc vga_read_regs kernel/vga.inc.asm vga_read_regs "vga_read_regs — прочитать регистры"
+step  vga_read_regs "MISC — из 3CCh (запись — в 3C2h)"
+step  -          "SEQ, CRTC, GC: индекс в порт, значение — из следующего"
+loop  .ac        "AC: индекс с битом PAS (экран не гаснет), данные — из 3C1h"
+ret   "буфер в формате таблицы режима"
+end
+
+proc vga_set_palette kernel/vga.inc.asm vga_set_palette "vga_set_palette — 16 цветов в DAC"
+| Цвет 0..15 → регистр палитры AC → строка DAC → R, G, B по 6 бит.
+loop  .color     "Строка DAC = AC[i] из таблицы; 3C8h — индекс, 3C9h — R, G, B"
+ret   "возврат"
 end

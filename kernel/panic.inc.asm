@@ -71,6 +71,7 @@ panic_begin:
         jne     .console_ready
         call    con_init
 .console_ready:
+        call    vga_panic_text          ; в графике — вернуть текст
 
         cmp     dword [con_col], 0      ; с новой строки
         je      .banner

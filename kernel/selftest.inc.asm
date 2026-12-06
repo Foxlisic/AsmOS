@@ -94,6 +94,7 @@ selftest:
         call    selftest_fsw
         call    selftest_procs
         call    selftest_exec
+        call    selftest_vga
         KPRINTF `Total: %u passed, %u failed\n`, \
                 dword [selftest_passed], dword [selftest_failed]
         mov     eax, [selftest_failed]

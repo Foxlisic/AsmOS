@@ -285,7 +285,7 @@ TEST_TIMEOUT := 60
 
 test: $(DISK_IMG)
 	rm -f $(KRN_BIN) $(FILES) $(TEST_LOG)
-	$(MAKE) --no-print-directory $(FILES) KERNELFLAGS="-DSELFTEST -DDEBUGCON"
+	$(MAKE) --no-print-directory $(FILES) KERNELFLAGS="-DSELFTEST -DDEBUGCON $(TESTFLAGS)"
 	timeout $(TEST_TIMEOUT) $(QEMU) $(QEMUFLAGS) $(QEMUDISK) -display none \
 	        -debugcon file:$(TEST_LOG) \
 	        -device isa-debug-exit,iobase=0xf4,iosize=0x04; \
