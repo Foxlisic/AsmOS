@@ -151,7 +151,7 @@ $(BUILD)/user:
 	mkdir -p $@
 
 $(BUILD)/user/%.exe: user/%.asm $(USER_INC) include/syscall.inc.asm include/pe.inc.asm | $(BUILD)/user
-	$(NASM) -f bin -w+all -I include/ -I user/ $< -o $@
+	$(NASM) -f bin -w+all -w-unknown-warning -I include/ -I user/ $< -o $@
 
 $(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(KERNELFLAGS) $< -o $@

@@ -45,6 +45,7 @@
         section .data   progbits follows=.text align=PE_FILE_ALIGN \
                         vfollows=.text valign=PE_SECTION_ALIGN
         section .bss    nobits vfollows=.data valign=PE_SECTION_ALIGN
+        sectalign off                   ; ALIGN/ALIGNB не трогают align= секций
         section .text
 pe_text_begin:
         section .data

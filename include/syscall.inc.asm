@@ -31,7 +31,14 @@ SYS_KILL        equ 12      ; EBX = pid
 SYS_MKDIR       equ 13      ; EBX -> путь
 SYS_REMOVE      equ 14      ; EBX -> путь
 SYS_SEEK        equ 15      ; EBX = fd, ECX = позиция             -> позиция
-SYS_COUNT       equ 16
+SYS_WIN_CREATE  equ 16      ; EBX = x | y << 16, ECX = ширина | высота << 16
+                            ; (рабочей области), EDX -> заголовок  -> id окна
+SYS_WIN_DESTROY equ 17      ; EBX = id
+SYS_WIN_DRAW    equ 18      ; EBX = id, ECX -> wdraw (команда рисования)
+SYS_WIN_EVENT   equ 19      ; EBX = id (0 — любое своё окно), ECX -> wevent,
+                            ; EDX = ожидание, мс (0 — не ждать, -1 — всегда)
+                            ;                                     -> 1 событие, 0 нет
+SYS_COUNT       equ 20
 
 ; --- Режимы открытия (SYS_OPEN) ---------------------------------------------
 O_READ          equ 0       ; только чтение
@@ -57,6 +64,8 @@ E_MFILE         equ 107     ; слишком много открытых фай�
 E_NOTCHILD      equ 108     ; ждать можно только своего потомка
 E_INTR          equ 109     ; ожидание прервано: процесс убивают
 E_NOEXEC        equ 110     ; файл — не программа AsmOS (не PE32 для i386 и т. д.)
+E_NOWM          equ 111     ; оконная система не запущена (команда монитора wm)
+E_BADWIN        equ 112     ; нет такого окна (или оно чужое)
 
 ; --- Адресное пространство процесса -----------------------------------------
 USER_BASE       equ 0x40000000  ; сюда загружается программа, с неё начинается
@@ -67,5 +76,45 @@ USER_HEAP_MAX   equ 0x40000000  ; куча (SYS_SBRK) — не дальше USER
 ; Коды возврата процессов, которые завершило ядро
 EXIT_KILLED     equ -1          ; SYS_KILL, Ctrl+C, kill в мониторе
 EXIT_FAULT      equ 0x80        ; + номер исключения: 0x8E — страничная ошибка
+
+; --- Окна (шаг 18) -------------------------------------------------------------
+; Команда рисования для SYS_WIN_DRAW. Координаты — в рабочей области окна,
+; от её левого верхнего угла; всё за её краями отсекается.
+struc wdraw
+.op         resd 1      ; WD_*
+.x          resd 1
+.y          resd 1
+.w          resd 1      ; ширина (WD_LINE: x второго конца)
+.h          resd 1      ; высота (WD_LINE: y второго конца)
+.color      resd 1      ; цвет 0..15
+.color2     resd 1      ; WD_TEXT: фон (WD_TRANSPARENT — без фона)
+.ptr        resd 1      ; WD_TEXT: -> строка; WD_BLIT: -> точки (w × h байт)
+endstruc
+
+WD_FILL         equ 0       ; прямоугольник
+WD_FRAME        equ 1       ; рамка
+WD_LINE         equ 2       ; отрезок (x, y) — (w, h)
+WD_PIXEL        equ 3       ; точка
+WD_TEXT         equ 4       ; строка шрифтом 8 × 16
+WD_BLIT         equ 5       ; картинка: байт на точку, строка за строкой
+WD_COUNT        equ 6
+WD_TRANSPARENT  equ 0xFF
+
+; Событие окна (SYS_WIN_EVENT)
+struc wevent
+.type       resd 1      ; WE_*
+.win        resd 1      ; id окна
+.x          resw 1      ; мышь: координаты в рабочей области; WE_RESIZE: размер
+.y          resw 1
+.data       resd 1      ; мышь: кнопки (1 левая, 2 правая, 4 средняя);
+endstruc                ; WE_KEY: событие клавиатуры (символ | клавиша << 8 |
+                        ; модификаторы << 16 | 80000000h при отпускании)
+
+WE_MOUSE_MOVE   equ 1
+WE_MOUSE_DOWN   equ 2
+WE_MOUSE_UP     equ 3
+WE_KEY          equ 4
+WE_CLOSE        equ 5       ; нажата кнопка ×: программа решает, закрывать ли
+WE_RESIZE       equ 6       ; размер рабочей области изменён (x, y — новый)
 
 %endif

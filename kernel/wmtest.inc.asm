@@ -1,0 +1,435 @@
+; ============================================================================
+;  AsmOS
+;  kernel/wmtest.inc.asm — самопроверка оконной системы (часть make test)
+;
+;  Холст — на маленьком буфере. Оконная система — по-настоящему: графика,
+;  окна ядра (владелец — процесс 0) и окно программы wintest; мышь —
+;  событиями, которые тест подаёт прямо в wm_mouse; результат — по
+;  точкам, прочитанным обратно из плоскостей VGA.
+; ============================================================================
+
+; ST_WMOUSE x, y, кнопки, изменились — событие мыши в оконную систему
+%macro ST_WMOUSE 4
+        mov     word [st_wm_ev + mouse_event.x], %1
+        mov     word [st_wm_ev + mouse_event.y], %2
+        mov     byte [st_wm_ev + mouse_event.buttons], %3
+        mov     byte [st_wm_ev + mouse_event.changed], %4
+        mov     esi, st_wm_ev
+        call    wm_mouse
+%endmacro
+
+; ST_WHIT x, y, окно (переменная), часть, метка — wm_hit не то: переход
+%macro ST_WHIT 5
+        mov     eax, %1
+        mov     edx, %2
+        call    wm_hit
+        cmp     esi, %3
+        jne     %5
+        cmp     ecx, %4
+        jne     %5
+%endmacro
+
+; ST_CVPX x, y, цвет, метка — точка холста st_cv
+%macro ST_CVPX 4
+        cmp     byte [st_cv_buf + (%2) * ST_CV_W + (%1)], %3
+        jne     %4
+%endmacro
+
+ST_CV_W         equ 32
+ST_CV_H         equ 16
+
+selftest_wm:
+        KPRINTF `Self-test: window system\n`
+        call    kheap_check
+        mov     eax, [heap_stat_used_blocks]
+        mov     [st_exec_blocks0], eax
+        mov     eax, [heap_end]
+        mov     [st_heap_end0], eax
+        mov     eax, [pmm_free_count]
+        mov     [st_proc_free0], eax
+
+        ; --- Холст ---
+        mov     edi, st_cv_buf
+        mov     ecx, ST_CV_W * ST_CV_H
+        xor     al, al
+        rep     stosb
+        mov     ebp, st_cv
+        mov     eax, st_cv_buf
+        mov     ecx, ST_CV_W
+        mov     edx, ST_CV_H
+        call    cv_init
+        mov     eax, -5                 ; наполовину за левым верхним углом
+        mov     edx, -5
+        mov     ecx, 10
+        mov     esi, 10
+        mov     bl, 7
+        call    cv_fill
+        ST_CVPX 0, 0, 7, .cv1_bad
+        ST_CVPX 4, 4, 7, .cv1_bad
+        ST_CVPX 5, 4, 0, .cv1_bad
+        ST_CVPX 4, 5, 0, .cv1_bad
+        mov     eax, 28                 ; за правым нижним
+        mov     edx, 12
+        mov     ecx, 100
+        mov     esi, 100
+        mov     bl, 9
+        call    cv_fill
+        ST_CVPX 31, 15, 9, .cv1_bad
+        ST_CVPX 27, 15, 0, .cv1_bad
+.cv1_bad:
+        ST_CHECK "canvas: fill clipped at all edges (negative coordinates)"
+        mov     eax, 8                  ; отсечение [8, 16) × [0, 16)
+        xor     edx, edx
+        mov     ecx, 16
+        mov     esi, ST_CV_H
+        call    cv_set_clip
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, ST_CV_W
+        mov     esi, ST_CV_H
+        mov     bl, 2
+        call    cv_fill
+        ST_CVPX 7, 8, 0, .clip_bad
+        ST_CVPX 8, 8, 2, .clip_bad
+        ST_CVPX 15, 8, 2, .clip_bad
+        ST_CVPX 16, 8, 0, .clip_bad
+.clip_bad:
+        ST_CHECK "canvas: clip rectangle"
+        mov     eax, st_cv_buf
+        mov     ecx, ST_CV_W
+        mov     edx, ST_CV_H
+        call    cv_init                 ; отсечение — снова весь холст
+        mov     eax, 20
+        mov     edx, 2
+        mov     ecx, 30
+        mov     esi, 7
+        mov     bl, 12
+        call    cv_line
+        ST_CVPX 20, 2, 12, .line_bad
+        ST_CVPX 30, 7, 12, .line_bad
+.line_bad:
+        ST_CHECK "canvas: line endpoints"
+        mov     eax, -2                 ; картинка 4 × 4 с (−2, −2): в (0, 0)
+        mov     edx, -2                 ; попадает её точка (2, 2)
+        mov     ecx, 4
+        mov     esi, 4
+        mov     edi, st_cv_src
+        mov     ebx, 4
+        call    cv_blit
+        ST_CVPX 0, 0, 0x22, .blit_bad
+        ST_CVPX 1, 1, 0x33, .blit_bad
+        ST_CVPX 2, 2, 7, .blit_bad      ; (за картинкой — прежнее)
+.blit_bad:
+        ST_CHECK "canvas: blit clipped, source offset accordingly"
+
+        ; --- Оконная система ---
+        call    wm_start
+        jc      .start_bad
+        cmp     byte [wm_active], 1
+        jne     .start_bad
+        cmp     byte [vga_mode], VGA_MODE_GFX
+.start_bad:
+        ST_CHECK "wm_start: graphics on, screen buffer allocated"
+        ST_PX   10, 10, WM_DESKTOP, .desk_bad
+.desk_bad:
+        ST_CHECK "empty desktop composed and blitted to the VGA planes"
+        mov     eax, 50                 ; окно A: (50, 50), 100 × 60
+        mov     edx, 50
+        mov     ecx, 100
+        mov     esi, 60
+        mov     edi, st_wm_title_a
+        mov     ebx, proc0
+        call    wm_create
+        jc      .create_bad
+        mov     [st_wm_id_a], eax
+        mov     eax, 100                ; окно B: (100, 80), 100 × 60
+        mov     edx, 80
+        mov     ecx, 100
+        mov     esi, 60
+        mov     edi, st_wm_title_b
+        mov     ebx, proc0
+        call    wm_create
+        jc      .create_bad
+        mov     [st_wm_id_b], eax
+        cmp     eax, [st_wm_id_a]
+        je      .create_bad
+        mov     ebx, proc0
+        call    wm_get
+        mov     [st_wm_b], esi
+        mov     eax, [st_wm_id_a]
+        call    wm_get
+        mov     [st_wm_a], esi
+        mov     eax, [esi + win.slot]   ; фокус — у нового (B)
+        cmp     eax, [wm_focus]
+        je      .create_bad
+.create_ok:
+        cmp     eax, eax
+.create_bad:
+        ST_CHECK "wm_create: two windows, the new one on top and focused"
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, 2000
+        mov     esi, 50
+        mov     edi, st_wm_title_a
+        mov     ebx, proc0
+        call    wm_create
+        setc    al
+        cmp     al, 1
+        ST_CHECK "wm_create rejects a window larger than the screen"
+        ; Попадания
+        ST_WHIT 110, 90, [st_wm_b], HT_TITLE, .hit_bad
+        ST_WHIT 190, 90, [st_wm_b], HT_CLOSE, .hit_bad
+        ST_WHIT 205, 164, [st_wm_b], HT_GRIP, .hit_bad
+        ST_WHIT 120, 110, [st_wm_b], HT_CLIENT, .hit_bad   ; B закрывает A
+        ST_WHIT 101, 140, [st_wm_b], HT_BORDER, .hit_bad
+        ST_WHIT 60, 60, [st_wm_a], HT_TITLE, .hit_bad
+        ST_WHIT 10, 10, 0, HT_NONE, .hit_bad
+.hit_bad:
+        ST_CHECK "wm_hit: title, close, grip, client, border, desktop; top window wins"
+        ; Рисование и композиция
+        mov     esi, [st_wm_a]
+        mov     dword [st_wdraw + wdraw.op], WD_FILL
+        mov     dword [st_wdraw + wdraw.x], 0
+        mov     dword [st_wdraw + wdraw.y], 0
+        mov     dword [st_wdraw + wdraw.w], 100
+        mov     dword [st_wdraw + wdraw.h], 60
+        mov     dword [st_wdraw + wdraw.color], 4
+        mov     edi, st_wdraw
+        call    wm_draw
+        jc      .draw_bad
+        call    wm_flush
+        ST_PX   60, 100, 4, .draw_bad   ; A — красная
+        ST_PX   120, 110, 15, .draw_bad ; B поверх — белая
+        ST_PX   60, 60, WM_INACTIVE, .draw_bad
+        ST_PX   180, 90, WM_ACTIVE, .draw_bad
+.draw_bad:
+        ST_CHECK "drawing in a window buffer; overlap and title colours on screen"
+        mov     esi, [st_wm_a]
+        call    wm_raise
+        call    wm_flush
+        ST_PX   120, 110, 4, .raise_bad ; теперь A сверху
+        ST_PX   60, 60, WM_ACTIVE, .raise_bad
+        ST_PX   180, 90, WM_INACTIVE, .raise_bad
+.raise_bad:
+        ST_CHECK "wm_raise: A on top and focused; covered part shown from its buffer"
+        ; Перетаскивание B за заголовок: (180, 90) -> (200, 150)
+        ST_WMOUSE 180, 90, MP_LEFT, MP_LEFT
+        ST_WMOUSE 200, 150, MP_LEFT, 0
+        ST_WMOUSE 200, 150, 0, MP_LEFT
+        mov     esi, [st_wm_b]
+        cmp     dword [esi + win.x], 120
+        jne     .move_bad
+        cmp     dword [esi + win.y], 140
+        jne     .move_bad
+        cmp     dword [wm_drag], DRAG_NONE
+        jne     .move_bad
+        call    wm_flush
+        ST_PX   190, 90, WM_DESKTOP, .move_bad   ; старое место — рабочий стол
+        ST_PX   180, 150, WM_ACTIVE, .move_bad   ; заголовок на новом
+.move_bad:
+        ST_CHECK "drag by the title moves the window (and raises it)"
+        ; Уголок B: внешний (120, 140) 108 × 86 -> тянем на (+40, +20)
+        ST_WMOUSE 225, 223, MP_LEFT, MP_LEFT
+        cmp     dword [wm_drag], DRAG_RESIZE
+        jne     .resize_bad
+        ST_WMOUSE 265, 243, MP_LEFT, 0
+        mov     esi, [st_wm_b]
+        cmp     dword [esi + win.cw], 100 ; пока тянем — только контур
+        jne     .resize_bad
+        ST_WMOUSE 265, 243, 0, MP_LEFT
+        mov     esi, [st_wm_b]
+        cmp     dword [esi + win.cw], 140
+        jne     .resize_bad
+        cmp     dword [esi + win.ch], 80
+        jne     .resize_bad
+        call    st_wm_take
+        jc      .resize_bad
+        cmp     dword [st_wev + wevent.type], WE_RESIZE
+        jne     .resize_bad
+        cmp     word [st_wev + wevent.x], 140
+        jne     .resize_bad
+        cmp     word [st_wev + wevent.y], 80
+.resize_bad:
+        ST_CHECK "grip: outline while dragging, new size and WE_RESIZE on release"
+        ; Кнопка ×: B снаружи (120, 140) 148 × 106 -> × в (247..262, 145..160)
+        ST_WMOUSE 250, 150, MP_LEFT, MP_LEFT
+        ST_WMOUSE 250, 150, 0, MP_LEFT
+        mov     esi, [st_wm_b]
+        call    st_wm_take
+        jc      .close_bad
+        cmp     dword [st_wev + wevent.type], WE_CLOSE
+        jne     .close_bad
+        ST_WMOUSE 250, 150, MP_LEFT, MP_LEFT ; нажали и увели — не закрывать
+        ST_WMOUSE 200, 200, 0, MP_LEFT
+        mov     esi, [st_wm_b]
+        call    st_wm_take
+        jnc     .close_bad
+        cmp     eax, eax
+.close_bad:
+        ST_CHECK "close button: WE_CLOSE only when released over it"
+        ; Рабочая область B: начало (124, 162)
+        ST_WMOUSE 130, 170, MP_LEFT, MP_LEFT
+        ST_WMOUSE 20, 10, MP_LEFT, 0    ; за пределами окна — всё равно ему
+        ST_WMOUSE 25, 12, MP_LEFT, 0    ; (склеится с предыдущим)
+        ST_WMOUSE 25, 12, 0, MP_LEFT
+        mov     esi, [st_wm_b]
+        call    st_wm_take
+        jc      .client_bad
+        cmp     dword [st_wev + wevent.type], WE_MOUSE_DOWN
+        jne     .client_bad
+        cmp     word [st_wev + wevent.x], 6
+        jne     .client_bad
+        cmp     word [st_wev + wevent.y], 8
+        jne     .client_bad
+        cmp     dword [st_wev + wevent.data], MP_LEFT
+        jne     .client_bad
+        call    st_wm_take
+        jc      .client_bad
+        cmp     dword [st_wev + wevent.type], WE_MOUSE_MOVE
+        jne     .client_bad
+        cmp     word [st_wev + wevent.x], 25 - 124
+        jne     .client_bad
+        call    st_wm_take
+        jc      .client_bad
+        cmp     dword [st_wev + wevent.type], WE_MOUSE_UP
+        jne     .client_bad
+        call    st_wm_take
+        jnc     .client_bad
+        cmp     eax, eax
+.client_bad:
+        ST_CHECK "client: down, captured (merged) move outside the window, up"
+        mov     eax, 'q' | (KEY_Q << 8)
+        call    wm_key
+        jc      .key_bad
+        mov     esi, [st_wm_b]          ; фокус — у B (по нему щёлкали)
+        call    st_wm_take
+        jc      .key_bad
+        cmp     dword [st_wev + wevent.type], WE_KEY
+        jne     .key_bad
+        cmp     byte [st_wev + wevent.data], 'q'
+        jne     .key_bad
+        mov     eax, KEY_F12 << 8
+        call    wm_key
+        setc    al
+        cmp     al, 1
+.key_bad:
+        ST_CHECK "keyboard: WE_KEY to the focused window, F12 asks to leave"
+        mov     esi, [st_wm_a]
+        call    wm_destroy
+        mov     esi, [st_wm_b]
+        call    wm_destroy
+        call    st_wm_count
+        test    eax, eax
+        jnz     .destroy_bad
+        mov     eax, [st_wm_id_a]
+        mov     ebx, proc0
+        call    wm_get
+        cmp     eax, E_BADWIN
+        jne     .destroy_bad
+        call    wm_flush
+        ST_PX   120, 110, WM_DESKTOP, .destroy_bad
+.destroy_bad:
+        ST_CHECK "wm_destroy: windows gone, stale id rejected, desktop repainted"
+
+        ; --- Программа с окном ---
+        mov     esi, st_wm_prog
+        xor     eax, eax
+        xor     edx, edx
+        xor     ecx, ecx
+        call    proc_spawn
+        mov     [st_pid1], eax
+        mov     eax, 300                ; создаст окно и будет ждать
+        call    timer_sleep
+        call    wm_flush
+        call    st_wm_count
+        cmp     eax, 1
+        jne     .prog_bad
+        ST_PX   215, 190, 4, .prog_bad  ; рабочая область — красная
+        ST_PX   110, 112, WM_ACTIVE, .prog_bad
+.prog_bad:
+        ST_CHECK "wintest: window created and filled from ring 3"
+        ST_WMOUSE 210, 110, MP_LEFT, MP_LEFT ; × у окна (100, 100) 128 × 106
+        ST_WMOUSE 210, 110, 0, MP_LEFT
+        mov     eax, [st_pid1]
+        call    proc_wait
+        test    eax, eax
+        jnz     .prog_close_bad
+        call    st_wm_count
+        test    eax, eax
+.prog_close_bad:
+        ST_CHECK "wintest: error codes ok, WE_CLOSE received, window destroyed, exit 0"
+        mov     esi, st_wm_prog
+        xor     eax, eax
+        xor     edx, edx
+        xor     ecx, ecx
+        call    proc_spawn
+        mov     [st_pid1], eax
+        mov     eax, 300
+        call    timer_sleep
+        mov     eax, [st_pid1]
+        call    proc_kill
+        call    proc_wait
+        cmp     eax, EXIT_KILLED
+        jne     .kill_bad
+        call    st_wm_count
+        test    eax, eax
+.kill_bad:
+        ST_CHECK "process killed: its window removed by proc_exit"
+        call    wm_stop
+        cmp     byte [vga_mode], VGA_MODE_TEXT
+        ST_CHECK "wm_stop: back to text"
+        call    kheap_check
+        mov     eax, [heap_stat_used_blocks]
+        cmp     eax, [st_exec_blocks0]
+        ST_CHECK "no heap blocks leaked (window and screen buffers freed)"
+        mov     ebp, [st_proc_free0]
+        call    st_heap_balance
+        ST_CHECK "all memory returned to the PMM"
+        ret
+
+; st_wm_take: ESI -> win -> событие в st_wev; CF = 1 — пусто
+st_wm_take:
+        push    edi
+        mov     edi, st_wev
+        call    wm_take
+        pop     edi
+        ret
+
+; st_wm_count: EAX = число окон
+st_wm_count:
+        push    ecx
+        xor     eax, eax
+        xor     ecx, ecx
+.next:
+        cmp     dword [wm_windows + ecx * 4], 0
+        je      .skip
+        inc     eax
+.skip:
+        inc     ecx
+        cmp     ecx, WM_MAX_WINDOWS
+        jb      .next
+        pop     ecx
+        ret
+
+        section .rodata
+st_wm_title_a   db 'A', 0
+st_wm_title_b   db 'B', 0
+st_wm_prog      db '/BIN/WINTEST.EXE', 0
+st_cv_src       db 0x00, 0x01, 0x02, 0x03
+                db 0x10, 0x11, 0x12, 0x13
+                db 0x20, 0x21, 0x22, 0x23
+                db 0x30, 0x31, 0x32, 0x33
+
+        section .bss
+        alignb  4
+st_cv           resb canvas_size
+st_cv_buf       resb ST_CV_W * ST_CV_H
+st_wm_ev        resb mouse_event_size
+st_wev          resb wevent_size
+st_wdraw        resb wdraw_size
+st_wm_id_a      resd 1
+st_wm_id_b      resd 1
+st_wm_a         resd 1
+st_wm_b         resd 1
+
+        section .text

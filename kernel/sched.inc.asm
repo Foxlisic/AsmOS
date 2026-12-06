@@ -75,6 +75,7 @@ struc proc
 .slice          resd 1                  ; остаток кванта
 .brk_start      resd 1                  ; куча программы (SYS_SBRK)
 .brk            resd 1
+.wm_chan        resd 1                  ; канал: события его окон (адрес поля)
 .fds            resd PROC_FDS
 .name           resb PROC_NAME_LEN
 endstruc
@@ -687,6 +688,7 @@ proc_exit:
         jb      .fd
         call    fs_lock_release
         cli
+        call    wm_proc_exit            ; окна процесса — убрать
         call    proc_free_user
         ; Потомки становятся сиротами: их уберёт ядро
         mov     eax, [ebx + proc.pid]

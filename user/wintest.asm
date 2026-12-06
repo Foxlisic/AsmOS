@@ -1,0 +1,85 @@
+; ============================================================================
+;  AsmOS — user/wintest.asm
+;  Проверка оконных вызовов изнутри программы (для самопроверки ядра):
+;  ошибки — ожидаемые коды, окно — создаётся и закрашивается красным (4),
+;  затем программа ждёт WE_CLOSE (до 5 с). Код возврата: 0 — всё верно,
+;  иначе номер проверки. Только на диске (/BIN/WINTEST.EXE).
+; ============================================================================
+%include "lib.inc.asm"
+%include "win.inc.asm"
+
+%macro CHECK 2
+        cmp     eax, %2
+        je      %%ok
+        EXIT    %1
+  %%ok:
+%endmacro
+
+start:
+        ; 1. рисовать в несуществующем окне
+        mov     dword [win_id], 0x1234
+        mov     bl, 1
+        call    wd_pixel
+        CHECK   1, -E_BADWIN
+        ; 2. окно больше экрана
+        mov     eax, 0
+        mov     edx, 0
+        mov     ecx, 2000
+        mov     esi, 100
+        mov     edi, title
+        call    win_create
+        CHECK   2, -E_INVAL
+        ; 3. окно 120 × 80 в (100, 100)
+        mov     eax, 100
+        mov     edx, 100
+        mov     ecx, 120
+        mov     esi, 80
+        mov     edi, title
+        call    win_create
+        test    eax, eax
+        jg      .c4
+        EXIT    3
+.c4:    ; 4. закрасить красным
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, 120
+        mov     esi, 80
+        mov     bl, 4
+        call    wd_fill
+        CHECK   4, 0
+        ; 5. текст по указателю в память ядра
+        xor     eax, eax
+        xor     edx, edx
+        mov     esi, 0x100000
+        mov     bx, 0xFF0F
+        call    wd_text
+        CHECK   5, -E_FAULT
+        ; 6. неизвестная команда рисования
+        mov     dword [wd + wdraw.op], 99
+        mov     bl, 1
+        call    wd_send
+        CHECK   6, -E_INVAL
+        ; 7. событий пока нет (не ждать)
+        xor     edx, edx
+        call    win_wait
+        CHECK   7, 0
+        ; 8. ждать WE_CLOSE: его пошлёт самопроверка ядра (щелчок по ×)
+.wait:
+        mov     edx, 5000
+        call    win_wait
+        CHECK   8, 1
+        cmp     dword [wev + wevent.type], WE_CLOSE
+        jne     .wait                   ; (движение мыши и т. п. — мимо)
+        mov     eax, [wev + wevent.win]
+        CHECK   9, [win_id]
+        ; 10. закрыть; второй раз — уже нет такого окна
+        call    win_destroy
+        CHECK   10, 0
+        call    win_destroy
+        CHECK   11, -E_BADWIN
+        EXIT    0
+
+        section .data
+title   db 'wintest', 0
+
+        PE_END

@@ -65,6 +65,8 @@ monitor:
         ; Кроме run: монитор ждёт программу, а ей может быть нужна fs
         cmp     dword [ebx + 4], cmd_run
         je      .no_lock
+        cmp     dword [ebx + 4], cmd_wm ; (wm тоже ждёт программы)
+        je      .no_lock
         call    fs_lock_acquire
         call    [ebx + 4]
         call    fs_lock_release
@@ -878,6 +880,7 @@ monitor_commands:
         dd      str_cmd_gfx,    cmd_gfx,    str_help_gfx
         dd      str_cmd_vga,    cmd_vga,    str_help_vga
         dd      str_cmd_mouse,  cmd_mouse,  str_help_mouse
+        dd      str_cmd_wm,     cmd_wm,     str_help_wm
         dd      str_cmd_progs,  cmd_progs,  str_help_progs
         dd      str_cmd_run,    cmd_run,    str_help_run
         dd      str_cmd_ps,     cmd_ps,     str_help_ps
@@ -925,6 +928,8 @@ str_cmd_progs   db 'progs', 0
 str_cmd_gfx     db 'gfx', 0
 str_cmd_vga     db 'vga', 0
 str_cmd_mouse   db 'mouse', 0
+str_cmd_wm      db 'wm', 0
+str_help_wm     db 'wm [program ...] - window system (default: winhello clock wpaint; F12 - exit)', 0
 str_help_mouse  db 'mouse [info] - paint with the PS/2 mouse in 640x480 (Esc - exit)', 0
 str_help_gfx    db 'graphics 640x480x16 test picture (any key - back to text)', 0
 str_help_vga    db 'VGA registers: now and as left by BIOS', 0

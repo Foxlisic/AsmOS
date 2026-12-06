@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 17
+;  AsmOS — шаг 18
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -398,6 +398,8 @@ print_system_info:
 %include "kernel/exec.inc.asm"
 %include "kernel/vga.inc.asm"
 %include "kernel/mouse.inc.asm"
+%include "kernel/canvas.inc.asm"
+%include "kernel/wm.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
@@ -406,12 +408,14 @@ print_system_info:
 %include "kernel/proccmd.inc.asm"
 %include "kernel/vgacmd.inc.asm"
 %include "kernel/mousecmd.inc.asm"
+%include "kernel/wmcmd.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
   %include "kernel/proctest.inc.asm"
   %include "kernel/exectest.inc.asm"
   %include "kernel/vgatest.inc.asm"
   %include "kernel/mousetest.inc.asm"
+  %include "kernel/wmtest.inc.asm"
 %endif
 
 ; ============================================================================

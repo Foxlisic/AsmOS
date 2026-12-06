@@ -716,6 +716,243 @@ sbrk_unmap:
         popad
         ret
 
+; ============================================================================
+;  Окна (шаг 18): тонкая прослойка над kernel/wm.inc.asm — проверить
+;  аргументы и указатели программы, найти окно (только своё)
+; ============================================================================
+
+; SYS_WIN_CREATE: EBX = x | y << 16, ECX = ширина | высота << 16, EDX -> заголовок
+sys_win_create:
+        sub     esp, SYS_PATH_MAX
+        mov     esi, edx
+        mov     edi, esp
+        call    user_strcpy             ; заголовок -> ядро
+        jc      .done
+        movsx   eax, bx                 ; x, y — со знаком
+        sar     ebx, 16
+        mov     edx, ebx
+        movzx   esi, cx
+        shr     ecx, 16
+        xchg    ecx, esi                ; ECX = ширина, ESI = высота
+        mov     edi, esp
+        mov     ebx, [cur_proc]
+        call    wm_create
+.done:
+        lea     esp, [esp + SYS_PATH_MAX]
+        ret
+
+; SYS_WIN_DESTROY: EBX = id
+sys_win_destroy:
+        mov     eax, ebx
+        mov     ebx, [cur_proc]
+        call    wm_get
+        jc      .done
+        call    wm_destroy
+        xor     eax, eax
+.done:
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_WIN_DRAW: EBX = id, ECX -> wdraw
+;  Команда копируется в ядро; строка WD_TEXT — тоже; точки WD_BLIT
+;  читаются прямо из памяти программы (проверив весь прямоугольник).
+; ----------------------------------------------------------------------------
+sys_win_draw:
+        sub     esp, wdraw_size + SYS_PATH_MAX
+        mov     ebp, ebx                ; id
+        mov     eax, ecx
+        mov     esi, ecx
+        mov     ecx, wdraw_size
+        xor     edx, edx
+        call    user_check
+        jc      .fault
+        mov     edi, esp
+        rep     movsb                   ; команда -> ядро
+        mov     eax, [esp + wdraw.op]
+        cmp     eax, WD_TEXT
+        je      .text
+        cmp     eax, WD_BLIT
+        jne     .draw
+        ; Точки: w × h байт (размеры — в пределах экрана)
+        mov     ecx, [esp + wdraw.w]
+        cmp     ecx, GFX_WIDTH
+        ja      .inval
+        mov     eax, [esp + wdraw.h]
+        cmp     eax, GFX_HEIGHT
+        ja      .inval
+        imul    ecx, eax
+        mov     eax, [esp + wdraw.ptr]
+        xor     edx, edx
+        call    user_check
+        jc      .fault
+        jmp     .draw
+.text:
+        mov     esi, [esp + wdraw.ptr]
+        lea     edi, [esp + wdraw_size]
+        call    user_strcpy
+        jc      .done
+        mov     [esp + wdraw.ptr], edi
+.draw:
+        mov     eax, ebp
+        mov     ebx, [cur_proc]
+        call    wm_get                  ; ESI -> win
+        jc      .done
+        mov     edi, esp
+        call    wm_draw
+        jc      .done
+        xor     eax, eax
+        jmp     .done
+.inval:
+        mov     eax, E_INVAL
+        stc
+        jmp     .done
+.fault:
+        mov     eax, E_FAULT
+        stc
+.done:
+        lea     esp, [esp + wdraw_size + SYS_PATH_MAX]
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_WIN_EVENT: EBX = id (0 — любое своё окно), ECX -> wevent,
+;  EDX = ожидание в мс (0 — не ждать, -1 — сколько угодно)
+;  Выход: 1 — событие в буфере, 0 — время вышло
+;  Процесс спит на канале proc.wm_chan; wm_post будит.
+; ----------------------------------------------------------------------------
+sys_win_event:
+        sub     esp, wevent_size
+        mov     ebp, ecx                ; EBP -> буфер программы
+        mov     eax, ecx
+        mov     ecx, wevent_size
+        push    edx
+        mov     dl, 1
+        call    user_check
+        pop     edx
+        jc      .fault
+        ; Срок: EDI = тик, до которого ждать; 0 — без срока; -1 — не ждать
+        xor     edi, edi
+        cmp     edx, -1
+        je      .deadline
+        mov     eax, edx
+        add     eax, TIMER_MS - 1
+        xor     edx, edx
+        mov     ecx, TIMER_MS
+        div     ecx
+        mov     edi, eax
+        add     edi, [timer_ticks]
+        test    eax, eax
+        jnz     .deadline
+        mov     edi, -1                 ; -1 — «не ждать»
+.deadline:
+        push    edi                     ; [esp] = срок, [esp + 4] = событие
+.again:
+        cli                             ; проверка и сон — без прерываний
+        mov     eax, ebx                ; между ними (событие не потеряется)
+        call    sys_win_take
+        jnc     .got
+        cmp     eax, E_NOEVENT_INTERNAL
+        jne     .error
+        mov     esi, [cur_proc]
+        cmp     dword [esi + proc.killed], 0
+        jne     .intr
+        mov     edx, [esp]
+        cmp     edx, -1
+        je      .none                   ; не ждать
+        test    edx, edx
+        jz      .sleep                  ; без срока
+        sub     edx, [timer_ticks]
+        jle     .none
+.sleep:
+        lea     eax, [esi + proc.wm_chan]
+        call    sched_sleep
+        jmp     .again
+.got:
+        sti
+        mov     esi, esp
+        add     esi, 4
+        mov     edi, ebp
+        mov     ecx, wevent_size / 4
+        rep     movsd
+        mov     eax, 1
+        clc
+        jmp     .done
+.none:
+        sti
+        xor     eax, eax
+        clc
+        jmp     .done
+.intr:
+        sti
+        mov     eax, E_INTR
+        stc
+        jmp     .done
+.error:
+        sti
+        stc
+.done:
+        lea     esp, [esp + 4 + wevent_size]
+        ret
+.fault:
+        add     esp, wevent_size
+        mov     eax, E_FAULT
+        stc
+        ret
+
+E_NOEVENT_INTERNAL equ -1               ; (внутренний: событий нет)
+
+; sys_win_take: EAX = id (0 — любое окно текущего процесса), событие ->
+; [esp + 4] вызывающего (буфер над адресом возврата и сроком).
+; CF = 1 — EAX = E_NOEVENT_INTERNAL (пусто) / E_NOWM / E_BADWIN
+sys_win_take:
+        push    ebx
+        push    ecx
+        push    esi
+        push    edi
+        lea     edi, [esp + 16 + 4 + 4] ; буфер события вызывающего
+        mov     ebx, [cur_proc]
+        test    eax, eax
+        jz      .any
+        call    wm_get
+        jc      .fail
+        call    wm_take
+        jnc     .ok
+        jmp     .empty
+.any:
+        cmp     byte [wm_active], 0
+        je      .nowm
+        xor     ecx, ecx
+.next:
+        mov     esi, [wm_windows + ecx * 4]
+        test    esi, esi
+        jz      .skip
+        cmp     [esi + win.owner], ebx
+        jne     .skip
+        call    wm_take
+        jnc     .ok
+.skip:
+        inc     ecx
+        cmp     ecx, WM_MAX_WINDOWS
+        jb      .next
+.empty:
+        mov     eax, E_NOEVENT_INTERNAL
+.fail:
+        pop     edi
+        pop     esi
+        pop     ecx
+        pop     ebx
+        stc
+        ret
+.nowm:
+        mov     eax, E_NOWM
+        jmp     .fail
+.ok:
+        pop     edi
+        pop     esi
+        pop     ecx
+        pop     ebx
+        clc
+        ret
+
         section .rodata
         align   4
 sys_table:
@@ -735,6 +972,10 @@ sys_table:
         dd      sys_mkdir               ; 13 SYS_MKDIR
         dd      sys_remove              ; 14 SYS_REMOVE
         dd      sys_seek                ; 15 SYS_SEEK
+        dd      sys_win_create          ; 16 SYS_WIN_CREATE
+        dd      sys_win_destroy         ; 17 SYS_WIN_DESTROY
+        dd      sys_win_draw            ; 18 SYS_WIN_DRAW
+        dd      sys_win_event           ; 19 SYS_WIN_EVENT
 %if ($ - sys_table) / 4 != SYS_COUNT
   %error "sys_table does not match SYS_COUNT"
 %endif
