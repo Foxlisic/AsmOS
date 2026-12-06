@@ -312,6 +312,7 @@ call  paging_init "Страничная организация: «один в о
 call  kheap_init "Куча ядра: окно 0x30000000, первые 16 КиБ"
 step  -          "Разрешить NMI; STI — прерывания пошли"
 call  ata_init   "Диски: IDENTIFY, прерывания IRQ 14/15, сторож на тике"
+call  fs_init    "Файловая система: загрузочный раздел FAT16, FAT — в память"
 call  interrupt  "С этого момента в любой момент: прерывание"
 step  -          "[SELFTEST] самопроверка и выход из QEMU"
 step  -          "print_system_info: сведения из boot_info"
@@ -750,6 +751,97 @@ ret   "возврат"
 end
 
 # ============================================================================
+#  FAT16 — kernel/fat.inc.asm
+# ============================================================================
+proc fs_init kernel/fat.inc.asm fs_init "fs_init — смонтировать раздел"
+step  fs_init    "Прочитать загрузочный сектор раздела (boot_info.part_lba)"
+check -          "BPB разумен: 512 байт в секторе, кластер — степень двойки…" fail=.bad "Сообщение, том не смонтирован"
+step  .total     "FAT, корень, данные: где лежат; кластеров данных"
+check -          "Кластеров 4085..65524 — FAT16?" fail=.bad "Не FAT16"
+step  .no_label  "Метка и серийный номер тома"
+loop  .fat_chunk "Копия FAT целиком — в кучу (цепочки потом без диска)"
+ret   "fs_mounted = 1"
+end
+
+proc fs_open kernel/fat.inc.asm fs_open "fs_open — открыть по пути"
+| FILE_ID = (поколение << 5) | ячейка. Имена — без учёта регистра, длинные и короткие.
+check -          "Путь от корня (или база = 0)?" else=.walk "Нет — fs_reopen: копия каталога-основы"
+call  fs_open_root "Начать с корня"
+loop  .component "Следующий компонент пути; «.» — пропустить, «..» в корне — пропустить"
+check .lookup    "Текущий — каталог?" fail=.notdir "FS_E_NOTDIR"
+call  fs_dir_find_h "Найти имя: курсор на элемент" 
+check -          "Нашли?" fail=.notfound "FS_E_NOTFOUND"
+call  fs_open_at "Открыть элемент; родителя закрыть"
+step  .done      "Путь кончился"
+ret   "EAX = FILE_ID"
+end
+
+proc fs_open_root kernel/fat.inc.asm fs_open_root "fs_open_root — корень"
+step  fs_open_root "fs_alloc: дескриптор в куче, ячейка, поколение"
+call  fs_build_index "Прочитать каталог, построить указатель"
+ret   "EAX = FILE_ID"
+end
+
+proc fs_open_at kernel/fat.inc.asm fs_open_at "fs_open_at — элемент под курсором"
+check -          "Курсор внутри каталога?" fail=.empty "FS_E_EMPTY"
+call  fs_fill    "Новый дескриптор: поля записи, имена"
+check -          "Это каталог?" else=.opened "Файл: позиция 0"
+call  fs_build_index "Указатель нового каталога"
+ret   "EAX = FILE_ID"
+end
+
+proc fs_build_index kernel/fat.inc.asm fs_build_index "fs_build_index — указатель каталога"
+| Видимые элементы: файлы, подкаталоги и «..». Элемент — номер короткой записи и первой записи длинного имени.
+step  fs_build_index "Записей не больше, чем вмещают корень или цепочка кластеров"
+loop  .entry     "fs_raw: очередная 32-байтная запись"
+check -          "00h — конец каталога?" fail=.done "Дальше записей нет"
+step  -          "E5h — удалена; 0Fh — длинное имя (запомнить начало); метка тома и «.» — пропустить"
+step  .visible   "Короткая запись: элемент в указатель"
+ret   "count, курсор = 0"
+end
+
+proc fs_fill kernel/fat.inc.asm fs_fill "fs_fill — сведения об элементе"
+step  fs_fill    "Короткая запись: атрибуты, даты, кластер, размер"
+step  .size      "fs_format_short: «NAME.EXT» и имя с флагами строчных букв"
+step  -          "Контрольная сумма короткого имени"
+call  fs_read_lfn "Есть длинное имя — собрать"
+ret   "возврат"
+end
+
+proc fs_read_lfn kernel/fat.inc.asm fs_read_lfn "fs_read_lfn — длинное имя"
+| Части лежат в обратном порядке, по 13 символов UCS-2; старше FFh — '?'.
+loop  .part      "Запись j: атрибут 0Fh, сумма = короткой, номер = n − j"
+check -          "Всё сходится?" fail=.bad "Имя остаётся коротким"
+loop  .char      "13 символов части — на место (номер − 1) × 13"
+step  -          "Имя цело — в дескриптор"
+ret   "возврат"
+end
+
+proc fs_read kernel/fat.inc.asm fs_read "fs_read — чтение файла"
+check -          "Это файл?" fail=.isdir "FS_E_ISDIR"
+step  .count     "Не дальше конца файла"
+loop  .chunk     "Кластер под позицией: fs_seek_cluster"
+check -          "Позиция на границе сектора и нужен целый сектор?" else=.partial "Часть сектора: через буфер дескриптора"
+step  -          "Целые секторы до конца кластера — ata_read_sync прямо в буфер"
+step  .advance   "Сдвинуть позицию"
+ret   "EAX = прочитано"
+end
+
+proc fs_seek_cluster kernel/fat.inc.asm fs_seek_cluster "fs_seek_cluster — кластер N цепочки"
+check -          "Запомненный кластер не дальше нужного?" else=.from_first "Нет — от первого"
+loop  .step      "fat_next по копии FAT до нужного номера"
+check -          "Цепочка не кончилась раньше?" fail=.short "FS_E_RANGE / FS_E_CORRUPT"
+ret   "EAX = кластер"
+end
+
+proc fs_dir_find_h kernel/fat.inc.asm fs_dir_find_h "fs_dir_find — найти имя"
+loop  .next      "fs_fill каждого элемента"
+check -          "Совпадает длинное или короткое имя (без регистра)?" else=.skip "Нет — дальше"
+step  .found     "Курсор на найденном"
+ret   "CF = 0"
+end
+
+# ============================================================================
 #  Монитор ядра — kernel/monitor.inc.asm
 # ============================================================================
 proc monitor kernel/monitor.inc.asm monitor "monitor — монитор ядра"
@@ -766,6 +858,17 @@ call  cmd_membench "или membench"
 call  cmd_vm       "или vm"
 call  cmd_heaptest "или heaptest"
 call  cmd_sector   "или sector"
+call  cmd_walk     "или walk"
+end
+
+proc cmd_walk kernel/fscmd.inc.asm cmd_walk "walk — ходить по каталогу"
+step  .start     "Открыть каталог (путь или текущий)"
+step  .show      "fs_dir_info под курсором — строка элемента"
+loop  .key       "Клавиша: ↓/↑ — fs_dir_next / fs_dir_prev, Home/End — fs_dir_seek"
+step  .up        "Backspace — fs_dir_find(«..»), затем как Enter"
+call  fs_open_at "Enter: каталог — войти (старый закрыть), файл — показать stat"
+step  .close     "Esc — закрыть каталог"
+ret   "возврат"
 end
 
 proc cmd_sector kernel/disktest.inc.asm cmd_sector "sector — чтение сектора по шагам"

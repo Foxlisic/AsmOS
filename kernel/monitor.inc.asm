@@ -30,6 +30,7 @@ STATUS_ATTR         equ ATTR(COLOR_BLACK, COLOR_LIGHT_GRAY)
 ; ----------------------------------------------------------------------------
 monitor:
         mov     dword [kbd_idle_hook], status_update
+        mov     word [mon_cwd_path], '/' ; текущий каталог — корень
         KPRINTF `\nKernel monitor. Type 'help' for the list of commands.\n`
 .loop:
         mov     al, ATTR(COLOR_LIGHT_GREEN, COLOR_BLACK)
@@ -815,6 +816,13 @@ monitor_commands:
         dd      str_cmd_disk,   cmd_disk,   str_help_disk
         dd      str_cmd_sector, cmd_sector, str_help_sector
         dd      str_cmd_disktest, cmd_disktest, str_help_disktest
+        dd      str_cmd_vol,    cmd_vol,    str_help_vol
+        dd      str_cmd_ls,     cmd_ls,     str_help_ls
+        dd      str_cmd_cd,     cmd_cd,     str_help_cd
+        dd      str_cmd_pwd,    cmd_pwd,    str_help_pwd
+        dd      str_cmd_cat,    cmd_cat,    str_help_cat
+        dd      str_cmd_stat,   cmd_stat,   str_help_stat
+        dd      str_cmd_walk,   cmd_walk,   str_help_walk
         dd      str_cmd_clear,  cmd_clear,  str_help_clear
         dd      str_cmd_reboot, cmd_reboot, str_help_reboot
         dd      0
@@ -838,6 +846,13 @@ str_cmd_disks   db 'disks', 0
 str_cmd_disk    db 'disk', 0
 str_cmd_sector  db 'sector', 0
 str_cmd_disktest db 'disktest', 0
+str_cmd_vol     db 'vol', 0
+str_cmd_ls      db 'ls', 0
+str_cmd_cd      db 'cd', 0
+str_cmd_pwd     db 'pwd', 0
+str_cmd_cat     db 'cat', 0
+str_cmd_stat    db 'stat', 0
+str_cmd_walk    db 'walk', 0
 str_cmd_clear   db 'clear', 0
 str_cmd_reboot  db 'reboot', 0
 str_help_help   db 'this list', 0
@@ -857,6 +872,13 @@ str_help_disks  db 'hard disks and driver counters', 0
 str_help_disk   db 'disk <n> - select a disk for sector/disktest', 0
 str_help_sector db 'sector <lba> [256] - show half of a sector', 0
 str_help_disktest db 'disktest [w] - read speed; w: write test', 0
+str_help_vol    db 'mounted FAT16 volume', 0
+str_help_ls     db 'ls [path] - list a directory', 0
+str_help_cd     db 'cd [path] - change the monitor directory', 0
+str_help_pwd    db 'current monitor directory', 0
+str_help_cat    db 'cat <path> - show a file (first 4 KB)', 0
+str_help_stat   db 'stat <path> - everything about a file', 0
+str_help_walk   db 'walk [path] - walk a directory with arrow keys', 0
 str_help_clear  db 'clear the screen', 0
 str_help_reboot db 'reboot the machine (also Ctrl+Alt+Del)', 0
 

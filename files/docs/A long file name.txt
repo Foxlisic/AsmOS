@@ -1,0 +1,2 @@
+A file with a long name.
+Long names are stored in extra directory entries before the short one.

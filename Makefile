@@ -78,6 +78,7 @@ KRN_BIN   := $(BUILD)/kernel.sys
 PART_IMG  := $(BUILD)/part.img
 DISK_IMG  := $(DISK)/asmos.img
 FILES     := $(BUILD)/files.stamp
+TESTFILES := $(BUILD)/testfiles.stamp
 
 # --- Геометрия диска ---------------------------------------------------------
 # Диск 32 цилиндра × 16 головок × 63 сектора = 32256 секторов (15,75 МиБ).
@@ -173,11 +174,29 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 # файловой системы. Метка $(FILES) — пустой файл, его время изменения
 # говорит make, когда копирование выполнялось в последний раз.
 #   -o  перезаписывать существующий файл без вопросов
-$(FILES): $(DISK_IMG) $(LDR_BIN) $(KRN_BIN)
+$(FILES): $(DISK_IMG) $(TESTFILES) $(LDR_BIN) $(KRN_BIN)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"
+
+# --- Тестовые файлы (шаг 12) -------------------------------------------------
+# Каталог files/ копируется в корень раздела как есть (-s — с подкаталогами):
+# короткие и длинные имена, кириллица, вложенные каталоги. Каталог MANY —
+# MANY_FILES файлов с длинными именами: он занимает несколько кластеров.
+# LC_ALL=C.UTF-8: mtools переводит имена из UTF-8 в UCS-2 длинных имён;
+# в локали C кириллица записалась бы побайтно, мусором.
+# Своя метка: при пересборке ядра тестовые файлы не переписываются.
+TEST_SRC   := $(shell find files -type f | sed 's/ /\\ /g')
+MANY_FILES := 100
+
+$(TESTFILES): $(DISK_IMG) $(TEST_SRC)
+	LC_ALL=C.UTF-8 mcopy -o -s -i $(FATVOL) files/* ::/
+	mmd -i $(FATVOL) ::MANY 2>/dev/null || true
+	for i in $$(seq 1 $(MANY_FILES)); do \
+	    printf 'file %s\n' $$i | mcopy -o -i $(FATVOL) - "::MANY/file number $$i.txt"; \
+	done
+	touch $@
 
 # --- Запуск ------------------------------------------------------------------
 QEMUDISK  = -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
@@ -300,7 +319,8 @@ $(SCHEMA_HTML): $(SCHEMA_SRC) $(SCHEMA_AWK) $(SCHEMA_VIEWER) $(ALL_ASM) | $(BUIL
 
 # --- Диагностика -------------------------------------------------------------
 ls: $(FILES)
-	mdir -i $(FATVOL) ::
+	LC_ALL=C.UTF-8 mdir -i $(FATVOL) ::
+	LC_ALL=C.UTF-8 mdir -i $(FATVOL) ::docs
 
 fat: $(FILES)
 	mshowfat -i $(FATVOL) ::LOADER.SYS ::KERNEL.SYS

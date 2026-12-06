@@ -1,0 +1,2 @@
+Hello from the AsmOS file system!
+This file has a short 8.3 name and no long name.

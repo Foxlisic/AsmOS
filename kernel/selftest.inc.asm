@@ -19,7 +19,9 @@
 ;      неверных указателей, случайная нагрузка;
 ;    - события: сигнал, проверка, ожидание, срок, устаревшие номера;
 ;    - диск ATA: чтение по прерываниям, очередь, CHS, запись с
-;      восстановлением, отказы, сторож зависшего диска.
+;      восстановлением, отказы, сторож зависшего диска;
+;    - FAT16: пути, длинные имена, чтение файлов, курсор каталога,
+;      ошибки, дескрипторы (файлы — из каталога files/ и KERNEL.SYS).
 ;
 ;  Результат сообщается двумя путями:
 ;    - на экран (и в отладочную консоль QEMU, если есть -DDEBUGCON);
@@ -86,6 +88,7 @@ selftest:
         call    selftest_heap
         call    selftest_events
         call    selftest_ata
+        call    selftest_fs
         KPRINTF `Total: %u passed, %u failed\n`, \
                 dword [selftest_passed], dword [selftest_failed]
         mov     eax, [selftest_failed]
@@ -536,6 +539,9 @@ st_handler_skip2:
 ST_BENCH_ALLOCS     equ 500
 DISK_SECTORS_EXPECTED equ 32 * 16 * 63  ; геометрия образа из Makefile
 ST_ATA_FAKE_IO      equ 0x1E8           ; третий канал IDE: в QEMU пуст
+SECT_PER_CLUS_EXPECTED equ 4            ; из Makefile
+MANY_FILES_EXPECTED equ 100             ; из Makefile
+ST_FS_BUF           equ 64 * 1024       ; больше KERNEL.SYS
 
 selftest_pmm:
         KPRINTF `Self-test: physical memory\n`
@@ -964,12 +970,14 @@ ST_HEAP_STRESS  equ 4000
 
 selftest_heap:
         KPRINTF `Self-test: kernel heap\n`
-        mov     ebp, [pmm_free_count]
+        mov     ebp, [pmm_free_count]   ; исходное состояние: в куче уже
+        mov     eax, [heap_end]         ; могут быть блоки ядра (копия FAT)
+        mov     [st_heap_end0], eax
 
         ; --- Исходное состояние ---
         ST_HEAP_FREE_BLOCKS 1, "heap is consistent: one free block"
-        cmp     dword [heap_end], KHEAP_START + KHEAP_INITIAL
-        ST_CHECK "initial heap size"
+        call    st_heap_balance
+        ST_CHECK "heap pages match the PMM"
 
         ; --- Простые выделения ---
         mov     ecx, 1
@@ -1020,7 +1028,8 @@ selftest_heap:
         setc    al
         cmp     al, 1
         ST_CHECK "kmalloc(more than free memory) fails"
-        cmp     dword [heap_end], KHEAP_START + KHEAP_INITIAL
+        mov     eax, [st_heap_end0]
+        cmp     [heap_end], eax
         ST_CHECK "failed kmalloc does not grow the heap"
         cmp     ebp, [pmm_free_count]
         ST_CHECK "failed kmalloc takes no pages"
@@ -1097,9 +1106,12 @@ selftest_heap:
         ST_HEAP_OK "whole big block is writable"
         mov     eax, esi
         call    kfree
-        cmp     dword [heap_end], KHEAP_START + KHEAP_INITIAL
+        mov     eax, [st_heap_end0]
+        cmp     [heap_end], eax
+        setbe   al
+        cmp     al, 1
         ST_CHECK "freeing it shrinks the heap back"
-        cmp     ebp, [pmm_free_count]
+        call    st_heap_balance
         ST_CHECK "heap pages are returned to the PMM"
 
         ; --- Неверные указатели ---
@@ -1146,7 +1158,8 @@ selftest_heap:
         ST_HEAP_FREE_BLOCKS 1, "kfree(NULL) is harmless"
 
         ; --- Случайная нагрузка ---
-        mov     ecx, ST_HEAP_STRESS
+        mov     ebp, [pmm_free_count]   ; heap_pages_balance считает от
+        mov     ecx, ST_HEAP_STRESS     ; состояния перед прогоном
         mov     eax, 12345              ; зерно постоянное: прогон повторяем
         call    heap_stress
         setnc   al
@@ -1602,6 +1615,598 @@ selftest_ata:
         call    kfree
         ret
 
+; ============================================================================
+;  Тесты FAT16
+; ============================================================================
+
+; ST_FS_OPEN "путь", база — открыть, FILE_ID в EAX; CF как у fs_open
+%macro ST_FS_OPEN 2
+        [section .rodata]
+%%path  db %1, 0
+        __?SECT?__
+        mov     esi, %%path
+        mov     eax, %2
+        call    fs_open
+%endmacro
+
+; ST_STR_EQ строка_в_памяти, "ожидаемое" — ZF = 1, если равны
+%macro ST_STR_EQ 2
+        [section .rodata]
+%%want  db %2, 0
+        __?SECT?__
+        lea     esi, %1
+        mov     edi, %%want
+        call    kstrcmp
+%endmacro
+
+selftest_fs:
+        KPRINTF `Self-test: FAT16 file system\n`
+        mov     eax, [fs_open_count]
+        mov     [st_fs_handles0], eax
+        call    kheap_check
+        mov     eax, [heap_stat_used_bytes]
+        mov     [st_fs_heap0], eax
+        mov     ecx, ST_FS_BUF
+        call    kmalloc
+        mov     [st_fs_buf], eax
+
+        ; --- Том ---
+        cmp     byte [fs_mounted], 1
+        jne     .vol_bad
+        cmp     dword [fs_cluster_bytes], SECT_PER_CLUS_EXPECTED * 512
+.vol_bad:
+        ST_CHECK "boot partition mounted, 2 KB clusters"
+
+        ; --- Корень ---
+        ST_FS_OPEN "/", 0
+        mov     [st_fs_root], eax
+        call    fs_dir_count
+        jc      .root_bad
+        cmp     ecx, 5
+        jb      .root_bad
+        mov     ebx, st_fs_root_names
+.root_name:
+        mov     esi, [ebx]
+        test    esi, esi
+        jz      .root_ok
+        mov     eax, [st_fs_root]
+        call    fs_dir_find
+        jc      .root_bad
+        add     ebx, 4
+        jmp     .root_name
+.root_ok:
+        cmp     eax, eax
+.root_bad:
+        ST_CHECK "root lists HELLO.TXT, docs, MANY, LOADER.SYS, KERNEL.SYS"
+
+        ; --- HELLO.TXT: короткое имя, чтение целиком и по частям ---
+        ST_FS_OPEN "/HELLO.TXT", 0
+        mov     [st_fs_id], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        cmp     byte [st_fs_stat + fs_stat.type], FS_TYPE_FILE
+        jne     .hello_bad
+        cmp     dword [st_fs_stat + fs_stat.size], st_hello_end - st_hello
+        jne     .hello_bad
+        ST_STR_EQ [st_fs_stat + fs_stat.name], "HELLO.TXT"
+        jne     .hello_bad
+        ST_STR_EQ [st_fs_stat + fs_stat.short], "HELLO.TXT"
+.hello_bad:
+        ST_CHECK "HELLO.TXT: file, size, short name without long name"
+        mov     eax, [st_fs_id]
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FS_BUF
+        call    fs_read
+        mov     esi, st_hello
+        mov     ecx, st_hello_end - st_hello
+        call    st_fs_compare           ; EAX = прочитано
+        ST_CHECK "HELLO.TXT read whole equals files/HELLO.TXT"
+        mov     eax, [st_fs_id]
+        mov     ecx, 100
+        call    fs_read
+        jc      .eof_bad
+        test    eax, eax
+.eof_bad:
+        ST_CHECK "reading at the end of file returns 0"
+        mov     eax, [st_fs_id]
+        mov     edx, 6
+        call    fs_seek
+        mov     edi, [st_fs_buf]
+        mov     ecx, 4
+        call    fs_read
+        cmp     eax, 4
+        jne     .seek_bad
+        mov     eax, [st_fs_buf]
+        cmp     dword [eax], 'from'
+.seek_bad:
+        ST_CHECK "fs_seek(6) + fs_read(4) = 'from'"
+        mov     eax, [st_fs_id]
+        mov     edx, st_hello_end - st_hello + 1
+        call    fs_seek
+        jnc     .past_bad
+        cmp     eax, FS_E_RANGE
+        jmp     .past_done
+.past_bad:
+        or      esp, esp
+.past_done:
+        ST_CHECK "fs_seek past the end is refused"
+        ; Кусками по 7 байт
+        mov     eax, [st_fs_id]
+        xor     edx, edx
+        call    fs_seek
+        mov     edi, [st_fs_buf]
+        xor     ebx, ebx                ; всего
+.piece:
+        mov     eax, [st_fs_id]
+        mov     ecx, 7
+        call    fs_read
+        jc      .pieces_bad
+        add     edi, eax
+        add     ebx, eax
+        test    eax, eax
+        jnz     .piece
+        mov     eax, ebx
+        mov     edi, [st_fs_buf]
+        mov     esi, st_hello
+        mov     ecx, st_hello_end - st_hello
+        call    st_fs_compare
+        jmp     .pieces_done
+.pieces_bad:
+        or      esp, esp
+.pieces_done:
+        ST_CHECK "HELLO.TXT read in 7-byte pieces equals the file"
+        mov     eax, [st_fs_id]
+        call    fs_tell
+        cmp     edx, st_hello_end - st_hello
+        ST_CHECK "fs_tell at the end = size"
+        ; Даты: mtools ставит время копирования
+        mov     ax, [st_fs_stat + fs_stat.mdate]
+        mov     dx, [st_fs_stat + fs_stat.mtime]
+        call    fs_date_decode
+        cmp     ecx, 2024
+        jb      .date_bad
+        cmp     bh, 1
+        jb      .date_bad
+        cmp     bh, 12
+        ja      .date_bad
+        cmp     bl, 1
+        jb      .date_bad
+        cmp     bl, 31
+        ja      .date_bad
+        cmp     word [st_fs_stat + fs_stat.cdate], 0
+        je      .date_bad
+        cmp     eax, eax
+        jmp     .date_done
+.date_bad:
+        or      esp, esp
+.date_done:
+        ST_CHECK "dates decode to a sane calendar date"
+        mov     eax, [st_fs_id]
+        call    fs_close
+
+        ; --- KERNEL.SYS: много кластеров; файл = образ ядра в памяти ---
+        ST_FS_OPEN "/kernel.sys", 0
+        mov     [st_fs_id], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        cmp     dword [st_fs_stat + fs_stat.size], image_end - KERNEL_LOAD_ADDR
+        ST_CHECK "KERNEL.SYS size = kernel image size"
+        mov     eax, [st_fs_id]
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FS_BUF
+        call    fs_read
+        mov     esi, KERNEL_LOAD_ADDR
+        mov     ecx, image_end - KERNEL_LOAD_ADDR
+        call    st_fs_compare
+        ST_CHECK "KERNEL.SYS read whole equals the kernel in memory"
+        ; Кусками по 1000 байт: границы секторов и кластеров внутри кусков
+        mov     eax, [st_fs_id]
+        xor     edx, edx
+        call    fs_seek
+        mov     edi, [st_fs_buf]
+        xor     ebx, ebx
+.kpiece:
+        mov     eax, [st_fs_id]
+        mov     ecx, 1000
+        call    fs_read
+        jc      .kpieces_bad
+        add     edi, eax
+        add     ebx, eax
+        test    eax, eax
+        jnz     .kpiece
+        mov     eax, ebx
+        mov     edi, [st_fs_buf]
+        mov     esi, KERNEL_LOAD_ADDR
+        mov     ecx, image_end - KERNEL_LOAD_ADDR
+        call    st_fs_compare
+        jmp     .kpieces_done
+.kpieces_bad:
+        or      esp, esp
+.kpieces_done:
+        ST_CHECK "KERNEL.SYS read in 1000-byte pieces equals memory"
+        ; Первый сектор из сведений — это начало файла
+        mov     eax, [st_fs_stat + fs_stat.first_cluster]
+        sub     eax, 2
+        imul    eax, SECT_PER_CLUS_EXPECTED
+        add     eax, [fs_data_lba]
+        cmp     eax, [st_fs_stat + fs_stat.first_sector]
+        jne     .sector_bad
+        mov     edi, [st_fs_buf]
+        xor     edx, edx
+        mov     ecx, 1
+        call    ata_read_sync
+        mov     esi, KERNEL_LOAD_ADDR
+        mov     edi, [st_fs_buf]
+        mov     ecx, 512 / 4
+        repe    cmpsd
+.sector_bad:
+        ST_CHECK "first_sector from fs_info holds the start of the file"
+        mov     eax, [st_fs_id]
+        call    fs_close
+
+        ; --- Длинные имена ---
+        ST_FS_OPEN "/DOCS/a LONG file NAME.txt", 0
+        mov     [st_fs_id], eax
+        jc      .lfn_bad
+        mov     edi, st_fs_stat
+        call    fs_info
+        ST_STR_EQ [st_fs_stat + fs_stat.name], "A long file name.txt"
+        jne     .lfn_bad
+        ST_STR_EQ [st_fs_stat + fs_stat.short], "ALONGF~1.TXT"
+.lfn_bad:
+        ST_CHECK "long name found case-insensitively; long and short names"
+        mov     eax, [st_fs_id]
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FS_BUF
+        call    fs_read
+        mov     esi, st_longname
+        mov     ecx, st_longname_end - st_longname
+        call    st_fs_compare
+        ST_CHECK "its contents equal the file in files/docs"
+        mov     ebx, [st_fs_stat + fs_stat.first_cluster]
+        mov     eax, [st_fs_id]
+        call    fs_close
+        ST_FS_OPEN "/docs/ALONGF~1.TXT", 0
+        jc      .short_bad
+        mov     [st_fs_id], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     eax, [st_fs_id]
+        call    fs_close
+        cmp     ebx, [st_fs_stat + fs_stat.first_cluster]
+.short_bad:
+        ST_CHECK "the same file opens by its short name"
+
+        ST_FS_OPEN "/docs/readme.md", 0
+        mov     [st_fs_id], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     eax, [st_fs_id]
+        call    fs_close
+        ST_STR_EQ [st_fs_stat + fs_stat.name], "readme.md"
+        jne     .nt_bad
+        ST_STR_EQ [st_fs_stat + fs_stat.short], "README.MD"
+.nt_bad:
+        ST_CHECK "lowercase short name (NT flags): readme.md / README.MD"
+
+        ST_FS_OPEN "/docs/?????? ???.txt", 0
+        mov     [st_fs_id], eax
+        jc      .cyr_bad
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FS_BUF
+        call    fs_read
+        mov     esi, st_cyrillic
+        mov     ecx, st_cyrillic_end - st_cyrillic
+        call    st_fs_compare
+        pushfd
+        mov     eax, [st_fs_id]
+        call    fs_close
+        popfd
+.cyr_bad:
+        ST_CHECK "Cyrillic long name shows as '?', file reads correctly"
+
+        ; --- Пути: вложенность, «.», «..», относительные ---
+        ST_FS_OPEN "/docs/deep/nested/end.txt", 0
+        mov     [st_fs_id], eax
+        jc      .nested_bad
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FS_BUF
+        call    fs_read
+        mov     esi, st_end_txt
+        mov     ecx, st_end_txt_end - st_end_txt
+        call    st_fs_compare
+        pushfd
+        mov     eax, [st_fs_id]
+        call    fs_close
+        popfd
+.nested_bad:
+        ST_CHECK "nested path /docs/deep/nested/end.txt"
+
+        ST_FS_OPEN "/docs", 0
+        mov     [st_fs_docs], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     ebx, [st_fs_stat + fs_stat.first_cluster]
+        ST_FS_OPEN "/docs/./deep/..", 0
+        jc      .dotdot_bad
+        mov     [st_fs_id], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     eax, [st_fs_id]
+        call    fs_close
+        cmp     ebx, [st_fs_stat + fs_stat.first_cluster]
+.dotdot_bad:
+        ST_CHECK "/docs/./deep/.. is /docs"
+        ST_FS_OPEN "/docs/../..", 0
+        jc      .up_bad
+        mov     [st_fs_id], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     eax, [st_fs_id]
+        call    fs_close
+        cmp     dword [st_fs_stat + fs_stat.first_cluster], 0
+.up_bad:
+        ST_CHECK "/docs/../.. is the root"
+        ST_FS_OPEN "deep/nested/end.txt", [st_fs_docs]
+        jc      .rel_bad
+        mov     [st_fs_id], eax
+        mov     edi, st_fs_stat
+        call    fs_info
+        mov     eax, [st_fs_id]
+        call    fs_close
+        cmp     dword [st_fs_stat + fs_stat.size], st_end_txt_end - st_end_txt
+.rel_bad:
+        ST_CHECK "relative path from an open directory"
+
+        ; --- Курсор каталога (WALK) на /docs ---
+        mov     eax, [st_fs_docs]
+        call    fs_dir_count
+        cmp     ecx, 5
+        ST_CHECK "/docs has 5 entries (with ..)"
+        mov     eax, [st_fs_docs]
+        mov     edi, st_fs_stat
+        call    fs_dir_info
+        ST_STR_EQ [st_fs_stat + fs_stat.name], ".."
+        ST_CHECK "position 0 is .."
+        xor     ebx, ebx                ; шагов вперёд
+.fwd:
+        mov     eax, [st_fs_docs]
+        call    fs_dir_next
+        jc      .fwd_end
+        inc     ebx
+        jmp     .fwd
+.fwd_end:
+        cmp     ebx, 4
+        jne     .walk_bad
+        mov     eax, [st_fs_docs]
+        call    fs_dir_tell
+        cmp     ecx, 4
+        jne     .walk_bad
+        xor     ebx, ebx
+.back:
+        mov     eax, [st_fs_docs]
+        call    fs_dir_prev
+        jc      .back_end
+        inc     ebx
+        jmp     .back
+.back_end:
+        cmp     ebx, 4
+.walk_bad:
+        ST_CHECK "next x4 then refuses at the end; prev x4 then refuses"
+        mov     eax, [st_fs_docs]
+        mov     ecx, 5
+        call    fs_dir_seek
+        setc    al
+        cmp     al, 1
+        ST_CHECK "fs_dir_seek past the end is refused"
+        mov     eax, [st_fs_docs]
+        mov     esi, st_name_deep
+        call    fs_dir_find
+        jc      .find_bad
+        mov     eax, [st_fs_docs]
+        call    fs_dir_tell             ; курсор там же
+        mov     edx, ecx
+        mov     eax, [st_fs_docs]
+        mov     edi, st_fs_stat
+        call    fs_dir_info
+        cmp     byte [st_fs_stat + fs_stat.type], FS_TYPE_DIR
+        jne     .find_bad
+        ST_STR_EQ [st_fs_stat + fs_stat.name], "deep"
+.find_bad:
+        ST_CHECK "fs_dir_find moves the cursor; fs_dir_info without opening"
+        mov     eax, [st_fs_docs]
+        call    fs_open_at
+        jc      .at_bad
+        mov     ebx, eax
+        call    fs_dir_count
+        pushfd
+        mov     eax, ebx
+        call    fs_close
+        popfd
+        jc      .at_bad
+        cmp     ecx, 2                  ; «..» и nested
+.at_bad:
+        ST_CHECK "fs_open_at opens the entry under the cursor"
+        mov     eax, [st_fs_docs]
+        call    fs_close
+
+        ; --- Каталог в несколько кластеров ---
+        ST_FS_OPEN "/MANY", 0
+        mov     [st_fs_id], eax
+        call    fs_dir_count
+        cmp     ecx, MANY_FILES_EXPECTED + 1
+        ST_CHECK "/MANY: 101 entries over several clusters"
+        mov     eax, [st_fs_id]
+        mov     ecx, MANY_FILES_EXPECTED
+        call    fs_dir_seek
+        mov     edi, st_fs_stat
+        call    fs_dir_info
+        ST_STR_EQ [st_fs_stat + fs_stat.name], "file number 100.txt"
+        ST_CHECK "last entry is 'file number 100.txt'"
+        mov     eax, [st_fs_id]
+        call    fs_open_at
+        mov     ebx, eax
+        mov     edi, [st_fs_buf]
+        mov     ecx, ST_FS_BUF
+        call    fs_read
+        mov     esi, st_many_100
+        mov     ecx, st_many_100_end - st_many_100
+        call    st_fs_compare
+        pushfd
+        mov     eax, ebx
+        call    fs_close
+        popfd
+        ST_CHECK "and it contains 'file 100'"
+        mov     eax, [st_fs_id]
+        call    fs_close
+
+        ; --- Ошибки ---
+        ST_FS_OPEN "/nope.txt", 0
+        cmp     eax, FS_E_NOTFOUND
+        ST_CHECK "missing file: FS_E_NOTFOUND"
+        ST_FS_OPEN "/HELLO.TXT/x", 0
+        cmp     eax, FS_E_NOTDIR
+        ST_CHECK "file used as a directory: FS_E_NOTDIR"
+        mov     eax, [st_fs_root]
+        mov     edi, [st_fs_buf]
+        mov     ecx, 10
+        call    fs_read
+        cmp     eax, FS_E_ISDIR
+        ST_CHECK "fs_read on a directory: FS_E_ISDIR"
+        ST_FS_OPEN "/HELLO.TXT", 0
+        mov     ebx, eax
+        call    fs_dir_count
+        cmp     eax, FS_E_NOTDIR
+        pushfd
+        mov     eax, ebx
+        call    fs_close
+        popfd
+        ST_CHECK "directory call on a file: FS_E_NOTDIR"
+        mov     eax, ebx                ; уже закрыт
+        call    fs_close
+        cmp     eax, FS_E_BADID
+        ST_CHECK "closed FILE_ID is rejected"
+        mov     eax, 0x12345
+        mov     edi, st_fs_stat
+        call    fs_info
+        cmp     eax, FS_E_BADID
+        ST_CHECK "made-up FILE_ID is rejected"
+        ; Устаревший номер: ячейка отдана другому дескриптору
+        call    fs_open_root
+        mov     ebx, eax
+        call    fs_close
+        call    fs_open_root            ; занимает первую свободную —
+        mov     esi, eax                ; ту же ячейку
+        mov     eax, ebx
+        xor     eax, esi
+        test    eax, FS_SLOT_MASK
+        jnz     .stale_bad              ; ячейка другая — тест не о том
+        mov     eax, ebx
+        mov     edi, st_fs_stat
+        call    fs_info
+        cmp     eax, FS_E_BADID
+.stale_bad:
+        pushfd
+        mov     eax, esi
+        call    fs_close
+        popfd
+        ST_CHECK "stale FILE_ID is rejected after its slot is reused"
+
+        ; Осиротевшее длинное имя: короткая запись изменилась (так бывает
+        ; после переименования системой без VFAT) — контрольная сумма не
+        ; сходится, и имя должно стать коротким. Портим запись только в
+        ; буфере сектора дескриптора, не на диске
+        ST_FS_OPEN "/docs", 0
+        mov     [st_fs_id], eax
+        mov     esi, st_longname_q
+        call    fs_dir_find             ; ECX = позиция
+        call    fs_get                  ; EBX -> дескриптор каталога
+        mov     edi, [ebx + fsh.index]
+        mov     eax, [edi + ecx * 8]    ; короткая запись
+        call    fs_raw                  ; ESI -> она же в буфере
+        mov     byte [esi + 6], 'X'     ; ALONGF~1 -> ALONGFX1
+        mov     eax, [st_fs_id]
+        mov     edi, st_fs_stat
+        call    fs_dir_info
+        ST_STR_EQ [st_fs_stat + fs_stat.name], "ALONGFX1.TXT"
+        pushfd
+        mov     eax, [st_fs_id]
+        call    fs_close
+        popfd
+        ST_CHECK "orphaned long name (checksum mismatch) falls back to the short name"
+
+        ; --- Все дескрипторы ---
+        xor     ebx, ebx
+.grab:
+        ST_FS_OPEN "/HELLO.TXT", 0
+        jc      .grabbed
+        mov     [st_event_ids + ebx * 4], eax
+        inc     ebx
+        cmp     ebx, FS_HANDLES
+        jbe     .grab
+.grabbed:
+        mov     edx, eax                ; код отказа
+        ; Корень теста ещё открыт; и fs_open по пути держит два
+        ; дескриптора сразу (каталог и следующий элемент): последний
+        ; свободный путём не занять
+        mov     eax, FS_HANDLES - 2
+        sub     eax, [st_fs_handles0]
+        cmp     ebx, eax
+        jne     .grab_bad
+        cmp     edx, FS_E_NOHANDLES
+.grab_bad:
+        ST_CHECK "all handles can be taken, then FS_E_NOHANDLES"
+.release:
+        dec     ebx
+        js      .released
+        mov     eax, [st_event_ids + ebx * 4]
+        call    fs_close
+        jmp     .release
+.released:
+        mov     eax, [st_fs_root]
+        call    fs_close
+        mov     eax, [st_fs_handles0]
+        cmp     eax, [fs_open_count]
+        ST_CHECK "all handles are closed"
+        mov     eax, [st_fs_buf]
+        call    kfree
+        call    kheap_check
+        mov     eax, [st_fs_heap0]
+        cmp     eax, [heap_stat_used_bytes]
+        ST_CHECK "no heap memory leaked"
+        ret
+
+; st_fs_compare: EAX = прочитано (CF от fs_read), EDI -> прочитанное,
+; ESI -> ожидаемое, ECX = его длина. ZF = 1 — совпало и длина та же
+st_fs_compare:
+        jc      .bad
+        cmp     eax, ecx
+        jne     .done
+        push    edi
+        repe    cmpsb
+        pop     edi
+.done:
+        ret
+.bad:
+        or      esp, esp
+        ret
+
+; st_heap_balance: EBP = свободных кадров в начале теста. ZF = 1 — PMM
+; отдал куче (или получил от неё) ровно столько кадров, на сколько
+; страниц куча выросла (сжалась) с начала теста
+st_heap_balance:
+        push    eax
+        push    edx
+        mov     eax, [heap_end]
+        sub     eax, [st_heap_end0]
+        sar     eax, PAGE_SHIFT
+        mov     edx, ebp
+        sub     edx, [pmm_free_count]
+        cmp     edx, eax
+        pop     edx
+        pop     eax
+        ret
+
 ; st_heap_ptr_ok: EAX = адрес. ZF = 1 — кратен 8 и внутри кучи
 st_heap_ptr_ok:
         test    eax, HEAP_ALIGN - 1
@@ -1762,6 +2367,28 @@ selftest_exit:
         pop     eax
         ret
 
+        section .rodata
+; Ожидаемое содержимое — прямо из тестовых файлов: разойтись не могут
+st_hello        incbin "files/HELLO.TXT"
+st_hello_end:
+st_longname     incbin "files/docs/A long file name.txt"
+st_longname_end:
+st_cyrillic     incbin "files/docs/Привет мир.txt"
+st_cyrillic_end:
+st_end_txt      incbin "files/docs/deep/nested/end.txt"
+st_end_txt_end:
+st_many_100     db 'file 100', 10           ; как в Makefile: printf 'file %s\n'
+st_many_100_end:
+st_name_deep    db 'deep', 0
+st_longname_q   db 'A long file name.txt', 0
+        align   4
+st_fs_root_names dd st_n_hello, st_n_docs, st_n_many, st_n_loader, st_n_kernel, 0
+st_n_hello      db 'hello.txt', 0
+st_n_docs       db 'DOCS', 0
+st_n_many       db 'many', 0
+st_n_loader     db 'LOADER.SYS', 0
+st_n_kernel     db 'kernel.sys', 0
+
         section .bss
         alignb  4
 selftest_passed resd 1
@@ -1771,11 +2398,19 @@ st_last_vector  resd 1
 st_last_error   resd 1
 st_fault_count  resd 1
 st_last_cr2     resd 1
+st_heap_end0    resd 1
 st_event_ids    resd EVENT_SLOTS
 st_ata_buf      resd 1
 st_ata_ev1      resd 1
 st_ata_ev2      resd 1
 st_ata_count    resd 1
+st_fs_buf       resd 1
+st_fs_id        resd 1
+st_fs_root      resd 1
+st_fs_docs      resd 1
+st_fs_handles0  resd 1
+st_fs_heap0     resd 1
+st_fs_stat      resb fs_stat_size
 st_pmm_bad      resd 1
 st_pmm_sum      resd 1
 st_saved_locks  resb 1

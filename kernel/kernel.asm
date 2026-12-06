@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 11
+;  AsmOS — шаг 12
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -34,6 +34,7 @@
 %include "x86.inc.asm"
 %include "boot_proto.inc.asm"
 %include "keys.inc.asm"
+%include "fat16.inc.asm"
 
         cpu     386
         bits    32
@@ -119,6 +120,9 @@ kernel_entry:
         ; --- Диски: опрос IDENTIFY ждёт по тикам таймера, поэтому —
         ;     после STI ---
         call    ata_init
+
+        ; --- Файловая система: загрузочный раздел FAT16 ---
+        call    fs_init
 
 %ifdef SELFTEST
         call    selftest
@@ -307,6 +311,23 @@ print_system_info:
         xor     ecx, ecx                ; без отметки текущего
         call    print_disks
 
+        ; Том
+        cmp     byte [fs_mounted], 0
+        je      .no_volume
+        call    fs_free_clusters
+        imul    eax, [fs_cluster_bytes]
+        shr     eax, 10
+        mov     ecx, [fs_cluster_bytes]
+        shr     ecx, 10
+        mov     edx, [fs_clusters]
+        imul    edx, ecx
+        KPRINTF `  volume     : %s, FAT16, %u KB clusters, %u of %u KB free\n`, \
+                fs_label, ecx, eax, edx
+        jmp     .volume_done
+.no_volume:
+        KPRINTF `  volume     : not mounted\n`
+.volume_done:
+
         ; Палитра: 16 цветов символов
         KPRINTF `  colors     : `
         xor     ecx, ecx
@@ -353,10 +374,12 @@ print_system_info:
 %include "kernel/heap.inc.asm"
 %include "kernel/event.inc.asm"
 %include "kernel/ata.inc.asm"
+%include "kernel/fat.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
 %include "kernel/disktest.inc.asm"
+%include "kernel/fscmd.inc.asm"
 %ifdef SELFTEST
   %include "kernel/selftest.inc.asm"
 %endif
