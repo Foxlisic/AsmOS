@@ -82,7 +82,8 @@
 | user/systest.asm | 283 | 9 | 12 |
 | user/term.asm | 891 | 22 | 100 |
 | user/tick.asm | 29 | 0 | 2 |
-| user/win.inc.asm | 193 | 5 | 19 |
+| user/welcome.asm | 257 | 8 | 19 |
+| user/win.inc.asm | 203 | 5 | 20 |
 | user/winhello.asm | 165 | 4 | 9 |
 | user/wintest.asm | 85 | 2 | 3 |
 | user/wpaint.asm | 155 | 3 | 14 |
@@ -1353,7 +1354,24 @@
    11  start                    Фоновый счётчик: 10 раз через полсекунды вы�
 ```
 
-### user/win.inc.asm (193 строк)
+### user/welcome.asm (257 строк)
+
+```
+    2  -- AsmOS — user/welcome.asm
+    8  -- %include "lib.inc.asm"
+    9  %include "win.inc.asm"
+   28  start                    Надпись «HELLO» собственными глифами: таблиц
+   71  resize_from_event        resize_from_event: новый размер окна из WE_RESIZE -> width/he
+   79  redraw                   redraw: фон, рамка, надпись и подпись. Размер —
+  142  build_banner             build_banner: собрать баннер из масок глифов (GLYPH_
+  200  glyphs_H                 
+  209  glyphs_E                 
+  218  glyphs_L1                
+  227  glyphs_L2                
+  236  glyphs_O                 
+```
+
+### user/win.inc.asm (203 строк)
 
 ```
     2  -- AsmOS
@@ -1364,14 +1382,15 @@
    63  wd_line                  wd_line: EAX = x0, EDX = y0, ECX = x1, ESI = y1, BL = цвет
    65  wd_rect                  
    73  wd_pixel                 wd_pixel: EAX = x, EDX = y, BL = цвет
-   81  wd_text                  wd_text: EAX = x, EDX = y, ESI -> строка, BL = цвет, BH = фон
-   90  wd_send                  
-  105  win_wait                 win_wait: EDX = ожидание в мс (0 — не ждать, -1 — ско
-  116  utoa                     utoa: EAX = число -> строка в EDI (ASCIIZ), EDI — на нуль 
-  147  str_begin                Сборка строки в sbuf: str_begin; str_add (ESI -> строка); s
-  151  str_add                  
-  167  str_num2                 
-  174  str_num                  
+   80  wd_blit                  wd_blit: EAX = x, EDX = y, ECX = ширина, ESI = высота, EDI -> ка
+   91  wd_text                  wd_text: EAX = x, EDX = y, ESI -> строка, BL = цвет, BH = фон
+  100  wd_send                  
+  115  win_wait                 win_wait: EDX = ожидание в мс (0 — не ждать, -1 — ско
+  126  utoa                     utoa: EAX = число -> строка в EDI (ASCIIZ), EDI — на нуль 
+  157  str_begin                Сборка строки в sbuf: str_begin; str_add (ESI -> строка); s
+  161  str_add                  
+  177  str_num2                 
+  184  str_num                  
 ```
 
 ### user/winhello.asm (165 строк)
