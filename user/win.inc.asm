@@ -75,6 +75,16 @@ wd_pixel:
         mov     [wd + wdraw.x], eax
         mov     [wd + wdraw.y], edx
         jmp     wd_send
+; wd_blit: EAX = x, EDX = y, ECX = ширина, ESI = высота, EDI -> картинка
+; (ширина × высота байт, строка за строкой; байт = цвет 0..15)
+wd_blit:
+        mov     dword [wd + wdraw.op], WD_BLIT
+        mov     [wd + wdraw.x], eax
+        mov     [wd + wdraw.y], edx
+        mov     [wd + wdraw.w], ecx
+        mov     [wd + wdraw.h], esi
+        mov     [wd + wdraw.ptr], edi
+        jmp     wd_send
 
 ; wd_text: EAX = x, EDX = y, ESI -> строка, BL = цвет, BH = фон
 ; (WD_TRANSPARENT — без фона)
