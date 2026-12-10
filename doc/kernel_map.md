@@ -6,8 +6,8 @@
 
 | файл | строк | КБ | меток |
 |---|---|---|---|
-| boot/loader.asm | 447 | 16 | 15 |
 | boot/loader/a20.inc.asm | 272 | 11 | 21 |
+| boot/loader.asm | 447 | 16 | 15 |
 | boot/loader/cpu.inc.asm | 43 | 2 | 2 |
 | boot/loader/disk.inc.asm | 129 | 4 | 9 |
 | boot/loader/fat.inc.asm | 329 | 12 | 25 |
@@ -43,8 +43,8 @@
 | kernel/macros.inc.asm | 89 | 4 | 0 |
 | kernel/membench.inc.asm | 342 | 12 | 28 |
 | kernel/monitor.inc.asm | 1010 | 36 | 113 |
-| kernel/mouse.inc.asm | 838 | 30 | 76 |
 | kernel/mousecmd.inc.asm | 288 | 8 | 27 |
+| kernel/mouse.inc.asm | 838 | 30 | 76 |
 | kernel/mousetest.inc.asm | 466 | 15 | 45 |
 | kernel/paging.inc.asm | 392 | 17 | 29 |
 | kernel/panic.inc.asm | 170 | 7 | 9 |
@@ -61,11 +61,11 @@
 | kernel/string.inc.asm | 93 | 3 | 8 |
 | kernel/syscall.inc.asm | 1207 | 39 | 134 |
 | kernel/timer.inc.asm | 318 | 14 | 19 |
-| kernel/vga.inc.asm | 899 | 35 | 62 |
 | kernel/vgacmd.inc.asm | 258 | 7 | 16 |
+| kernel/vga.inc.asm | 899 | 35 | 62 |
 | kernel/vgatest.inc.asm | 271 | 9 | 22 |
-| kernel/wm.inc.asm | 2299 | 73 | 228 |
 | kernel/wmcmd.inc.asm | 74 | 2 | 9 |
+| kernel/wm.inc.asm | 2299 | 73 | 228 |
 | kernel/wmtest.inc.asm | 640 | 23 | 45 |
 | user/cli.asm | 13 | 0 | 1 |
 | user/clock.asm | 286 | 7 | 14 |
@@ -83,13 +83,27 @@
 | user/term.asm | 891 | 22 | 100 |
 | user/tick.asm | 29 | 0 | 2 |
 | user/welcome.asm | 257 | 8 | 19 |
-| user/win.inc.asm | 203 | 5 | 20 |
 | user/winhello.asm | 165 | 4 | 9 |
+| user/win.inc.asm | 203 | 5 | 20 |
 | user/wintest.asm | 85 | 2 | 3 |
 | user/wpaint.asm | 155 | 3 | 14 |
 | user/wrcode.asm | 14 | 0 | 1 |
 
 ## Метки по файлам
+
+### boot/loader/a20.inc.asm (272 строк)
+
+```
+    2  -- AsmOS
+   54  a20_check                boot/loader/a20.inc.asm — включение адресной линии A20
+   88  a20_wait                 a20_wait — ждать, пока A20 включится (контроллер
+  106  enable_a20               enable_a20
+  165  a20_kbc                  a20_kbc — включение через контроллер клавиат�
+  208  kbc_wait_write           kbc_wait_write — ждать, пока входной буфер 8042 осв�
+  225  kbc_wait_read            kbc_wait_read — ждать, пока в выходном буфере 8042 �
+  242  kbc_flush                kbc_flush — прочитать и выбросить всё, что лежи
+  262  a20_fast                 a20_fast — включение через порт 92h
+```
 
 ### boot/loader.asm (447 строк)
 
@@ -122,20 +136,6 @@
   432  -- BSS — неинициализированные данные. В файл не попадают, н
   435  -- file_end:
   441  bss_end                  них должно быть ниже 0x10000 (там начинается б�
-```
-
-### boot/loader/a20.inc.asm (272 строк)
-
-```
-    2  -- AsmOS
-   54  a20_check                boot/loader/a20.inc.asm — включение адресной линии A20
-   88  a20_wait                 a20_wait — ждать, пока A20 включится (контроллер
-  106  enable_a20               enable_a20
-  165  a20_kbc                  a20_kbc — включение через контроллер клавиат�
-  208  kbc_wait_write           kbc_wait_write — ждать, пока входной буфер 8042 осв�
-  225  kbc_wait_read            kbc_wait_read — ждать, пока в выходном буфере 8042 �
-  242  kbc_flush                kbc_flush — прочитать и выбросить всё, что лежи
-  262  a20_fast                 a20_fast — включение через порт 92h
 ```
 
 ### boot/loader/cpu.inc.asm (43 строк)
@@ -735,6 +735,19 @@
   848  monitor_commands         
 ```
 
+### kernel/mousecmd.inc.asm (288 строк)
+
+```
+    2  -- AsmOS
+   17  cmd_mouse                kernel/mousecmd.inc.asm — команда монитора mouse
+   79  paint_handle             paint_handle: обработать paint_event (указатель уже уб
+  157  paint_screen             paint_screen: заголовок, холст, палитра
+  176  paint_canvas             
+  188  paint_palette            paint_palette: 16 клеток, выбранная — в двойной ра�
+  220  paint_status             paint_status: координаты и кнопки в правой части 
+  252  mouse_print_info         mouse info
+```
+
 ### kernel/mouse.inc.asm (838 строк)
 
 ```
@@ -760,19 +773,6 @@
   722  cursor_hide              cursor_hide — убрать указатель: вернуть сохранё
   772  cursor_row_addr          cursor_row_addr: EDX = y -> ESI -> байт (x указателя) / 8 это�
   789  cursor_shape             
-```
-
-### kernel/mousecmd.inc.asm (288 строк)
-
-```
-    2  -- AsmOS
-   17  cmd_mouse                kernel/mousecmd.inc.asm — команда монитора mouse
-   79  paint_handle             paint_handle: обработать paint_event (указатель уже уб
-  157  paint_screen             paint_screen: заголовок, холст, палитра
-  176  paint_canvas             
-  188  paint_palette            paint_palette: 16 клеток, выбранная — в двойной ра�
-  220  paint_status             paint_status: координаты и кнопки в правой части 
-  252  mouse_print_info         mouse info
 ```
 
 ### kernel/mousetest.inc.asm (466 строк)
@@ -1056,6 +1056,17 @@
   297  speaker_beep             speaker_beep — короткий сигнал, не дожидаясь его
 ```
 
+### kernel/vgacmd.inc.asm (258 строк)
+
+```
+    2  -- AsmOS
+   12  cmd_gfx                  kernel/vgacmd.inc.asm — команды монитора для видеоа�
+   35  gfx_demo                 gfx_demo — тестовая картинка
+  156  cmd_vga                  vga — регистры
+  182  vga_print_regs           vga_print_regs: ESI -> регистры в формате таблицы ре�
+  220  vga_regs_diff            vga_regs_diff — сколько регистров отличается
+```
+
 ### kernel/vga.inc.asm (899 строк)
 
 ```
@@ -1083,22 +1094,18 @@
   860  vga_ega_colors           16 цветов EGA: R, G, B по 6 бит (0..63)
 ```
 
-### kernel/vgacmd.inc.asm (258 строк)
-
-```
-    2  -- AsmOS
-   12  cmd_gfx                  kernel/vgacmd.inc.asm — команды монитора для видеоа�
-   35  gfx_demo                 gfx_demo — тестовая картинка
-  156  cmd_vga                  vga — регистры
-  182  vga_print_regs           vga_print_regs: ESI -> регистры в формате таблицы ре�
-  220  vga_regs_diff            vga_regs_diff — сколько регистров отличается
-```
-
 ### kernel/vgatest.inc.asm (271 строк)
 
 ```
     2  -- AsmOS
    20  selftest_vga             kernel/vgatest.inc.asm — самопроверка VGA (часть make test)
+```
+
+### kernel/wmcmd.inc.asm (74 строк)
+
+```
+    2  -- AsmOS
+   16  cmd_wm                   kernel/wmcmd.inc.asm — команда монитора wm
 ```
 
 ### kernel/wm.inc.asm (2299 строк)
@@ -1153,13 +1160,6 @@
  2177  wm_key                   wm_key — событие клавиатуры. Выход: CF = 1 — F12: в
  2208  wm_run                   wm_run — цикл оконной системы (процесс 0, кома�
  2246  str_wm_menu_default      
-```
-
-### kernel/wmcmd.inc.asm (74 строк)
-
-```
-    2  -- AsmOS
-   16  cmd_wm                   kernel/wmcmd.inc.asm — команда монитора wm
 ```
 
 ### kernel/wmtest.inc.asm (640 строк)
@@ -1371,6 +1371,17 @@
   236  glyphs_O                 
 ```
 
+### user/winhello.asm (165 строк)
+
+```
+    2  -- AsmOS — user/winhello.asm
+    7  -- %include "lib.inc.asm"
+    8  %include "win.inc.asm"
+   10  start                    закрывает. Только на диске (/BIN/WINHELLO.EXE).
+   65  redraw                   redraw: всё окно
+  113  redraw_status            redraw_status: строка внизу — клавиша и щелчок (с 
+```
+
 ### user/win.inc.asm (203 строк)
 
 ```
@@ -1391,17 +1402,6 @@
   161  str_add                  
   177  str_num2                 
   184  str_num                  
-```
-
-### user/winhello.asm (165 строк)
-
-```
-    2  -- AsmOS — user/winhello.asm
-    7  -- %include "lib.inc.asm"
-    8  %include "win.inc.asm"
-   10  start                    закрывает. Только на диске (/BIN/WINHELLO.EXE).
-   65  redraw                   redraw: всё окно
-  113  redraw_status            redraw_status: строка внизу — клавиша и щелчок (с 
 ```
 
 ### user/wintest.asm (85 строк)
