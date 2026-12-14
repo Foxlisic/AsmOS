@@ -533,7 +533,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 530 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 533 tests,
    must print `SELFTEST PASSED`).
 
 ### 6.1. A program in C (step 29)
@@ -615,9 +615,14 @@ libc gained `chdir`, `getcwd`, `freopen`. Step 32: TCC programs and DLLs use `/L
   convention handled in `c/lib/ui.c`). Commands: `e.type == WE_COMMAND`, `e.x` = element,
   `e.data` = menu command.
 - USER elements cannot be moved: on `WE_RESIZE` destroy and recreate them.
-- Example: the BASIC IDE `c/basic/basic.c` (menu, scrollbar, modal yes/no/cancel
-  window, file dialog, maximize/minimize). Built by gcc (`/BIN/BASIC.EXE`) and, in the
-  OS, by TCC: `cd /SRC/BASIC; run tcc -o basic.exe basic.c edit.c hilite.c`.
+- Example: the BASIC IDE `c/basic/` — `basic.c` (menu bar, scrollbar, mouse drag
+  selection with auto-scroll on timer 1, context menu via `ui_menu_popup` → `WE_COMMAND`
+  with `e.x == 0`), `dialog.c` (modal dialog windows with their own `win_event(dlg, …)`
+  loop: yes/no/cancel, input, find, replace), `edit.c` (text model: every change is
+  insert-text or delete-range, recorded in an undo journal with command groups),
+  `hilite.c`. Built by gcc (`/BIN/BASIC.EXE`) and, in the OS, by TCC:
+  `cd /SRC/BASIC; run tcc -o basic.exe basic.c dialog.c edit.c hilite.c`.
+  `edtest.c` = window-free tests of `edit.c` (also runs on the host).
 - The 8×16 font (`WD_TEXT`) is ASCII; Russian text — `WD_PTEXT` (UTF-8).
 
 ## 7. Autonomous testing (QEMU, no display)

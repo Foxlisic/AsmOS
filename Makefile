@@ -1,6 +1,6 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 33: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 34: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + программы на Си (c/progs/*.c, gcc + ld) — в /BIN; их libc (c/lib) —
 #            общая /LIBC.DLL в корне диска (шаг 32)
@@ -227,11 +227,13 @@ LIBC_BASE := 0xB0000000
 C_SRC     := $(wildcard c/progs/*.c)
 C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC)) $(BUILD)/c/tcc.exe \
              $(BUILD)/c/basic.exe
-# Бейсик (шаг 33): исходники c/basic/*.c, *.h — в /BIN/BASIC.EXE (gcc) и на
+# Бейсик (шаги 33–34): исходники c/basic/*.c, *.h — в /BIN/BASIC.EXE (gcc) и на
 # диск в /SRC/BASIC (их собирает TCC внутри AsmOS), примеры .BAS — в /BAS
 BASIC_C   := $(wildcard c/basic/*.c)
 BASIC_H   := $(wildcard c/basic/*.h)
-BASIC_OBJ := $(patsubst c/basic/%.c,$(BUILD)/c/basic/%.o,$(BASIC_C))
+BASIC_OBJ := $(patsubst c/basic/%.c,$(BUILD)/c/basic/%.o,$(filter-out c/basic/edtest.c,$(BASIC_C)))
+# edtest.c — проверка модели редактора (шаг 34): не в BASIC.EXE, её собирает
+# TCC внутри AsmOS при make test
 BASIC_BAS := $(wildcard c/basic/examples/*.BAS)
 # Команды 486 и новее (и FPU P6): их не должно быть в программах
 NOT386    := '\b(bswap|cmpxchg|xadd|cpuid|invlpg|wbinvd|invd|rdtsc|rdmsr|wrmsr|cmov[a-z]*|fcmov[a-z]*|f[u]?comip?|sysenter|sysexit|movbe|popcnt|lzcnt)\b'

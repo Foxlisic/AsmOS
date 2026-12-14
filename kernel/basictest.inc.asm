@@ -1,12 +1,15 @@
 ; ============================================================================
 ;  AsmOS
-;  kernel/basictest.inc.asm — самопроверка шага 33: IDE Бейсика (make test)
+;  kernel/basictest.inc.asm — самопроверка шагов 33–34: IDE Бейсика (make test)
 ;
 ;  selftest_basic — исходники IDE (/SRC/BASIC) собирает TCC внутри AsmOS,
-;  с -Wall -Werror: код без предупреждений и у TCC. Полученный
+;  с -Wall -Werror: код без предупреждений и у TCC; edtest (шаг 34) —
+;  проверка модели редактора без окна — собирается и запускается там же.
+;  Полученный
 ;  /SRC/BASIC/BASIC.EXE проверяет st_basic_wm — на рабочем столе (из
-;  selftest_wm): подсветка, правка, ключевые слова заглавными, сохранение,
-;  развернуть, свернуть и вернуть, закрыть.
+;  selftest_wm): подсветка, правка, ключевые слова заглавными, выделение
+;  (двойной щелчок, Shift+End), буфер обмена, отмена и возврат, поиск через
+;  диалог, сохранение, развернуть, свернуть и вернуть, закрыть.
 ; ============================================================================
 
 ; Окно IDE: (16, 8), рабочая область 600 × 400 — на экране с (20, 30).
@@ -17,13 +20,17 @@ ST_BAS_Y        equ 49
 
 selftest_basic:
         KPRINTF `Self-test: Basic IDE (sources built by TCC inside AsmOS)\n`
-        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASIC.EXE /SRC/BASIC/basic.c /SRC/BASIC/edit.c /SRC/BASIC/hilite.c"
+        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASIC.EXE /SRC/BASIC/basic.c /SRC/BASIC/dialog.c /SRC/BASIC/edit.c /SRC/BASIC/hilite.c"
         ST_FS_OPEN "/SRC/BASIC/BASIC.EXE", 0
         jc      .no_exe
         call    fs_close
         cmp     eax, eax
 .no_exe:
         ST_CHECK "Basic IDE: /SRC/BASIC/BASIC.EXE built by TCC"
+        ; Модель редактора (шаг 34): правка, выделение, отмена, поиск
+        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/EDTEST.EXE /SRC/BASIC/edtest.c /SRC/BASIC/edit.c"
+        ST_RUN_ARGS "/SRC/BASIC/EDTEST.EXE", 0, "/EDTEST.TMP"
+        ST_FSW_RM "/SRC/BASIC/EDTEST.EXE"
         ret
 
 ; ----------------------------------------------------------------------------
@@ -100,6 +107,53 @@ st_basic_wm:
         call    st_cmp_mono
 .hl_bad:
         ST_CHECK "Basic IDE: typing, highlighting, keywords upper case after Enter"
+        ; --- Шаг 34. Двойной щелчок по «&h10» — слово; Delete ---
+        ST_WMOUSE 66, 73, MP_LEFT, MP_LEFT
+        ST_WMOUSE 66, 73, 0, MP_LEFT
+        ST_WMOUSE 66, 73, MP_LEFT, MP_LEFT
+        ST_WMOUSE 66, 73, 0, MP_LEFT
+        mov     eax, 200
+        call    st_pump
+        mov     eax, KEY_DELETE << 8
+        call    wm_key
+        ; Home, Shift+End — строка выделена: серый фон, синие буквы
+        mov     eax, KEY_HOME << 8
+        call    wm_key
+        mov     eax, (KMOD_SHIFT << 16) | (KEY_END << 8)
+        call    wm_key
+        mov     eax, 300
+        call    st_pump
+        call    wm_flush
+        mov     eax, ST_BAS_X
+        mov     edx, ST_BAS_Y + 16
+        mov     esi, st_bas_x_eq
+        mov     bx, (1 << 8) | 7
+        call    st_cmp_mono
+        ST_CHECK "Basic IDE: double click selects a word, Shift+End selects (drawn grey)"
+        ; Ctrl+C, вниз, Ctrl+V; Ctrl+Z отменяет вставку, Ctrl+Y возвращает
+        mov     eax, (KMOD_CTRL << 16) | (0x2E << 8) | 3
+        call    wm_key
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        mov     eax, (KMOD_CTRL << 16) | (0x2F << 8) | 22
+        call    wm_key
+        mov     eax, (KMOD_CTRL << 16) | (0x2C << 8) | 26
+        call    wm_key
+        mov     eax, (KMOD_CTRL << 16) | (0x15 << 8) | 25
+        call    wm_key
+        ; Ctrl+F — диалог «Найти»: «HI», Enter; найденное заменить набором «yo»
+        mov     eax, (KMOD_CTRL << 16) | (0x21 << 8) | 6
+        call    wm_key
+        mov     eax, 500
+        call    st_pump
+        mov     esi, st_bas_find
+        call    st_type
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     eax, 500
+        call    st_pump
+        mov     esi, st_bas_yo
+        call    st_type
         ; Ctrl+S — в /BAS/T33.BAS (путь — из командной строки)
         mov     eax, (KMOD_CTRL << 16) | (0x1F << 8) | 19
         call    wm_key
@@ -108,7 +162,7 @@ st_basic_wm:
         mov     esi, st_bas_file
         mov     edi, st_bas_saved
         call    st_file_equals
-        ST_CHECK "Basic IDE: Ctrl+S saved the program (/BAS/T33.BAS)"
+        ST_CHECK "Basic IDE: delete, copy, paste, undo, redo, find; Ctrl+S saved (/BAS/T33.BAS)"
         ; Развернуть: там, где была полоса прокрутки (x = 614), теперь поле
         call    wm_flush
         ST_PX   614, 200, 1, .max_click ; до разворота там не синее
@@ -160,15 +214,15 @@ st_basic_wm:
         mov     bx, (15 << 8) | 1
         call    st_cmp_mono
         jne     .min_bad
-        mov     eax, 'z'                ; и после возврата рисует: «z» в
-        call    wm_key                  ; третьей строке
+        mov     eax, 'z'                ; и после возврата рисует: «z» —
+        call    wm_key                  ; в строке, за «yo»
         mov     eax, 300
         call    st_pump
         call    wm_flush
-        mov     eax, ST_BAS_X - 16
-        mov     edx, 22 + 19 + 32
+        mov     eax, ST_BAS_X - 16 + 9 * 8
+        mov     edx, 22 + 19
         mov     esi, st_bas_z
-        mov     bx, (7 << 8) | 1
+        mov     bx, (14 << 8) | 1
         call    st_cmp_mono
 .min_bad:
         ST_CHECK "Basic IDE: minimized and restored from the taskbar, text intact"
@@ -190,6 +244,20 @@ st_basic_wm:
         mov     byte [st_wm_ev + mouse_event.buttons], 0
         mov     esi, st_wm_ev
         call    wm_mouse
+        mov     eax, 500                ; вышла сама? (иначе — вопрос о
+        call    st_pump                 ; правках: убить, чтобы не ждать вечно)
+        mov     eax, [st_bas_pid]
+        call    proc_find               ; EBX -> proc
+        jc      .close_bad
+        cmp     dword [ebx + proc.state], P_ZOMBIE
+        je      .exited
+        mov     eax, [st_bas_pid]
+        call    proc_kill
+        mov     eax, [st_bas_pid]
+        call    proc_wait
+        or      esp, esp
+        jmp     .close_bad
+.exited:
         mov     eax, [st_bas_pid]
         call    proc_wait               ; EAX = код возврата
         test    eax, eax
@@ -339,7 +407,10 @@ st_bas_x        db 'x', 0
 st_bas_hex      db '&h10', 0
 st_bas_cmt      db "' hex", 0
 st_bas_z        db 'z', 0
-st_bas_saved    db 'PRINT "hi"; 1', 10, "x = &h10 ' hex", 10, 0
+st_bas_saved    db 'PRINT "yo"; 1', 10, "x =  ' hex", 10, "x =  ' hex", 10, 0
+st_bas_x_eq     db 'x =', 0
+st_bas_find     db 'HI', 0
+st_bas_yo       db 'yo', 0
 
         section .bss
         alignb  4
