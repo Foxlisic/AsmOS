@@ -1,0 +1,290 @@
+/* AsmOS Basic — basrun.c: интерпретатор в консоли, без окон (шаг 35).
+ *
+ *   > run basrun /BAS/HELLO.BAS          — выполнить (вывод — на консоль)
+ *   > run basrun -t a.bas b.bas ...      — проверка: вывод программы
+ *                                          сравнивается с a.out, ввод для
+ *                                          INPUT — из a.in (если есть)
+ *   > run basrun -g a.bas ...            — записать a.out (новая проверка;
+ *                                          его нужно просмотреть глазами)
+ *
+ * В режиме проверки код возврата — число неудавшихся программ. Экран —
+ * 40 столбцов, как SCREEN 0 в IDE (зоны PRINT «,» и TAB считаются так же).
+ * Собирается и на хосте (gcc), и TCC внутри AsmOS:
+ *   > run tcc -o basrun.exe basrun.c interp.c lexer.c builtins.c */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "interp.h"
+
+typedef struct {
+    int col, row;
+    char *out;                          /* -t: весь вывод */
+    int len, cap;
+    FILE *in;                           /* откуда ответы на INPUT */
+    int test;
+} Console;
+
+static void add(Console *c, const char *s, int n)
+{
+    if (c->len + n + 1 > c->cap) {
+        int cap = (c->len + n + 1) * 2;
+        char *p = realloc(c->out, cap);
+        if (!p)
+            return;
+        c->out = p;
+        c->cap = cap;
+    }
+    memcpy(c->out + c->len, s, n);
+    c->len += n;
+    c->out[c->len] = 0;
+}
+
+static void con_print(BasScreen *s, const char *str)
+{
+    Console *c = s->data;
+    const char *p;
+    for (p = str; *p; p++) {
+        if (*p == '\n') {
+            c->col = 1;
+            c->row++;
+        } else {
+            c->col++;
+        }
+    }
+    if (c->test)
+        add(c, str, (int)strlen(str));
+    else
+        fputs(str, stdout);
+}
+
+static void con_cls(BasScreen *s)
+{
+    Console *c = s->data;
+    c->col = c->row = 1;
+}
+
+static void con_color(BasScreen *s, int fg, int bg) { (void)s; (void)fg; (void)bg; }
+
+static void con_locate(BasScreen *s, int row, int col)
+{
+    Console *c = s->data;
+    if (row > 0)
+        c->row = row;
+    if (col > 0)
+        c->col = col;
+}
+
+static int con_col(BasScreen *s) { return ((Console *)s->data)->col; }
+static int con_row(BasScreen *s) { return ((Console *)s->data)->row; }
+static int con_inkey(BasScreen *s) { (void)s; return 0; }
+
+/* Текст файла -> строки (без \r) */
+static char **read_lines(const char *path, int *count)
+{
+    FILE *f = fopen(path, "r");
+    char *buf, *p, **lines;
+    long size;
+    int n = 0, cap = 64;
+    if (!f)
+        return 0;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf = malloc(size + 1);
+    lines = malloc(cap * sizeof *lines);
+    if (!buf || !lines) {
+        fclose(f);
+        return 0;
+    }
+    size = (long)fread(buf, 1, size, f);
+    buf[size] = 0;
+    fclose(f);
+    p = buf;
+    while (*p) {
+        char *nl = strchr(p, '\n'), *q;
+        int len = nl ? (int)(nl - p) : (int)strlen(p);
+        if (len > 0 && p[len - 1] == '\r')
+            len--;
+        if (n == cap) {
+            cap *= 2;
+            lines = realloc(lines, cap * sizeof *lines);
+        }
+        q = malloc(len + 1);
+        memcpy(q, p, len);
+        q[len] = 0;
+        lines[n++] = q;
+        p = nl ? nl + 1 : p + strlen(p);
+    }
+    free(buf);
+    *count = n;
+    return lines;
+}
+
+static void free_lines(char **lines, int n)
+{
+    while (n > 0)
+        free(lines[--n]);
+    free(lines);
+}
+
+/* Выполнить программу path; -> 0 — без ошибки */
+static int run(const char *path, Console *con, BasScreen *scr)
+{
+    int n, st;
+    char **lines = read_lines(path, &n);
+    Interp *I;
+    if (!lines) {
+        printf("basrun: cannot open %s\n", path);
+        return 2;
+    }
+    I = bas_new(scr);
+    st = bas_load(I, lines, n);
+    while (st == BAS_RUNNING || st == BAS_INPUT || st == BAS_SLEEP) {
+        if (st == BAS_RUNNING) {
+            st = bas_run(I, 10000);
+        } else if (st == BAS_INPUT) {
+            char line[256];
+            int len;
+            if (!con->in || !fgets(line, sizeof line, con->in)) {
+                bas_stop(I);            /* ввода больше нет */
+                st = bas_state(I);
+                break;
+            }
+            len = (int)strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+                line[--len] = 0;
+            if (con->test) {            /* в протоколе — как на экране */
+                add(con, line, len);
+                add(con, "\n", 1);
+            }
+            con->col = 1;
+            con->row++;
+            st = bas_input(I, line);
+        } else {                        /* SLEEP */
+            long wake = bas_wake_time(I);
+            if (!con->test && wake > 0)
+                while ((long)clock() < wake)
+                    ;
+            bas_wake(I);
+            st = bas_state(I);
+        }
+    }
+    if (st == BAS_ERROR) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "%s in line %d\n", bas_error_text(bas_error_code(I)),
+                 bas_error_line(I) + 1);
+        con_print(scr, msg);
+    }
+    bas_free(I);
+    free_lines(lines, n);
+    return st == BAS_ERROR;
+}
+
+static char *read_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char *buf;
+    long size;
+    if (!f)
+        return 0;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf = malloc(size + 1);
+    if (buf) {
+        size = (long)fread(buf, 1, size, f);
+        buf[size] = 0;
+    }
+    fclose(f);
+    return buf;
+}
+
+/* Путь с другим расширением: a.bas -> a.out */
+static void with_ext(const char *path, const char *ext, char *buf, int size)
+{
+    const char *dot = strrchr(path, '.');
+    int n = dot ? (int)(dot - path) : (int)strlen(path);
+    snprintf(buf, size, "%.*s%s", n, path, ext);
+}
+
+/* Первая отличающаяся строка — для сообщения */
+static void show_diff(const char *got, const char *want)
+{
+    int line = 1;
+    while (*got && *got == *want) {
+        if (*got == '\n')
+            line++;
+        got++;
+        want++;
+    }
+    printf("  line %d: got \"%.30s\", expected \"%.30s\"\n", line, got, want);
+}
+
+int main(int argc, char **argv)
+{
+    Console con;
+    BasScreen scr;
+    int i, failed = 0;
+    memset(&con, 0, sizeof con);
+    memset(&scr, 0, sizeof scr);
+    con.col = con.row = 1;
+    scr.print = con_print;
+    scr.cls = con_cls;
+    scr.color = con_color;
+    scr.locate = con_locate;
+    scr.col = con_col;
+    scr.row = con_row;
+    scr.inkey = con_inkey;
+    scr.width = 40;
+    scr.height = 12;
+    scr.data = &con;
+    if (argc < 2) {
+        printf("usage: basrun file.bas | basrun -t file.bas ...\n");
+        return 2;
+    }
+    if (strcmp(argv[1], "-t") != 0 && strcmp(argv[1], "-g") != 0) {
+        con.in = stdin;
+        return run(argv[1], &con, &scr);
+    }
+    con.test = 1;
+    for (i = 2; i < argc; i++) {
+        char path[256];
+        char *want;
+        con.len = 0;
+        con.col = con.row = 1;
+        if (con.out)
+            con.out[0] = 0;
+        with_ext(argv[i], ".in", path, sizeof path);
+        con.in = fopen(path, "r");
+        run(argv[i], &con, &scr);
+        if (con.in)
+            fclose(con.in);
+        with_ext(argv[i], ".out", path, sizeof path);
+        if (argv[1][1] == 'g') {        /* записать образец */
+            FILE *f = fopen(path, "w");
+            if (f) {
+                fputs(con.out ? con.out : "", f);
+                fclose(f);
+            }
+            printf("basrun: wrote %s\n", path);
+            continue;
+        }
+        want = read_file(path);
+        if (want && strcmp(con.out ? con.out : "", want) == 0) {
+            printf("basrun: ok   %s\n", argv[i]);
+        } else {
+            printf("basrun: FAIL %s\n", argv[i]);
+            if (want)
+                show_diff(con.out ? con.out : "", want);
+            else
+                printf("  no %s\n", path);
+            failed++;
+        }
+        free(want);
+    }
+    free(con.out);
+    if (argv[1][1] == 't')
+        printf("basrun: %d of %d failed\n", failed, argc - 2);
+    return failed;
+}

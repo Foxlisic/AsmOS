@@ -5,24 +5,29 @@
  * строкой состояния. Файлы .BAS — открыть, сохранить, сохранить как
  * (диалог библиотеки USER). Выделение (мышью, Shift+клавишами), буфер
  * обмена, отмена и возврат, поиск и замена, переход к строке. Окно можно
- * растягивать, разворачивать и сворачивать. Интерпретатора пока нет.
+ * растягивать, разворачивать и сворачивать. F5 — выполнить программу
+ * (шаг 35): интерпретатор (interp.c) выводит в своё окно (outwin.c).
  *
  *   > run basic                (или «Basic» в меню «Пуск»)
  *   > run basic /BAS/DEMO.BAS
  *
  * Собирается и gcc на хосте (/BIN/BASIC.EXE), и TCC внутри AsmOS:
  *   > cd /SRC/BASIC
- *   > run tcc -o basic.exe basic.c dialog.c edit.c hilite.c
+ *   > run tcc -o basic.exe basic.c dialog.c edit.c hilite.c interp.c lexer.c
+ *         builtins.c outwin.c
  *
  * Клавиши — doc/34_editor.md. Уходя со строки, ключевые слова становятся
  * заглавными (как в QBasic). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <asmosui.h>
 #include "edit.h"
 #include "hilite.h"
 #include "dialog.h"
+#include "interp.h"
+#include "outwin.h"
 
 #define TITLE       "AsmOS Basic"
 #define MARGIN      2                   /* слева от текста, точек */
@@ -49,13 +54,17 @@
 #define K_Y 0x15
 #define K_Z 0x2C
 #define K_F3 0x3D
+#define K_F5 0x3F
+#define K_BREAK 0x46                    /* Ctrl+Break (E0 46) и Scroll Lock */
+#define RUN_STEPS 500                   /* операторов между проверками событий */
 
 /* Команды меню */
 enum {
     CMD_NEW = 1, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, CMD_EXIT = 9,
     CMD_UNDO = 10, CMD_REDO, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_DELETE, CMD_SELALL,
     CMD_FIND = 20, CMD_FIND_NEXT, CMD_REPLACE, CMD_GOTO,
-    CMD_ABOUT = 30
+    CMD_ABOUT = 30,
+    CMD_RUN = 40, CMD_STOP
 };
 
 static const char menu_text[] =
@@ -66,6 +75,7 @@ static const char menu_text[] =
         "Выделить всё  Ctrl+A=16\0"
     "Поиск|Найти...  Ctrl+F=20|Найти далее  F3=21|Заменить...  Ctrl+H=22|-|"
         "Перейти к строке...  Ctrl+G=23\0"
+    "Запуск|Старт  F5=40|Стоп  Ctrl+Break=41\0"
     "Справка|О программе=30\0";
 
 static const char context_menu[] =
@@ -95,6 +105,8 @@ static int cls_cap;
 static char *clip;                      /* буфер обмена (внутри IDE) */
 static FindOpts find;                   /* последний поиск */
 static int dragging, drag_x, drag_y;    /* выделение мышью */
+static Interp *bi;                      /* интерпретатор (шаг 35) */
+static OutWin ow;                       /* окно вывода программы */
 
 /* ------------------------------------------------------------------------ */
 /* Рисование                                                                 */
@@ -431,8 +443,126 @@ static void cmd_goto(void)
 
 static void cmd_about(void)
 {
-    dlg_ask("AsmOS Basic: редактор программ", "(шаг 34; интерпретатор — впереди)", 0);
+    dlg_ask("AsmOS Basic", "(шаг 35: редактор и интерпретатор)", 0);
     redraw_all();
+}
+
+/* ------------------------------------------------------------------------ */
+/* Выполнение программы (шаг 35)                                             */
+/* ------------------------------------------------------------------------ */
+
+static int running(void)
+{
+    int st = bi ? bas_state(bi) : BAS_DONE;
+    return st == BAS_RUNNING || st == BAS_INPUT || st == BAS_SLEEP;
+}
+
+static void fix_case(int y);
+
+/* Ошибка: сообщение, строка программы — выделена */
+static void show_error(void)
+{
+    int line = bas_error_line(bi), code = bas_error_code(bi);
+    char where[48];
+    snprintf(message, sizeof message, "Ошибка в строке %d: %s", line + 1,
+             bas_error_text_ru(code));
+    if (line >= 0 && line < ed.n) {
+        ed_goto(&ed, line, 0, 0);
+        ed_select_line(&ed);
+        ed_goto(&ed, line, 0, 1);       /* курсор — в начале строки */
+    }
+    show_all();
+    snprintf(where, sizeof where, "Строка %d", line + 1);
+    dlg_ask(bas_error_text_ru(code), where, 0);
+    redraw_all();
+}
+
+/* После шага интерпретатора: что он теперь делает */
+static void after_run(int st)
+{
+    ow_flush(&ow);
+    switch (st) {
+    case BAS_INPUT:
+        ow_begin_input(&ow);
+        break;
+    case BAS_DONE:
+        say("%s", "Программа завершена");
+        break;
+    case BAS_ERROR:
+        show_error();
+        break;
+    }
+}
+
+static void cmd_run(void)
+{
+    int st;
+    fix_case(ed.cy);
+    if (!bi && !(bi = bas_new(&ow.scr))) {
+        say("%s", "Не хватает памяти");
+        return;
+    }
+    if (ow_open(&ow) < 0) {
+        say("%s", "Не удалось открыть окно вывода");
+        return;
+    }
+    st = bas_load(bi, ed.line, ed.n);
+    say("%s", "Выполняется... (Ctrl+Break: стоп)");
+    after_run(st);
+}
+
+static void cmd_stop(void)
+{
+    if (!running())
+        return;
+    bas_stop(bi);
+    ow.inputting = 0;
+    ow_flush(&ow);
+    say("%s", "Программа остановлена");
+}
+
+/* Ctrl+Break; в окне вывода (ctrl_c = 1) — и Ctrl+C, в редакторе Ctrl+C —
+   «копировать» */
+static int is_break(unsigned kev, int ctrl_c)
+{
+    int key = KEV_KEY(kev) & 0x7F, mods = KEV_MODS(kev);
+    return (mods & KMOD_CTRL) &&
+           (key == K_BREAK || (ctrl_c && KEV_CHAR(kev) == 3));
+}
+
+/* События окна вывода */
+static void on_out_event(const struct wevent *e)
+{
+    int st = bi ? bas_state(bi) : BAS_DONE;
+    switch (e->type) {
+    case WE_KEY:
+        if (e->data & KEV_RELEASED)
+            break;
+        if (is_break(e->data, 1)) {
+            cmd_stop();
+            break;
+        }
+        if (st == BAS_INPUT && ow.inputting) {
+            if (ow_input_key(&ow, e->data))
+                after_run(bas_input(bi, ow.line));
+        } else if (running()) {
+            ow_push_key(&ow, e->data);  /* для INKEY$ */
+            if (st == BAS_SLEEP)
+                bas_wake(bi);           /* SLEEP кончается по клавише */
+        }
+        break;
+    case WE_TIMER:
+        ow_blink(&ow);
+        break;
+    case WE_RESIZE:
+    case WE_STATE:
+        ow_redraw(&ow);
+        break;
+    case WE_CLOSE:
+        cmd_stop();
+        ow_close(&ow);
+        break;
+    }
 }
 
 static void command(int cmd)
@@ -481,6 +611,8 @@ static void command(int cmd)
         return;
     case CMD_GOTO: cmd_goto(); return;
     case CMD_ABOUT: cmd_about(); return;
+    case CMD_RUN: cmd_run(); return;
+    case CMD_STOP: cmd_stop(); return;
     }
     show_all();
 }
@@ -555,6 +687,14 @@ static void on_key(unsigned d)
         };
         if (kp[key - 0x47])
             key = kp[key - 0x47];
+    }
+    if (key == K_F5 && !ctrl) {
+        command(CMD_RUN);
+        return;
+    }
+    if (is_break(d, 0)) {
+        command(CMD_STOP);
+        return;
     }
     if (key == K_F3) {
         if (!find.what[0])
@@ -742,11 +882,34 @@ int main(int argc, char **argv)
     create_controls();
     win_timer(win, T_CARET, 500);       /* мигание курсора */
     redraw_all();
+    ow_init(&ow);
     for (;;) {
-        if (win_event(0, &e, -1) <= 0)
+        int st = bi ? bas_state(bi) : BAS_DONE, ms = -1;
+        if (st == BAS_RUNNING)
+            ms = 0;                     /* программа работает: только заглянуть */
+        else if (st == BAS_SLEEP && bas_wake_time(bi) >= 0) {
+            long left = bas_wake_time(bi) - (long)clock();
+            ms = left > 0 ? (int)left : 0;
+        }
+        if (win_event(0, &e, ms) <= 0) {
+            if (st == BAS_RUNNING) {
+                st = bas_run(bi, RUN_STEPS);
+                if (st == BAS_RUNNING)
+                    ow_flush(&ow);
+                else
+                    after_run(st);
+            } else if (st == BAS_SLEEP && bas_wake_time(bi) >= 0
+                       && (long)clock() >= bas_wake_time(bi)) {
+                bas_wake(bi);
+            }
             continue;
+        }
         if (!ui_event(&e))
             continue;                   /* забрала библиотека */
+        if (ow.win >= 0 && e.win == ow.win) {
+            on_out_event(&e);
+            continue;
+        }
         if (e.type == WE_COMMAND && (e.x == menu || e.x == 0)) {
             command((int)e.data);       /* полоса меню или контекстное меню */
             continue;

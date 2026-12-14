@@ -1,6 +1,6 @@
 ; ============================================================================
 ;  AsmOS
-;  kernel/basictest.inc.asm — самопроверка шагов 33–34: IDE Бейсика (make test)
+;  kernel/basictest.inc.asm — самопроверка шагов 33–35: IDE Бейсика (make test)
 ;
 ;  selftest_basic — исходники IDE (/SRC/BASIC) собирает TCC внутри AsmOS,
 ;  с -Wall -Werror: код без предупреждений и у TCC; edtest (шаг 34) —
@@ -10,6 +10,9 @@
 ;  selftest_wm): подсветка, правка, ключевые слова заглавными, выделение
 ;  (двойной щелчок, Shift+End), буфер обмена, отмена и возврат, поиск через
 ;  диалог, сохранение, развернуть, свернуть и вернуть, закрыть.
+;  Шаг 35: basrun -t (интерпретатор без окна) по программам /SRC/BASIC/TESTS —
+;  собранный gcc и собранный TCC; st_basic_run — F5 в IDE, INPUT в окне
+;  вывода.
 ; ============================================================================
 
 ; Окно IDE: (16, 8), рабочая область 600 × 400 — на экране с (20, 30).
@@ -17,10 +20,11 @@
 ; x = 20 + 2.
 ST_BAS_X        equ 22
 ST_BAS_Y        equ 49
+%define BASRUN_TESTS "-t /SRC/BASIC/TESTS/print.bas /SRC/BASIC/TESTS/expr.bas /SRC/BASIC/TESTS/flow.bas /SRC/BASIC/TESTS/types.bas /SRC/BASIC/TESTS/input.bas /SRC/BASIC/TESTS/errors.bas"
 
 selftest_basic:
         KPRINTF `Self-test: Basic IDE (sources built by TCC inside AsmOS)\n`
-        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASIC.EXE /SRC/BASIC/basic.c /SRC/BASIC/dialog.c /SRC/BASIC/edit.c /SRC/BASIC/hilite.c"
+        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASIC.EXE /SRC/BASIC/basic.c /SRC/BASIC/dialog.c /SRC/BASIC/edit.c /SRC/BASIC/hilite.c /SRC/BASIC/interp.c /SRC/BASIC/lexer.c /SRC/BASIC/builtins.c /SRC/BASIC/outwin.c"
         ST_FS_OPEN "/SRC/BASIC/BASIC.EXE", 0
         jc      .no_exe
         call    fs_close
@@ -31,6 +35,13 @@ selftest_basic:
         ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/EDTEST.EXE /SRC/BASIC/edtest.c /SRC/BASIC/edit.c"
         ST_RUN_ARGS "/SRC/BASIC/EDTEST.EXE", 0, "/EDTEST.TMP"
         ST_FSW_RM "/SRC/BASIC/EDTEST.EXE"
+        ; Интерпретатор (шаг 35): basrun -t сверяет вывод программ из
+        ; /SRC/BASIC/TESTS с .out (ввод — из .in); код возврата — число
+        ; несовпавших. Собранный gcc /BIN/BASRUN.EXE и собранный TCC.
+        ST_RUN_ARGS "/BIN/BASRUN.EXE", 0, BASRUN_TESTS
+        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASRUN.EXE /SRC/BASIC/basrun.c /SRC/BASIC/interp.c /SRC/BASIC/lexer.c /SRC/BASIC/builtins.c"
+        ST_RUN_ARGS "/SRC/BASIC/BASRUN.EXE", 0, BASRUN_TESTS
+        ST_FSW_RM "/SRC/BASIC/BASRUN.EXE"
         ret
 
 ; ----------------------------------------------------------------------------
@@ -267,8 +278,178 @@ st_basic_wm:
 .close_bad:
         ST_CHECK "Basic IDE: closed by ×, exit code 0, no windows left"
         ST_FSW_RM "/BAS/T33.BAS"
+        call    st_basic_run
         ST_FSW_RM "/SRC/BASIC/BASIC.EXE"
         popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  st_basic_run — шаг 35: F5 в IDE. Набрать «input a» / «print a * 2», F5:
+;  окно «Экран программы» (320 × 200, рабочая область с (304, 232)); набрать
+;  в нём «21» Enter -> «? 21» и « 42»; закрыть окно вывода, сохранить,
+;  закрыть IDE (код 0).
+; ----------------------------------------------------------------------------
+ST_OUT_X        equ 304
+ST_OUT_Y        equ 232
+
+st_basic_run:
+        pushad
+        mov     esi, st_bas_prog
+        mov     ebx, st_bas_args35
+        xor     eax, eax
+        xor     edx, edx
+        xor     ecx, ecx
+        call    proc_spawn_args
+        mov     [st_bas_pid], eax
+        mov     eax, 600
+        call    st_pump
+        mov     esi, st_bas_run1
+        call    st_type
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     esi, st_bas_run2
+        call    st_type
+        mov     eax, 0x3F << 8          ; F5
+        call    wm_key
+        ; Окно вывода открыто, программа ждёт ввода: «? » серым на чёрном
+        mov     eax, ST_OUT_X
+        mov     edx, ST_OUT_Y
+        mov     esi, st_bas_q
+        mov     bx, (7 << 8) | 0
+        call    st_wait_mono
+        ST_CHECK "Basic run: F5 opens the output window, INPUT prints «? »"
+        mov     esi, st_bas_21
+        call    st_type
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     eax, ST_OUT_X
+        mov     edx, ST_OUT_Y + 16
+        mov     esi, st_bas_42
+        mov     bx, (7 << 8) | 0
+        call    st_wait_mono
+        jne     .out_bad
+        mov     eax, ST_OUT_X
+        mov     edx, ST_OUT_Y
+        mov     esi, st_bas_q21
+        mov     bx, (7 << 8) | 0
+        call    st_cmp_mono
+        jne     .out_bad
+        mov     eax, 26                 ; строка состояния IDE
+        mov     edx, 30 + 400 - 18 + 4
+        mov     esi, st_bas_done
+        mov     bx, 0x0007
+        mov     ecx, -1
+        call    st_cmp_text
+.out_bad:
+        ST_CHECK "Basic run: input 21 -> « 42», status «program finished»"
+        ; Закрыть окно вывода (×): фокус — снова у IDE
+        mov     eax, 400
+        mov     edx, 220
+        call    st_find_close
+        jc      .ow_bad
+        mov     word [st_wm_ev + mouse_event.x], ax
+        mov     word [st_wm_ev + mouse_event.y], 220
+        mov     byte [st_wm_ev + mouse_event.buttons], MP_LEFT
+        mov     byte [st_wm_ev + mouse_event.changed], MP_LEFT
+        mov     esi, st_wm_ev
+        call    wm_mouse
+        mov     byte [st_wm_ev + mouse_event.buttons], 0
+        mov     esi, st_wm_ev
+        call    wm_mouse
+        mov     ecx, 50                 ; до 5 с: осталось одно окно — IDE
+.ow_wait:
+        push    ecx
+        mov     eax, 100
+        call    st_pump
+        call    st_wm_count
+        pop     ecx
+        cmp     eax, 1
+        loopne  .ow_wait
+.ow_bad:
+        ST_CHECK "Basic run: output window closed by ×"
+        mov     eax, (KMOD_CTRL << 16) | (0x1F << 8) | 19 ; Ctrl+S
+        call    wm_key
+        mov     ecx, 50
+.save_wait:
+        push    ecx
+        mov     eax, 100
+        call    st_pump
+        mov     esi, st_bas_file35
+        mov     edi, st_bas_saved35
+        call    st_file_equals
+        pop     ecx
+        loopne  .save_wait
+.save_bad:
+        ST_CHECK "Basic run: Ctrl+S in the IDE saved /BAS/T35.BAS"
+        ; Где окно IDE — WM ставит новые окна лесенкой: строка y, на
+        ; которой есть «×»
+        mov     edx, 2
+.find_y:
+        push    edx
+        call    st_find_close
+        pop     edx
+        jnc     .found_y
+        inc     edx
+        cmp     edx, 80
+        jb      .find_y
+        jmp     .no_close
+.found_y:
+        sub     eax, 4                  ; середина кнопки, не край
+        mov     word [st_wm_ev + mouse_event.x], ax
+        mov     word [st_wm_ev + mouse_event.y], dx
+        mov     byte [st_wm_ev + mouse_event.buttons], MP_LEFT
+        mov     byte [st_wm_ev + mouse_event.changed], MP_LEFT
+        mov     esi, st_wm_ev
+        call    wm_mouse
+        mov     byte [st_wm_ev + mouse_event.buttons], 0
+        mov     esi, st_wm_ev
+        call    wm_mouse
+        mov     ecx, 50                 ; до 5 с — вышла сама?
+.exit_wait:
+        push    ecx
+        mov     eax, 100
+        call    st_pump
+        mov     eax, [st_bas_pid]
+        call    proc_find
+        pop     ecx
+        jc      .no_close
+        cmp     dword [ebx + proc.state], P_ZOMBIE
+        loopne  .exit_wait
+        jmp     .gone
+.no_close:
+        or      esp, esp                ; ZF = 0
+.gone:
+        pushfd
+        jz      .zombie
+        mov     eax, [st_bas_pid]       ; не вышла: убить, чтобы не ждать вечно
+        call    proc_kill
+.zombie:
+        popfd
+        ST_CHECK "Basic run: IDE closed by × (process exited)"
+        mov     eax, [st_bas_pid]
+        call    proc_wait
+        test    eax, eax
+        ST_CHECK "Basic run: IDE exit code 0"
+        ST_FSW_RM "/BAS/T35.BAS"
+        popad
+        ret
+
+; st_wait_mono: как st_cmp_mono, но ждёт совпадения до 5 с (программа
+; в QEMU может отвечать не сразу) -> ZF = 1 — совпало
+st_wait_mono:
+        push    ecx
+        mov     ecx, 50
+.again:
+        push    eax
+        push    edx
+        mov     eax, 100
+        call    st_pump
+        call    wm_flush
+        pop     edx
+        pop     eax
+        call    st_cmp_mono
+        loopne  .again
+        pop     ecx
         ret
 
 ; st_find_part / st_find_close: EDX = y — справа налево по строке y до
@@ -411,6 +592,16 @@ st_bas_saved    db 'PRINT "yo"; 1', 10, "x =  ' hex", 10, "x =  ' hex", 10, 0
 st_bas_x_eq     db 'x =', 0
 st_bas_find     db 'HI', 0
 st_bas_yo       db 'yo', 0
+st_bas_args35   db '/BAS/T35.BAS', 0
+st_bas_file35   db '/BAS/T35.BAS', 0
+st_bas_run1     db 'input a', 0
+st_bas_run2     db 'print a * 2', 0
+st_bas_saved35  db 'INPUT a', 10, 'PRINT a * 2', 10, 0
+st_bas_q        db '? ', 0
+st_bas_21       db '21', 0
+st_bas_q21      db '? 21', 0
+st_bas_42       db ' 42', 0
+st_bas_done     db 'Программа завершена', 0
 
         section .bss
         alignb  4

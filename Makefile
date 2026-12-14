@@ -1,6 +1,6 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 34: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 35: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + программы на Си (c/progs/*.c, gcc + ld) — в /BIN; их libc (c/lib) —
 #            общая /LIBC.DLL в корне диска (шаг 32)
@@ -226,14 +226,18 @@ LIBC_IMP  := $(BUILD)/c/libc.dll.a
 LIBC_BASE := 0xB0000000
 C_SRC     := $(wildcard c/progs/*.c)
 C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC)) $(BUILD)/c/tcc.exe \
-             $(BUILD)/c/basic.exe
+             $(BUILD)/c/basic.exe $(BUILD)/c/basrun.exe
 # Бейсик (шаги 33–34): исходники c/basic/*.c, *.h — в /BIN/BASIC.EXE (gcc) и на
 # диск в /SRC/BASIC (их собирает TCC внутри AsmOS), примеры .BAS — в /BAS
 BASIC_C   := $(wildcard c/basic/*.c)
 BASIC_H   := $(wildcard c/basic/*.h)
-BASIC_OBJ := $(patsubst c/basic/%.c,$(BUILD)/c/basic/%.o,$(filter-out c/basic/edtest.c,$(BASIC_C)))
+BASIC_MAIN := c/basic/edtest.c c/basic/basrun.c
+BASIC_OBJ := $(patsubst c/basic/%.c,$(BUILD)/c/basic/%.o,$(filter-out $(BASIC_MAIN),$(BASIC_C)))
 # edtest.c — проверка модели редактора (шаг 34): не в BASIC.EXE, её собирает
-# TCC внутри AsmOS при make test
+# TCC внутри AsmOS при make test. basrun.c (шаг 35) — интерпретатор в консоли:
+# /BIN/BASRUN.EXE; проверки интерпретатора — c/basic/tests (*.bas, *.out, *.in)
+BASRUN_OBJ := $(patsubst %,$(BUILD)/c/basic/%.o,basrun interp lexer builtins)
+BASIC_TESTS := $(wildcard c/basic/tests/*.bas c/basic/tests/*.out c/basic/tests/*.in)
 BASIC_BAS := $(wildcard c/basic/examples/*.BAS)
 # Команды 486 и новее (и FPU P6): их не должно быть в программах
 NOT386    := '\b(bswap|cmpxchg|xadd|cpuid|invlpg|wbinvd|invd|rdtsc|rdmsr|wrmsr|cmov[a-z]*|fcmov[a-z]*|f[u]?comip?|sysenter|sysexit|movbe|popcnt|lzcnt)\b'
@@ -343,6 +347,13 @@ $(BUILD)/c/basic.exe: $(BASIC_OBJ) $(CRT0) $(LIBC_IMP) c/asmos.ld
 	    objdump -d $@ | grep -E -w $(NOT386) | head; \
 	    echo "$@: команды новее 386"; rm -f $@; exit 1; fi
 
+$(BUILD)/c/basrun.exe: $(BASRUN_OBJ) $(CRT0) $(LIBC_IMP) c/asmos.ld
+	ld -m elf_i386 -r -o $(BUILD)/c/basic/basrun.all.o $(CRT0) $(BASRUN_OBJ)
+	ld $(LDFLAGS_C) -o $@ $(BUILD)/c/basic/basrun.all.o $(LIBC_IMP)
+	@if objdump -d $@ | grep -E -w -q $(NOT386); then \
+	    objdump -d $@ | grep -E -w $(NOT386) | head; \
+	    echo "$@: команды новее 386"; rm -f $@; exit 1; fi
+
 $(BUILD)/c/%.exe: $(BUILD)/c/progs/%.o $(CRT0) $(LIBC_IMP) c/asmos.ld
 	ld -m elf_i386 -r -o $(BUILD)/c/progs/$*.all.o $(CRT0) $<
 	ld $(LDFLAGS_C) -o $@ $(BUILD)/c/progs/$*.all.o $(LIBC_IMP)
@@ -391,7 +402,7 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 #   -o  перезаписывать существующий файл без вопросов
 #   mmd -D s  каталог уже есть — пропустить (без -D mmd спрашивает, что
 #             делать, и ждёт ответа с клавиатуры: make «зависает»)
-$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(LIBC_DLL) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) $(BASIC_C) $(BASIC_H) $(BASIC_BAS) | $(DISK_IMG)
+$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(LIBC_DLL) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) $(BASIC_C) $(BASIC_H) $(BASIC_BAS) $(BASIC_TESTS) | $(DISK_IMG)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	mcopy -o -i $(FATVOL) $(ULIB_DLL) ::USER.DLL
@@ -408,6 +419,8 @@ $(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(LIBC_DLL)
 	mmd -D s -i $(FATVOL) ::SRC/BASIC ::BAS 2>/dev/null || true
 	mcopy -o -i $(FATVOL) $(BASIC_C) $(BASIC_H) ::SRC/BASIC/
 	mcopy -o -i $(FATVOL) $(BASIC_BAS) ::BAS/
+	mmd -D s -i $(FATVOL) ::SRC/BASIC/TESTS 2>/dev/null || true
+	mcopy -o -i $(FATVOL) $(BASIC_TESTS) ::SRC/BASIC/TESTS/
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"
 
