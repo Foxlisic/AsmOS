@@ -1,4 +1,4 @@
-/* AsmOS Basic — basrun.c: интерпретатор в консоли, без окон (шаги 35–36).
+/* AsmOS Basic — basrun.c: интерпретатор в консоли, без окон (шаги 35–37).
  *
  *   > run basrun /BAS/HELLO.BAS          — выполнить (вывод — на консоль)
  *   > run basrun -t a.bas b.bas ...      — проверка: вывод программы
@@ -13,7 +13,7 @@
  * В режиме проверки код возврата — число неудавшихся программ. Экран —
  * 40 столбцов, как SCREEN 0 в IDE (зоны PRINT «,» и TAB считаются так же).
  * Собирается и на хосте (gcc), и TCC внутри AsmOS:
- *   > run tcc -o basrun.exe basrun.c interp.c lexer.c builtins.c */
+ *   > run tcc -o basrun.exe basrun.c interp.c lexer.c builtins.c graph.c */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,10 +62,22 @@ static void con_print(BasScreen *s, const char *str)
         fputs(str, stdout);
 }
 
+static unsigned char con_fb[320 * 200];  /* SCREEN 13 (шаг 37): видно через POINT */
+
 static void con_cls(BasScreen *s)
 {
     Console *c = s->data;
     c->col = c->row = 1;
+    if (s->mode == 13)
+        memset(con_fb, 0, sizeof con_fb);
+}
+
+static void con_set_mode(BasScreen *s, int mode)
+{
+    s->mode = mode;
+    s->fb = mode == 13 ? con_fb : 0;
+    memset(con_fb, 0, sizeof con_fb);
+    con_cls(s);
 }
 
 static void con_color(BasScreen *s, int fg, int bg) { (void)s; (void)fg; (void)bg; }
@@ -175,6 +187,7 @@ static int run_lines(char **lines, int n, Console *con, BasScreen *scr)
     if (!I)
         return 2;
     con->I = I;
+    con_set_mode(scr, 0);               /* каждая программа — с SCREEN 0 */
     st = bas_load(I, lines, n);
     while (st == BAS_RUNNING || st == BAS_INPUT || st == BAS_SLEEP) {
         if (st == BAS_RUNNING)
@@ -270,6 +283,7 @@ int main(int argc, char **argv)
     scr.row = con_row;
     scr.inkey = con_inkey;
     scr.idle = con_idle;
+    scr.set_mode = con_set_mode;
     scr.width = 40;
     scr.height = 12;
     scr.data = &con;

@@ -1,4 +1,4 @@
-/* AsmOS Basic — basic.c: IDE (шаги 33–34: редактор, 35–36: запуск).
+/* AsmOS Basic — basic.c: IDE (шаги 33–34: редактор, 35–37: запуск).
  *
  * Окно с полосой меню, полем текста программы (моноширинный шрифт 8 × 16,
  * подсветка синтаксиса, синий фон — как в QBasic), полосой прокрутки и
@@ -17,7 +17,7 @@
  * Собирается и gcc на хосте (/BIN/BASIC.EXE), и TCC внутри AsmOS:
  *   > cd /SRC/BASIC
  *   > run tcc -o basic.exe basic.c dialog.c edit.c hilite.c interp.c lexer.c
- *         builtins.c outwin.c
+ *         builtins.c outwin.c graph.c
  *
  * Клавиши — doc/34_editor.md. Уходя со строки, ключевые слова становятся
  * заглавными (как в QBasic). */
@@ -621,7 +621,7 @@ static void cmd_proc_step(int dir)
 
 static void cmd_about(void)
 {
-    dlg_ask("AsmOS Basic", "(шаг 36: процедуры, массивы, DATA)", 0);
+    dlg_ask("AsmOS Basic", "(шаг 37: графика, PRINT USING, SELECT)", 0);
     redraw_all();
 }
 

@@ -1,6 +1,6 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 36: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 37: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + программы на Си (c/progs/*.c, gcc + ld) — в /BIN; их libc (c/lib) —
 #            общая /LIBC.DLL в корне диска (шаг 32)
@@ -236,7 +236,7 @@ BASIC_OBJ := $(patsubst c/basic/%.c,$(BUILD)/c/basic/%.o,$(filter-out $(BASIC_MA
 # edtest.c — проверка модели редактора (шаг 34): не в BASIC.EXE, её собирает
 # TCC внутри AsmOS при make test. basrun.c (шаг 35) — интерпретатор в консоли:
 # /BIN/BASRUN.EXE; проверки интерпретатора — c/basic/tests (*.bas, *.out, *.in)
-BASRUN_OBJ := $(patsubst %,$(BUILD)/c/basic/%.o,basrun interp lexer builtins)
+BASRUN_OBJ := $(patsubst %,$(BUILD)/c/basic/%.o,basrun interp lexer builtins graph)
 BASIC_TESTS := $(wildcard c/basic/tests/*.bas c/basic/tests/*.out c/basic/tests/*.in)
 BASIC_BAS := $(wildcard c/basic/examples/*.BAS)
 # Команды 486 и новее (и FPU P6): их не должно быть в программах

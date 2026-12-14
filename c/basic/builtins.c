@@ -1,4 +1,4 @@
-/* AsmOS Basic — builtins.c: встроенные функции и простые операторы (шаг 35).
+/* AsmOS Basic — builtins.c: встроенные функции и простые операторы (шаги 35–37).
  *
  * Новая функция: процедура вида
  *     static int f_name(Interp *I, Value *a, int n, Value *r)
@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include "builtins.h"
+#include "graph.h"
 
 /* ------------------------------------------------------------------------ */
 /* Помощники                                                                 */
@@ -454,7 +455,8 @@ const BasFunc bas_funcs[] = {
     { "HEX$", 1, 1, f_hex },      { "INKEY$", 0, 0, f_inkey },  { "INSTR", 2, 3, f_instr },
     { "INT", 1, 1, f_int },       { "LCASE$", 1, 1, f_lcase },  { "LEFT$", 2, 2, f_left },
     { "LEN", 1, 1, f_len },       { "LOG", 1, 1, f_log },       { "LTRIM$", 1, 1, f_ltrim },
-    { "MID$", 2, 3, f_mid },      { "OCT$", 1, 1, f_oct },      { "POS", 1, 1, f_pos },
+    { "MID$", 2, 3, f_mid },      { "OCT$", 1, 1, f_oct },      { "POINT", 2, 2, g_point },
+    { "POS", 1, 1, f_pos },
     { "RIGHT$", 2, 2, f_right },  { "RND", 0, 1, f_rnd },       { "RTRIM$", 1, 1, f_rtrim },
     { "SGN", 1, 1, f_sgn },       { "SIN", 1, 1, f_sin },       { "SPACE$", 1, 1, f_space },
     { "SQR", 1, 1, f_sqr },       { "STR$", 1, 1, f_str },      { "STRING$", 2, 2, f_string },
@@ -486,6 +488,15 @@ static int s_color(Interp *I)
             return 0;
     } else if (!bas_at_end(I) && !bas_num(I, &bg)) {
         return 0;
+    }
+    if (s->mode == 13) {                /* SCREEN 13 (шаг 37): COLOR цвет 0..255 */
+        if (bg != -1 || fg > 255 || (fg < 0 && fg != -1))
+            return bas_fail(I, E_ILLEGAL);
+        if (fg >= 0) {
+            s->gcolor = (int)fg;
+            s->color(s, bas_vga16[(int)fg], -1);
+        }
+        return 1;
     }
     if (fg > 31 || bg > 15 || (fg < 0 && fg != -1) || (bg < 0 && bg != -1))
         return bas_fail(I, E_ILLEGAL);
@@ -546,10 +557,15 @@ static int s_sleep(Interp *I)
 
 const BasStmt bas_stmts[] = {
     { "BEEP", s_beep },
+    { "CIRCLE", g_circle },
     { "CLS", s_cls },
     { "COLOR", s_color },
     { "LOCATE", s_locate },
+    { "PAINT", g_paint },
+    { "PRESET", g_preset },
+    { "PSET", g_pset },
     { "RANDOMIZE", s_randomize },
+    { "SCREEN", g_screen },
     { "SLEEP", s_sleep },
     { 0, 0 }
 };

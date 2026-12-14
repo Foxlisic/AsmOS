@@ -1,4 +1,4 @@
-/* AsmOS Basic — interp.h: интерпретатор (шаги 35–36).
+/* AsmOS Basic — interp.h: интерпретатор (шаги 35–37).
  *
  * Пошаговый: bas_run(I, n) выполняет не больше n операторов и возвращается
  * — IDE тем временем обрабатывает события окна. Вывод и клавиатура — через
@@ -32,6 +32,15 @@ struct BasScreen {
      * события и передать его (bas_input, bas_wake, bas_stop). NULL — INPUT
      * и SLEEP внутри такой FUNCTION — ошибка */
     void (*idle)(BasScreen *, int block);
+    /* Графика (шаг 37, graph.c). SCREEN 13: fb — 320 × 200 точек (цвет
+     * 0..255, строка за строкой); set_mode(0 | 13) — сменить режим, экран
+     * чистый; fb_dirty — какие точки рисовал интерпретатор (включительно).
+     * set_mode = NULL — графики нет */
+    int mode;
+    unsigned char *fb;
+    void (*set_mode)(BasScreen *, int mode);
+    void (*fb_dirty)(BasScreen *, int x0, int y0, int x1, int y1);
+    int gx, gy, gcolor;                 /* последняя точка, цвет по умолчанию */
     int width, height;                  /* знаков */
     void *data;
 };
@@ -49,7 +58,7 @@ enum {                                  /* ошибки (как в QBasic) */
     E_LABEL, E_ILLEGAL, E_MEMORY, E_ARGS, E_BLOCK, E_WEND, E_LOOP, E_ENDIF,
     E_UNSUPPORTED, E_STRLEN, E_DUPLABEL, E_STOP,
     E_SUBSCRIPT, E_DIMMED, E_OUTDATA, E_STACK, E_PARAM, E_SUBDEF, E_DUPDEF,
-    E_NOEND, E_COUNT
+    E_NOEND, E_SELECT, E_COUNT
 };
 
 typedef struct Interp Interp;
@@ -78,6 +87,9 @@ int bas_num(Interp *I, double *d);      /* числовое выражение *
 int bas_str(Interp *I, char **s);       /* строковое (malloc) */
 int bas_accept(Interp *I, int op);      /* следующая лексема — знак op? съесть */
 int bas_at_end(Interp *I);              /* конец оператора (: или строки) */
+int bas_accept_kw(Interp *I, int kw);   /* ключевое слово kw? съесть (шаг 37) */
+int bas_peek_op(Interp *I, int op);     /* следующая лексема — знак op? */
+int bas_accept_name(Interp *I, const char *name);  /* имя (заглавными)? съесть */
 BasScreen *bas_screen(Interp *I);
 double bas_rnd(Interp *I, double arg);
 void bas_randomize(Interp *I, double seed);

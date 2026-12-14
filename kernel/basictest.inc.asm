@@ -1,6 +1,6 @@
 ; ============================================================================
 ;  AsmOS
-;  kernel/basictest.inc.asm — самопроверка шагов 33–36: IDE Бейсика (make test)
+;  kernel/basictest.inc.asm — самопроверка шагов 33–37: IDE Бейсика (make test)
 ;
 ;  selftest_basic — исходники IDE (/SRC/BASIC) собирает TCC внутри AsmOS,
 ;  с -Wall -Werror: код без предупреждений и у TCC; edtest (шаг 34) —
@@ -16,6 +16,9 @@
 ;  Шаг 36: в тестовых программах — массивы, DATA, SUB, FUNCTION, ошибки;
 ;  st_basic_procs — черта перед процедурами, F2 (список), правка и отмена
 ;  заголовка, F5 программы с массивом, DATA и SUB.
+;  Шаг 37: в тестовых программах — графика (через POINT), PRINT USING,
+;  SELECT CASE; st_basic_graph — F5 программы GRAPH.BAS: SCREEN 13 в окне
+;  вывода (полосы цветов, линия, заливка, текст поверх рисунка).
 ; ============================================================================
 
 ; Окно IDE: (16, 8), рабочая область 600 × 400 — на экране с (20, 30).
@@ -23,11 +26,11 @@
 ; x = 20 + 2.
 ST_BAS_X        equ 22
 ST_BAS_Y        equ 49
-%define BASRUN_TESTS "-t /SRC/BASIC/TESTS/print.bas /SRC/BASIC/TESTS/expr.bas /SRC/BASIC/TESTS/flow.bas /SRC/BASIC/TESTS/types.bas /SRC/BASIC/TESTS/input.bas /SRC/BASIC/TESTS/errors.bas /SRC/BASIC/TESTS/arrays.bas /SRC/BASIC/TESTS/data.bas /SRC/BASIC/TESTS/subs.bas /SRC/BASIC/TESTS/funcs.bas /SRC/BASIC/TESTS/scope.bas /SRC/BASIC/TESTS/procerr.bas"
+%define BASRUN_TESTS "-t /SRC/BASIC/TESTS/print.bas /SRC/BASIC/TESTS/expr.bas /SRC/BASIC/TESTS/flow.bas /SRC/BASIC/TESTS/types.bas /SRC/BASIC/TESTS/input.bas /SRC/BASIC/TESTS/errors.bas /SRC/BASIC/TESTS/arrays.bas /SRC/BASIC/TESTS/data.bas /SRC/BASIC/TESTS/subs.bas /SRC/BASIC/TESTS/funcs.bas /SRC/BASIC/TESTS/scope.bas /SRC/BASIC/TESTS/procerr.bas /SRC/BASIC/TESTS/graph.bas /SRC/BASIC/TESTS/using.bas /SRC/BASIC/TESTS/select.bas"
 
 selftest_basic:
         KPRINTF `Self-test: Basic IDE (sources built by TCC inside AsmOS)\n`
-        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASIC.EXE /SRC/BASIC/basic.c /SRC/BASIC/dialog.c /SRC/BASIC/edit.c /SRC/BASIC/hilite.c /SRC/BASIC/interp.c /SRC/BASIC/lexer.c /SRC/BASIC/builtins.c /SRC/BASIC/outwin.c"
+        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASIC.EXE /SRC/BASIC/basic.c /SRC/BASIC/dialog.c /SRC/BASIC/edit.c /SRC/BASIC/hilite.c /SRC/BASIC/interp.c /SRC/BASIC/lexer.c /SRC/BASIC/builtins.c /SRC/BASIC/outwin.c /SRC/BASIC/graph.c"
         ST_FS_OPEN "/SRC/BASIC/BASIC.EXE", 0
         jc      .no_exe
         call    fs_close
@@ -42,7 +45,7 @@ selftest_basic:
         ; /SRC/BASIC/TESTS с .out (ввод — из .in); код возврата — число
         ; несовпавших. Собранный gcc /BIN/BASRUN.EXE и собранный TCC.
         ST_RUN_ARGS "/BIN/BASRUN.EXE", 0, BASRUN_TESTS
-        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASRUN.EXE /SRC/BASIC/basrun.c /SRC/BASIC/interp.c /SRC/BASIC/lexer.c /SRC/BASIC/builtins.c"
+        ST_RUN_ARGS "tcc", 0, "-Wall -Werror -o /SRC/BASIC/BASRUN.EXE /SRC/BASIC/basrun.c /SRC/BASIC/interp.c /SRC/BASIC/lexer.c /SRC/BASIC/builtins.c /SRC/BASIC/graph.c"
         ST_RUN_ARGS "/SRC/BASIC/BASRUN.EXE", 0, BASRUN_TESTS
         ST_FSW_RM "/SRC/BASIC/BASRUN.EXE"
         ret
@@ -283,6 +286,7 @@ st_basic_wm:
         ST_FSW_RM "/BAS/T33.BAS"
         call    st_basic_run
         call    st_basic_procs
+        call    st_basic_graph
         ST_FSW_RM "/SRC/BASIC/BASIC.EXE"
         popad
         ret
@@ -584,6 +588,90 @@ st_basic_procs:
         popad
         ret
 
+;  st_basic_graph — шаг 37: IDE с /BAS/GRAPH.BAS, F5. В окне вывода
+;  (рабочая область с (304, 232)) SCREEN 13: полосы цветов 0..15 по 20
+;  точек сверху, белая рамка дома, залитое жёлтым солнце, внизу жёлтый
+;  текст поверх рисунка. Закрыть окно вывода и IDE, код 0.
+; ----------------------------------------------------------------------------
+st_basic_graph:
+        pushad
+        mov     esi, st_bas_prog
+        mov     ebx, st_bas_graphf
+        xor     eax, eax
+        xor     edx, edx
+        xor     ecx, ecx
+        call    proc_spawn_args
+        mov     [st_bas_pid], eax
+        mov     eax, 800
+        call    st_pump
+        mov     eax, 0x3F << 8          ; F5
+        call    wm_key
+        mov     eax, ST_OUT_X           ; конец программы: текст в строке 12
+        mov     edx, ST_OUT_Y + 11 * 16
+        mov     esi, st_bas_scr13
+        mov     bx, (14 << 8) | 0
+        call    st_wait_mono
+        ST_CHECK "Basic graph: SCREEN 13 text over the picture (yellow on black)"
+        ST_PX   ST_OUT_X + 0 * 20 + 5, ST_OUT_Y + 5, 0, .px_bad
+        ST_PX   ST_OUT_X + 1 * 20 + 5, ST_OUT_Y + 5, 1, .px_bad
+        ST_PX   ST_OUT_X + 14 * 20 + 5, ST_OUT_Y + 5, 14, .px_bad
+        ST_PX   ST_OUT_X + 15 * 20 + 19, ST_OUT_Y + 15, 15, .px_bad
+        ST_PX   ST_OUT_X + 15 * 20 + 19, ST_OUT_Y + 16, 0, .px_bad
+        ST_PX   ST_OUT_X + 10, ST_OUT_Y + 75, 15, .px_bad    ; стена дома
+        ST_PX   ST_OUT_X + 11, ST_OUT_Y + 75, 0, .px_bad
+        ST_PX   ST_OUT_X + 120, ST_OUT_Y + 60, 14, .px_bad   ; солнце — залито
+        ST_PX   ST_OUT_X + 126, ST_OUT_Y + 64, 14, .px_bad
+        ST_PX   ST_OUT_X + 75, ST_OUT_Y + 100, 6, .px_bad    ; дверь (BF)
+        cmp     eax, eax
+.px_bad:
+        ST_CHECK "Basic graph: color bars, LINE B / BF, CIRCLE + PAINT"
+        mov     eax, 400                ; закрыть окно вывода, потом IDE
+        mov     edx, 220
+        call    st_bas_click_close
+        jc      .close_bad
+        mov     edx, 2
+.find_y:
+        push    edx
+        mov     eax, 400
+        call    st_find_close
+        pop     edx
+        jnc     .found_y
+        inc     edx
+        cmp     edx, 80
+        jb      .find_y
+        jmp     .close_bad
+.found_y:
+        mov     eax, 400
+        call    st_bas_click_close
+        jc      .close_bad
+        mov     ecx, 50
+.exit_wait:
+        push    ecx
+        mov     eax, 100
+        call    st_pump
+        mov     eax, [st_bas_pid]
+        call    proc_find
+        pop     ecx
+        jc      .close_bad
+        cmp     dword [ebx + proc.state], P_ZOMBIE
+        loopne  .exit_wait
+        jne     .close_bad
+        mov     eax, [st_bas_pid]
+        call    proc_wait
+        test    eax, eax
+        jmp     .closed
+.close_bad:
+        mov     eax, [st_bas_pid]
+        call    proc_kill
+        mov     eax, [st_bas_pid]
+        call    proc_wait
+        or      esp, esp
+.closed:
+        ST_CHECK "Basic graph: IDE closed, exit code 0"
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
 ; st_bas_origin: [st_bas_pid] -> [st_bas_ox], [st_bas_oy] — начало рабочей
 ; области первого окна процесса (WM ставит окна лесенкой). CF = 1 — нет
 st_bas_origin:
@@ -822,6 +910,8 @@ st_bas_find     db 'HI', 0
 st_bas_yo       db 'yo', 0
 st_bas_args35   db '/BAS/T35.BAS', 0
 st_bas_sort     db '/BAS/SORT.BAS', 0
+st_bas_graphf   db '/BAS/GRAPH.BAS', 0
+st_bas_scr13    db 'SCREEN', 0          ; пробелы прозрачны: под ними — рисунок
 st_bas_bigx     db 'X', 0
 st_bas_before   db 'Before:', 0
 st_bas_sorted   db 'Ada Algol Basic', 0

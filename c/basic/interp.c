@@ -1,4 +1,4 @@
-/* AsmOS Basic — interp.c: интерпретатор (шаги 35–36).
+/* AsmOS Basic — interp.c: интерпретатор (шаги 35–37).
  *
  * Программа перед запуском разобрана на лексемы (lexer.c). Счётчик
  * команд — (строка, лексема). Один шаг — один оператор. Стеки FOR, GOSUB и
@@ -11,6 +11,8 @@
  * DOUBLE, $ STRING. Числа хранятся в double; у SINGLE точность float;
  * INTEGER, вышедший за 16 бит в выражении, становится LONG; за 32 бита —
  * ошибка Overflow.
+ *
+ * Шаг 37: PRINT USING, SELECT CASE; графика SCREEN 13 — в graph.c.
  *
  * Шаг 36: массивы, DATA/READ, SUB и FUNCTION.
  *   - Значение переменной или элемента массива — ячейка Cell. Параметр,
@@ -29,6 +31,7 @@
 #include <time.h>
 #include "interp.h"
 #include "builtins.h"
+#include "graph.h"
 
 #define FOR_MAX    64
 #define GOSUB_MAX  256
@@ -169,7 +172,8 @@ static const char *const err_en[E_COUNT] = {
     "Duplicate label", "Stopped",
     "Subscript out of range", "Array already dimensioned", "Out of DATA",
     "Out of stack space", "Parameter type mismatch", "Subprogram not defined",
-    "Duplicate definition", "SUB or FUNCTION without END"
+    "Duplicate definition", "SUB or FUNCTION without END",
+    "SELECT without END SELECT"
 };
 
 static const char *const err_ru[E_COUNT] = {
@@ -181,7 +185,8 @@ static const char *const err_ru[E_COUNT] = {
     "Метка определена дважды", "Остановлено",
     "Индекс вне границ массива", "Массив уже объявлен", "Кончились DATA",
     "Слишком глубокая рекурсия", "Тип параметра не совпадает",
-    "Процедура не найдена", "Имя уже определено", "SUB или FUNCTION без END"
+    "Процедура не найдена", "Имя уже определено", "SUB или FUNCTION без END",
+    "SELECT без END SELECT"
 };
 
 const char *bas_error_text(int code)
@@ -270,6 +275,25 @@ int bas_at_end(Interp *I)
 {
     Tok *t = cur(I);
     return t->type == T_END || t->type == T_COLON || is_kw(t, KW_ELSE);
+}
+
+int bas_accept_kw(Interp *I, int kw)
+{
+    return accept_kw(I, kw);
+}
+
+int bas_peek_op(Interp *I, int op)
+{
+    return is_op(cur(I), op);
+}
+
+int bas_accept_name(Interp *I, const char *name)
+{
+    if (cur(I)->type == T_NAME && strcmp(cur(I)->str, name) == 0) {
+        adv(I);
+        return 1;
+    }
+    return 0;
 }
 
 static int expect(Interp *I, int op)
@@ -1388,6 +1412,408 @@ static int st_print(Interp *I)
     return 1;
 }
 
+/* ------------------------------------------------------------------------ */
+/* PRINT USING (шаг 37)                                                      */
+/* ------------------------------------------------------------------------ */
+
+enum { U_FIRST, U_ALL, U_CHARS, U_NUM };
+
+typedef struct {
+    int kind, len;                      /* вид поля, длина в формате */
+    int n;                              /* U_CHARS: знаков */
+    int w, decs, dot;                   /* позиций до точки, после точки */
+    int comma, dollar, star, plus, trail, expo;
+} UField;
+
+static int num_start(const char *p)
+{
+    return *p == '#' || (p[0] == '.' && p[1] == '#') || (p[0] == '$' && p[1] == '$')
+           || (p[0] == '*' && p[1] == '*');
+}
+
+/* Поле формата с f? 1 — да, u заполнено */
+static int using_field(const char *f, UField *u)
+{
+    const char *p = f;
+    memset(u, 0, sizeof *u);
+    if (*p == '!') {
+        u->kind = U_FIRST;
+        u->len = 1;
+        return 1;
+    }
+    if (*p == '&') {
+        u->kind = U_ALL;
+        u->len = 1;
+        return 1;
+    }
+    if (*p == '\\') {                   /* \   \ — столько знаков, сколько всего */
+        const char *q = p + 1;
+        while (*q == ' ')
+            q++;
+        if (*q != '\\')
+            return 0;
+        u->kind = U_CHARS;
+        u->len = u->n = (int)(q - p) + 1;
+        return 1;
+    }
+    u->kind = U_NUM;
+    if (*p == '+' && num_start(p + 1)) {
+        u->plus = 1;
+        u->w++;
+        p++;
+    }
+    if (!num_start(p))
+        return 0;
+    if (p[0] == '*' && p[1] == '*') {   /* ** — заполнить звёздочками */
+        u->star = 1;
+        u->w += 2;
+        p += 2;
+        if (*p == '$') {
+            u->dollar = 1;
+            u->w++;
+            p++;
+        }
+    } else if (p[0] == '$' && p[1] == '$') {
+        u->dollar = 1;
+        u->w += 2;
+        p += 2;
+    }
+    while (*p == '#' || *p == ',') {
+        if (*p == ',')
+            u->comma = 1;
+        u->w++;
+        p++;
+    }
+    if (*p == '.') {
+        u->dot = 1;
+        p++;
+        while (*p == '#') {
+            u->decs++;
+            p++;
+        }
+    }
+    if (strncmp(p, "^^^^^", 5) == 0) {
+        u->expo = 5;
+        p += 5;
+    } else if (strncmp(p, "^^^^", 4) == 0) {
+        u->expo = 4;
+        p += 4;
+    }
+    if (!u->plus && (*p == '+' || *p == '-'))
+        u->trail = *p++;
+    u->len = (int)(p - f);
+    return 1;
+}
+
+/* Округлить до decs знаков, половину — вверх (как PRINT USING в QBasic;
+ * printf округляет к чётному) */
+static double half_up(double a, int decs)
+{
+    double k = pow(10, decs), r;
+    if (a * k > 1e15)
+        return a;
+    r = floor(a * k + 0.5) / k;
+    return r;
+}
+
+/* Число по полю u -> out */
+static void using_num(const UField *u, double v, char *out)
+{
+    char num[400], left[440], *dot;
+    int neg = v < 0, n, i;
+    double a = fabs(v);
+    if (u->expo) {
+        int mi = u->trail ? u->w : u->w - 1, e = 0, k;
+        double m;
+        if (mi < 0)
+            mi = 0;
+        if (a != 0)
+            e = (int)floor(log10(a)) - (mi > 0 ? mi - 1 : -1);
+        for (k = 0; k < 2; k++) {       /* округление может дать лишнюю цифру */
+            m = a / pow(10, e);
+            snprintf(num, sizeof num, "%.*f", u->decs, half_up(m, u->decs));
+            if (a != 0 && (dot = strchr(num, '.'), (int)(dot ? dot - num : (long)strlen(num)) > (mi > 0 ? mi : 0))
+                && !(mi == 0 && num[0] == '0'))
+                e++;
+            else
+                break;
+        }
+        if (mi == 0 && num[0] == '0')   /* .12E+04: целой части нет */
+            memmove(num, num + 1, strlen(num));
+        n = 0;
+        if (!u->trail)
+            left[n++] = neg ? '-' : u->plus ? '+' : ' ';
+        dot = strchr(num, '.');
+        for (i = (int)(dot ? dot - num : (long)strlen(num)); i < mi; i++)
+            left[n++] = ' ';
+        snprintf(left + n, sizeof left - n, "%sE%c%0*d", num, e < 0 ? '-' : '+',
+                 u->expo == 5 ? 3 : 2, e < 0 ? -e : e);
+        strcpy(out, left);
+        if (u->trail == '+')
+            strcat(out, neg ? "-" : "+");
+        else if (u->trail == '-')
+            strcat(out, neg ? "-" : " ");
+        return;
+    }
+    snprintf(num, sizeof num, "%.*f", u->decs, half_up(a, u->decs));
+    if (strtod(num, 0) == 0)
+        neg = 0;                        /* -0.001 с двумя знаками — «0.00» */
+    dot = strchr(num, '.');
+    {
+        char ip[400], digits[440];
+        int il = dot ? (int)(dot - num) : (int)strlen(num), d = 0;
+        memcpy(ip, num, il);
+        ip[il] = 0;
+        for (i = 0; i < il; i++) {      /* разряды через запятую */
+            if (u->comma && i > 0 && (il - i) % 3 == 0)
+                digits[d++] = ',';
+            digits[d++] = ip[i];
+        }
+        digits[d] = 0;
+        n = 0;
+        if (u->plus)
+            left[n++] = neg ? '-' : '+';
+        else if (neg && !u->trail)
+            left[n++] = '-';
+        if (u->dollar)
+            left[n++] = '$';
+        strcpy(left + n, digits);
+        /* «0» перед точкой — только если влезает */
+        if (strcmp(digits, "0") == 0 && u->dot && (int)strlen(left) > u->w)
+            left[n] = 0;
+    }
+    if ((int)strlen(left) > u->w) {     /* не влезло: % и число целиком */
+        out[0] = '%';
+        strcpy(out + 1, left);
+    } else {
+        n = u->w - (int)strlen(left);
+        memset(out, u->star ? '*' : ' ', n);
+        strcpy(out + n, left);
+    }
+    if (u->dot)
+        strcat(out, dot ? dot : ".");
+    if (u->trail == '+')
+        strcat(out, neg ? "-" : "+");
+    else if (u->trail == '-')
+        strcat(out, neg ? "-" : " ");
+}
+
+/* Вывести текст формата с *pos до поля (поле — в u). wrap: дойдя до конца,
+ * начать сначала (значения ещё есть). 0 — поля нет */
+static int using_text(Interp *I, const char *f, int *pos, UField *u, int wrap)
+{
+    char buf[2] = { 0, 0 };
+    int wrapped = 0;
+    for (;;) {
+        if (!f[*pos]) {
+            if (!wrap || wrapped)
+                return 0;
+            *pos = 0;
+            wrapped = 1;
+            continue;
+        }
+        if (f[*pos] == '_' && f[*pos + 1]) {    /* _ — следующий знак как есть */
+            buf[0] = f[*pos + 1];
+            out(I, buf);
+            *pos += 2;
+            continue;
+        }
+        if (using_field(f + *pos, u))
+            return 1;
+        buf[0] = f[(*pos)++];
+        out(I, buf);
+    }
+}
+
+/* PRINT USING формат$; значения [; | ,] */
+static int st_print_using(Interp *I)
+{
+    char *f;
+    int pos = 0, newline = 1, i;
+    UField u;
+    if (!bas_str(I, &f))
+        return 0;
+    for (i = 0; f[i] && !using_field(f + i, &u); i += f[i] == '_' && f[i + 1] ? 2 : 1)
+        ;
+    if (!f[i]) {
+        free(f);
+        return bas_fail(I, E_ILLEGAL);  /* в формате нет ни одного поля */
+    }
+    if (!expect(I, ';')) {
+        free(f);
+        return 0;
+    }
+    while (!bas_at_end(I)) {
+        Value v;
+        char buf[512];
+        if (bas_accept(I, ';') || bas_accept(I, ',')) {
+            newline = 0;
+            continue;
+        }
+        if (!expr(I, &v)) {
+            free(f);
+            return 0;
+        }
+        using_text(I, f, &pos, &u, 1);
+        pos += u.len;
+        if ((u.kind == U_NUM) != (v.t != VT_STR)) {
+            val_free(&v);
+            free(f);
+            return bas_fail(I, E_TYPE);
+        }
+        if (u.kind == U_NUM) {
+            using_num(&u, v.n, buf);
+        } else if (u.kind == U_FIRST) {
+            buf[0] = v.s[0] ? v.s[0] : ' ';
+            buf[1] = 0;
+        } else if (u.kind == U_ALL) {
+            out(I, v.s);
+            buf[0] = 0;
+        } else {
+            int k, len = (int)strlen(v.s);
+            for (k = 0; k < u.n; k++)
+                buf[k] = k < len ? v.s[k] : ' ';
+            buf[u.n] = 0;
+        }
+        out(I, buf);
+        val_free(&v);
+        newline = 1;
+    }
+    using_text(I, f, &pos, &u, 0);      /* текст после последнего поля */
+    free(f);
+    if (newline)
+        out(I, "\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------------ */
+/* SELECT CASE (шаг 37)                                                      */
+/* ------------------------------------------------------------------------ */
+
+static int select_line(Interp *I, int li) { return line_is(I, li, KW_SELECT); }
+
+static int end_select_line(Interp *I, int li)
+{
+    Line *l = &I->lines[li];
+    return l->nt >= 2 && is_kw(&l->t[0], KW_END) && is_kw(&l->t[1], KW_SELECT);
+}
+
+/* За END SELECT своей глубины, искать со строки from */
+static int skip_select(Interp *I, int from)
+{
+    int li, depth = 0;
+    for (li = from; li < I->n; li++) {
+        if (select_line(I, li))
+            depth++;
+        else if (end_select_line(I, li) && depth-- == 0) {
+            jump_line(I, li + 1);
+            return 1;
+        }
+    }
+    return bas_fail(I, E_SELECT);
+}
+
+/* Сравнить значение выбора с v: <0, 0, >0 */
+static int case_cmp(Interp *I, const Value *sel, Value *v, int *r)
+{
+    if ((sel->t == VT_STR) != (v->t == VT_STR)) {
+        val_free(v);
+        return bas_fail(I, E_TYPE);
+    }
+    if (sel->t == VT_STR)
+        *r = strcmp(sel->s, v->s);
+    else
+        *r = sel->n < v->n ? -1 : sel->n > v->n ? 1 : 0;
+    val_free(v);
+    return 1;
+}
+
+/* Список CASE с pc: 1 и *hit — совпало ли */
+static int case_list(Interp *I, const Value *sel, int *hit)
+{
+    *hit = 0;
+    do {
+        Value v;
+        int r, h = 0;
+        if (accept_kw(I, KW_IS)) {      /* IS > 5 */
+            Tok *t = cur(I);
+            int op;
+            if (t->type != T_OP)
+                return bas_fail(I, E_SYNTAX);
+            op = t->idx;
+            adv(I);
+            if (!expr(I, &v) || !case_cmp(I, sel, &v, &r))
+                return 0;
+            switch (op) {
+            case '=': h = r == 0; break;
+            case '<': h = r < 0; break;
+            case '>': h = r > 0; break;
+            case OP_NE: h = r != 0; break;
+            case OP_LE: h = r <= 0; break;
+            case OP_GE: h = r >= 0; break;
+            default: return bas_fail(I, E_SYNTAX);
+            }
+        } else {
+            if (!expr(I, &v) || !case_cmp(I, sel, &v, &r))
+                return 0;
+            if (accept_kw(I, KW_TO)) {  /* 1 TO 5 */
+                int r2;
+                if (!expr(I, &v) || !case_cmp(I, sel, &v, &r2))
+                    return 0;
+                h = r >= 0 && r2 <= 0;
+            } else {
+                h = r == 0;
+            }
+        }
+        if (h)
+            *hit = 1;
+    } while (bas_accept(I, ','));
+    return 1;
+}
+
+/* SELECT CASE выражение: к первой подходящей ветви CASE (или CASE ELSE),
+ * нет такой — за END SELECT. Ветвь кончается на следующем CASE */
+static int st_select(Interp *I)
+{
+    Value sel;
+    int li, depth = 0;
+    if (!expect_kw(I, KW_CASE) || !expr(I, &sel))
+        return 0;
+    if (!bas_at_end(I)) {
+        val_free(&sel);
+        return bas_fail(I, E_SYNTAX);
+    }
+    for (li = I->pc.line + 1; li < I->n; li++) {
+        if (select_line(I, li)) {
+            depth++;
+        } else if (end_select_line(I, li)) {
+            if (depth-- == 0) {
+                jump_line(I, li + 1);
+                val_free(&sel);
+                return 1;
+            }
+        } else if (depth == 0 && line_is(I, li, KW_CASE)) {
+            int hit;
+            I->pc.line = li;
+            I->pc.tok = 1;
+            if (accept_kw(I, KW_ELSE))
+                hit = 1;
+            else if (!case_list(I, &sel, &hit)) {
+                val_free(&sel);
+                return 0;
+            }
+            if (hit) {                  /* дальше — операторы ветви (и после «:») */
+                val_free(&sel);
+                if (!bas_at_end(I))
+                    return bas_fail(I, E_SYNTAX);
+                return 1;
+            }
+        }
+    }
+    val_free(&sel);
+    return bas_fail(I, E_SELECT);
+}
+
 /* INPUT [;] ["подсказка" ;|,] переменные; LINE INPUT [;] ["подсказка" ;] перем$ */
 static int st_input(Interp *I, int whole)
 {
@@ -2315,12 +2741,15 @@ static int statement(Interp *I)
     adv(I);
     switch (t->idx) {
     case KW_LET: return st_assign(I);
-    case KW_PRINT: return st_print(I);
+    case KW_PRINT:
+        if (accept_kw(I, KW_USING))
+            return st_print_using(I);
+        return st_print(I);
     case KW_INPUT: return st_input(I, 0);
     case KW_LINE:
-        if (!expect_kw(I, KW_INPUT))
-            return 0;
-        return st_input(I, 1);
+        if (accept_kw(I, KW_INPUT))
+            return st_input(I, 1);
+        return g_line(I);               /* LINE (x1, y1)-(x2, y2) (шаг 37) */
     case KW_IF: return st_if(I);
     case KW_ELSE:
     case KW_ELSEIF:
@@ -2329,7 +2758,7 @@ static int statement(Interp *I)
         jump_line(I, I->pc.line + 1);   /* ELSE строчного IF: истина кончилась */
         return 1;
     case KW_END:
-        if (accept_kw(I, KW_IF))
+        if (accept_kw(I, KW_IF) || accept_kw(I, KW_SELECT))
             return 1;
         if (accept_kw(I, KW_SUB))
             return proc_return(I, 0);
@@ -2365,6 +2794,9 @@ static int statement(Interp *I)
     case KW_ERASE: return st_erase(I);
     case KW_SWAP: return st_swap(I);
     case KW_CALL: return st_call(I, 1);
+    case KW_SELECT: return st_select(I);
+    case KW_CASE:                       /* ветвь кончилась: за END SELECT */
+        return skip_select(I, I->pc.line + 1);
     case KW_SUB:
     case KW_FUNCTION:                   /* модуль дошёл до процедуры: обойти */
         jump_line(I, I->procs[I->lproc[I->pc.line]].end + 1);
@@ -2614,6 +3046,23 @@ int bas_load(Interp *I, char **text, int n)
     }
     if (cur_proc >= 0)
         return load_fail(I, E_NOEND, I->procs[cur_proc].line);
+    for (i = 0, j = 0; i < I->n; i++) {  /* SELECT ... END SELECT — парами */
+        Line *l = &I->lines[i];
+        if (is_kw(&l->t[0], KW_SELECT))
+            j++;
+        else if (l->nt >= 2 && is_kw(&l->t[0], KW_END) && is_kw(&l->t[1], KW_SELECT)
+                 && --j < 0)
+            return load_fail(I, E_BLOCK, i);
+    }
+    if (j > 0) {                        /* незакрытый — последний открытый */
+        for (i = I->n - 1, col = 0; i >= 0; i--) {
+            Line *l = &I->lines[i];
+            if (l->nt >= 2 && is_kw(&l->t[0], KW_END) && is_kw(&l->t[1], KW_SELECT))
+                col++;
+            else if (is_kw(&l->t[0], KW_SELECT) && col-- == 0)
+                return load_fail(I, E_SELECT, i);
+        }
+    }
     for (i = 0; i < 26; i++)            /* при выполнении DEFtype — заново */
         I->deftype[i] = VT_SNG;
     I->pc.line = I->pc.tok = 0;

@@ -1,7 +1,8 @@
-/* AsmOS Basic — outwin.h: окно вывода программы (шаг 35).
+/* AsmOS Basic — outwin.h: окно вывода программы (шаги 35, 37).
  * SCREEN 0: рабочая область 320 × 200, системный шрифт 8 × 16 — 40 × 12
- * знаков, 16 цветов (COLOR). Это BasScreen для интерпретатора и строка
- * ввода для INPUT. */
+ * знаков, 16 цветов (COLOR). SCREEN 13 (шаг 37): те же 320 × 200 точек,
+ * цвет 0..255 (на экране — ближайший из 16), текст — поверх рисунка. Это
+ * BasScreen для интерпретатора и строка ввода для INPUT. */
 #ifndef OUTWIN_H
 #define OUTWIN_H
 #include "interp.h"
@@ -26,6 +27,8 @@ typedef struct {
     int len;
     int caret_on;
     int keys[OW_KEYS], khead, ktail;    /* для INKEY$ */
+    unsigned char fb[OW_W * OW_H];      /* SCREEN 13: точки, цвет 0..255 */
+    int dx0, dy0, dx1, dy1;             /* изменённые точки (dx0 > dx1 — нет) */
 } OutWin;
 
 void ow_init(OutWin *o);

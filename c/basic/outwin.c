@@ -1,7 +1,8 @@
-/* AsmOS Basic — outwin.c: окно вывода программы (шаг 35) */
+/* AsmOS Basic — outwin.c: окно вывода программы (шаги 35, 37) */
 #include <string.h>
 #include <asmoswin.h>
 #include "outwin.h"
+#include "graph.h"
 
 #define OW_TITLE "Экран программы"
 #define OW_X     300                    /* место окна на рабочем столе */
@@ -56,6 +57,19 @@ static void s_print(BasScreen *s, const char *str)
         put(o, *str++);
 }
 
+static void s_fb_dirty(BasScreen *s, int x0, int y0, int x1, int y1)
+{
+    OutWin *o = (OutWin *)s;
+    if (o->dx0 > o->dx1) {
+        o->dx0 = x0; o->dy0 = y0; o->dx1 = x1; o->dy1 = y1;
+        return;
+    }
+    if (x0 < o->dx0) o->dx0 = x0;
+    if (y0 < o->dy0) o->dy0 = y0;
+    if (x1 > o->dx1) o->dx1 = x1;
+    if (y1 > o->dy1) o->dy1 = y1;
+}
+
 static void s_cls(BasScreen *s)
 {
     OutWin *o = (OutWin *)s;
@@ -65,6 +79,23 @@ static void s_cls(BasScreen *s)
     for (r = 0; r < OW_ROWS; r++)
         mark(o, r);
     o->row = o->col = 0;
+    if (s->mode == 13) {                /* SCREEN 13: и рисунок */
+        memset(o->fb, 0, sizeof o->fb);
+        s_fb_dirty(s, 0, 0, OW_W - 1, OW_H - 1);
+    }
+}
+
+/* SCREEN 0 | 13 (шаг 37): экран чистый, цвета — по умолчанию */
+static void s_set_mode(BasScreen *s, int mode)
+{
+    OutWin *o = (OutWin *)s;
+    s->mode = mode;
+    s->fb = mode == 13 ? o->fb : 0;
+    o->fg = mode == 13 ? C_WHITE : C_LGRAY;
+    o->bg = C_BLACK;
+    memset(o->fb, 0, sizeof o->fb);
+    s_cls(s);
+    ow_redraw(o);
 }
 
 static void s_color(BasScreen *s, int fg, int bg)
@@ -114,6 +145,9 @@ void ow_init(OutWin *o)
     o->scr.col = s_col;
     o->scr.row = s_row;
     o->scr.inkey = s_inkey;
+    o->scr.set_mode = s_set_mode;
+    o->scr.fb_dirty = s_fb_dirty;
+    o->dx0 = 1;                         /* изменённых точек нет */
     o->scr.width = OW_COLS;
     o->scr.height = OW_ROWS;
     o->scr.data = o;
@@ -125,6 +159,10 @@ int ow_open(OutWin *o)
     ow_close(o);
     o->fg = C_LGRAY;
     o->bg = C_BLACK;
+    o->scr.mode = 0;
+    o->scr.fb = 0;
+    o->dx0 = 1;
+    o->dx1 = 0;
     s_cls(&o->scr);
     o->inputting = 0;
     o->khead = o->ktail = 0;
@@ -165,11 +203,51 @@ static void draw_row(OutWin *o, int r)
     o->dirty[r] = 0;
 }
 
+/* SCREEN 13: строки точек y0..y1 — из fb (цвет -> ближайший из 16), поверх
+ * — знаки текста, которые на них попадают (пробелы не закрывают рисунок) */
+static void draw13(OutWin *o, int y0, int y1)
+{
+    static unsigned char buf[OW_W * OW_H];
+    int i, r, n = (y1 - y0 + 1) * OW_W;
+    const unsigned char *src = o->fb + y0 * OW_W;
+    for (i = 0; i < n; i++)
+        buf[i] = bas_vga16[src[i]];
+    wd_cmd(o->win, WD_BLIT, 0, y0, OW_W, y1 - y0 + 1, 0, 0, buf);
+    for (r = y0 / FONT_H; r < OW_ROWS && r * FONT_H <= y1; r++) {
+        int c;
+        for (c = 0; c < OW_COLS; c++) {
+            char s[2];
+            int a = o->at[r][c];
+            if (o->ch[r][c] == ' ')
+                continue;
+            s[0] = (char)o->ch[r][c];
+            s[1] = 0;
+            wd_text(o->win, c * FONT_W, r * FONT_H, s, a & 15, a >> 4);
+        }
+        if (o->inputting && o->caret_on && r == o->row)
+            wd_fill(o->win, o->col * FONT_W, r * FONT_H + FONT_H - 2, FONT_W, 2, o->fg);
+        o->dirty[r] = 0;
+    }
+}
+
 void ow_flush(OutWin *o)
 {
     int r;
     if (o->win < 0)
         return;
+    if (o->scr.mode == 13) {
+        int y0 = o->dx0 <= o->dx1 ? o->dy0 : OW_H, y1 = o->dx0 <= o->dx1 ? o->dy1 : -1;
+        for (r = 0; r < OW_ROWS; r++)
+            if (o->dirty[r]) {
+                if (r * FONT_H < y0) y0 = r * FONT_H;
+                if (r * FONT_H + FONT_H - 1 > y1) y1 = r * FONT_H + FONT_H - 1;
+            }
+        if (y0 <= y1)
+            draw13(o, y0, y1);
+        o->dx0 = 1;
+        o->dx1 = 0;
+        return;
+    }
     for (r = 0; r < OW_ROWS; r++)
         if (o->dirty[r])
             draw_row(o, r);
@@ -180,6 +258,12 @@ void ow_redraw(OutWin *o)
     int r;
     if (o->win < 0)
         return;
+    if (o->scr.mode == 13) {
+        draw13(o, 0, OW_H - 1);
+        o->dx0 = 1;
+        o->dx1 = 0;
+        return;
+    }
     for (r = 0; r < OW_ROWS; r++)
         draw_row(o, r);
     wd_fill(o->win, 0, OW_ROWS * FONT_H, OW_W, OW_H - OW_ROWS * FONT_H, C_BLACK);

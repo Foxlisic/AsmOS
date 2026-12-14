@@ -1,4 +1,4 @@
-/* AsmOS Basic — lexer.h: разбор строк программы на лексемы (шаги 35–36).
+/* AsmOS Basic — lexer.h: разбор строк программы на лексемы (шаги 35–37).
  * Перед запуском каждая строка превращается в массив лексем; дальше
  * интерпретатор работает только с ними. */
 #ifndef LEXER_H
@@ -19,13 +19,13 @@ enum {                                  /* виды лексем */
 
 /* Ключевые слова, которые разбирает сам интерпретатор */
 enum {
-    KW_AND, KW_AS, KW_BASE, KW_CALL, KW_CONST, KW_DATA, KW_DECLARE,
+    KW_AND, KW_AS, KW_BASE, KW_CALL, KW_CASE, KW_CONST, KW_DATA, KW_DECLARE,
     KW_DEFDBL, KW_DEFINT, KW_DEFLNG, KW_DEFSNG, KW_DEFSTR, KW_DIM, KW_DO,
     KW_ELSE, KW_ELSEIF, KW_END, KW_ERASE, KW_EXIT, KW_FOR, KW_FUNCTION,
-    KW_GOSUB, KW_GOTO, KW_IF, KW_INPUT, KW_LET, KW_LINE, KW_LOOP, KW_MOD,
+    KW_GOSUB, KW_GOTO, KW_IF, KW_INPUT, KW_IS, KW_LET, KW_LINE, KW_LOOP, KW_MOD,
     KW_NEXT, KW_NOT, KW_OPTION, KW_OR, KW_PRINT, KW_READ, KW_REDIM,
-    KW_RESTORE, KW_RETURN, KW_SHARED, KW_STATIC, KW_STEP, KW_STOP, KW_SUB,
-    KW_SWAP, KW_SYSTEM, KW_THEN, KW_TO, KW_UNTIL, KW_WEND, KW_WHILE,
+    KW_RESTORE, KW_RETURN, KW_SELECT, KW_SHARED, KW_STATIC, KW_STEP, KW_STOP,
+    KW_SUB, KW_SWAP, KW_SYSTEM, KW_THEN, KW_TO, KW_UNTIL, KW_USING, KW_WEND, KW_WHILE,
     KW_XOR, KW_COUNT
 };
 

@@ -533,7 +533,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 547 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 550 tests,
    must print `SELFTEST PASSED`).
 
 ### 6.1. A program in C (step 29)
@@ -621,7 +621,7 @@ libc gained `chdir`, `getcwd`, `freopen`. Step 32: TCC programs and DLLs use `/L
   loop: yes/no/cancel, input, find, replace), `edit.c` (text model: every change is
   insert-text or delete-range, recorded in an undo journal with command groups),
   `hilite.c`. Built by gcc (`/BIN/BASIC.EXE`) and, in the OS, by TCC:
-  `cd /SRC/BASIC; run tcc -o basic.exe basic.c dialog.c edit.c hilite.c` (step 35: plus `interp.c lexer.c builtins.c outwin.c`).
+  `cd /SRC/BASIC; run tcc -o basic.exe basic.c dialog.c edit.c hilite.c` (steps 35–37: plus `interp.c lexer.c builtins.c outwin.c graph.c`).
   `edtest.c` = window-free tests of `edit.c` (also runs on the host).
 - BASIC interpreter (step 35): `lexer.c` (tokens), `interp.c` (expressions, statements,
   `bas_run(I, n)` runs at most n statements and returns `BAS_RUNNING/INPUT/SLEEP/DONE/
@@ -633,13 +633,17 @@ libc gained `chdir`, `getcwd`, `freopen`. Step 32: TCC programs and DLLs use `/L
   STATIC per procedure); a by-reference parameter is a local Var whose Cell pointer
   points into the caller's cell. CALL pushes a frame (stepwise, like GOSUB); a
   FUNCTION inside an expression runs synchronously (`run_nested`) and calls
-  `BasScreen.idle(scr, block)` so the host can process events / deliver INPUT. IDE build:
+  `BasScreen.idle(scr, block)` so the host can process events / deliver INPUT.
+  Step 37: `graph.c` — SCREEN 13 (BasScreen.mode/fb/set_mode/fb_dirty; drawing goes into
+  the host's 320×200 byte buffer, colors 0..255 shown via `bas_vga16` as the nearest of 16;
+  test graphics in basrun through POINT), PRINT USING and SELECT CASE in `interp.c`.
+  Parser helpers for builtins: `bas_accept_kw`, `bas_peek_op`, `bas_accept_name`. IDE build:
   `run tcc -o basic.exe basic.c dialog.c edit.c hilite.c interp.c lexer.c builtins.c outwin.c`.
 - `basrun` (`/BIN/BASRUN.EXE`): console interpreter. `basrun f.bas` runs it;
   `basrun -t a.bas b.bas` compares output with `a.out` (stdin from `a.in`, input lines
   echoed), exit code = number of failed programs; `basrun -g` writes `.out` files.
   A line `'@@` splits a test file into independent programs (one error each).
-  Test programs: `c/basic/tests` → `/SRC/BASIC/TESTS` (12 since step 36). Host check:
+  Test programs: `c/basic/tests` → `/SRC/BASIC/TESTS` (15 since step 37). Host check:
   `gcc -fsanitize=address,undefined -o /tmp/basrun c/basic/{basrun,interp,lexer,builtins}.c -lm`.
 - The 8×16 font (`WD_TEXT`) is ASCII; Russian text — `WD_PTEXT` (UTF-8).
 

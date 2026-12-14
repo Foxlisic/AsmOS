@@ -8,13 +8,13 @@
 #include "builtins.h"
 
 static const char *const kw_names[KW_COUNT] = {
-    "AND", "AS", "BASE", "CALL", "CONST", "DATA", "DECLARE",
+    "AND", "AS", "BASE", "CALL", "CASE", "CONST", "DATA", "DECLARE",
     "DEFDBL", "DEFINT", "DEFLNG", "DEFSNG", "DEFSTR", "DIM", "DO",
     "ELSE", "ELSEIF", "END", "ERASE", "EXIT", "FOR", "FUNCTION",
-    "GOSUB", "GOTO", "IF", "INPUT", "LET", "LINE", "LOOP", "MOD",
+    "GOSUB", "GOTO", "IF", "INPUT", "IS", "LET", "LINE", "LOOP", "MOD",
     "NEXT", "NOT", "OPTION", "OR", "PRINT", "READ", "REDIM",
-    "RESTORE", "RETURN", "SHARED", "STATIC", "STEP", "STOP", "SUB",
-    "SWAP", "SYSTEM", "THEN", "TO", "UNTIL", "WEND", "WHILE",
+    "RESTORE", "RETURN", "SELECT", "SHARED", "STATIC", "STEP", "STOP",
+    "SUB", "SWAP", "SYSTEM", "THEN", "TO", "UNTIL", "USING", "WEND", "WHILE",
     "XOR"
 };
 
