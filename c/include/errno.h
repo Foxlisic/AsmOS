@@ -3,7 +3,10 @@
  * и файловой системы (FS_E_*, 1..). Вызов вернул -код — errno = код. */
 #ifndef _ERRNO_H
 #define _ERRNO_H
-extern int errno;
+/* errno — своё у каждого процесса; libc — общая DLL (шаг 32), а данные
+ * из DLL не импортируются: errno — через функцию */
+int *__errno(void);
+#define errno (*__errno())
 /* файловая система (kernel/fat.inc.asm) */
 #define ENOENT   3      /* FS_E_NOTFOUND */
 #define EEXIST   12     /* FS_E_EXISTS */
@@ -21,6 +24,7 @@ extern int errno;
 #define EINTR    109
 #define ENOEXEC  110
 #define EAGAIN   113
+#define ENOSYM_DLL 114  /* E_NOSYM: в DLL нет функции (шаг 32) */
 /* только libc */
 #define ERANGE   120
 #define EDOM     121

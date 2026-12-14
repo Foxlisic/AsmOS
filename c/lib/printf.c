@@ -8,6 +8,17 @@
 #include <string.h>
 #include <stdint.h>
 
+/* Внутренние вычисления — в 80 битах FPU (шаг 32): у gcc long double
+ * теперь 64-битный (-mlong-double-64, как у TCC — одно соглашение для
+ * LIBC.DLL), а __float80 остаётся полным. У TCC такого типа нет. */
+#if defined(__GNUC__) && !defined(__TINYC__)
+typedef __float80 xdouble;
+#define XD(x) x##W
+#else
+typedef long double xdouble;
+#define XD(x) x##L
+#endif
+
 typedef struct {
     void (*put)(void *ctx, char c);
     void *ctx;
@@ -80,20 +91,20 @@ static void fmt_int(out_t *o, unsigned long long v, int neg, int base, int upper
 /* --- Числа с плавающей точкой ------------------------------------------- */
 
 /* v > 0 -> m (1 <= m < 10) и e: v = m * 10^e */
-static long double normalize(long double v, int *e)
+static xdouble normalize(xdouble v, int *e)
 {
     int x = 0;
-    while (v >= 1e32L) { v /= 1e32L; x += 32; }
-    while (v >= 10.0L) { v /= 10.0L; x++; }
-    while (v < 1e-31L) { v *= 1e32L; x -= 32; }
-    while (v < 1.0L) { v *= 10.0L; x--; }
+    while (v >= XD(1e32)) { v /= XD(1e32); x += 32; }
+    while (v >= XD(10.0)) { v /= XD(10.0); x++; }
+    while (v < XD(1e-31)) { v *= XD(1e32); x -= 32; }
+    while (v < XD(1.0)) { v *= XD(10.0); x--; }
     *e = x;
     return v;
 }
 
 /* n значащих цифр m (1 <= m < 10) с округлением; перенос в новый разряд
  * (9.99 -> 10.0) увеличивает *e. Дальше 19-й цифры — нули (точность FPU) */
-static void digits_of(long double m, int n, char *buf, int *e)
+static void digits_of(xdouble m, int n, char *buf, int *e)
 {
     int i;
     for (i = 0; i < n; i++) {
@@ -101,11 +112,11 @@ static void digits_of(long double m, int n, char *buf, int *e)
         if (i < 19) {
             d = (int)m;
             if (d > 9) d = 9;
-            m = (m - d) * 10.0L;
+            m = (m - d) * XD(10.0);
         }
         buf[i] = (char)('0' + d);
     }
-    if (n <= 19 && m >= 5.0L) {         /* округлить */
+    if (n <= 19 && m >= XD(5.0)) {         /* округлить */
         for (i = n - 1; i >= 0; i--) {
             if (buf[i] < '9') {
                 buf[i]++;
@@ -122,13 +133,13 @@ static void digits_of(long double m, int n, char *buf, int *e)
 
 #define FBUF 400
 
-static void fmt_float(out_t *o, long double v, char conv, int width, int prec, int flags)
+static void fmt_float(out_t *o, xdouble v, char conv, int width, int prec, int flags)
 {
     char buf[FBUF], digs[FBUF], prefix[2] = "";
     int upper = conv == 'F' || conv == 'E' || conv == 'G';
     int n = 0, e = 0, i;
     char c = conv | 32;                 /* f, e, g */
-    if (v < 0 || (v == 0 && 1.0L / v < 0)) {
+    if (v < 0 || (v == 0 && XD(1.0) / v < 0)) {
         prefix[0] = '-';
         v = -v;
     } else if (flags & FL_PLUS) prefix[0] = '+';
@@ -149,7 +160,7 @@ static void fmt_float(out_t *o, long double v, char conv, int width, int prec, i
         if (v == 0)
             e = 0;
         else {
-            long double m = normalize(v, &e);
+            xdouble m = normalize(v, &e);
             digits_of(m, p, digs, &e);  /* показатель после округления */
         }
         if (e < -4 || e >= p) {
@@ -166,18 +177,18 @@ static void fmt_float(out_t *o, long double v, char conv, int width, int prec, i
         if (v == 0) {
             buf[n++] = '0';
             e = -1;
-        } else if (v < 1e18L) {
+        } else if (v < XD(1e18)) {
             /* точно: целое v * 10^prec, затем точка */
-            long double s = v;
+            xdouble s = v;
             int k;
             unsigned long long iv;
             char tmp[48];
             int t = 0;
             if (prec <= 18) {
-                for (k = 0; k < prec; k++) s *= 10.0L;
+                for (k = 0; k < prec; k++) s *= XD(10.0);
             }
-            if (prec <= 18 && s < 9e18L) {
-                iv = (unsigned long long)(long long)(s + 0.5L);
+            if (prec <= 18 && s < XD(9e18)) {
+                iv = (unsigned long long)(long long)(s + XD(0.5));
                 do { tmp[t++] = (char)('0' + iv % 10); iv /= 10; } while (iv);
                 while (t <= prec) tmp[t++] = '0';
                 while (t > prec) buf[n++] = tmp[--t];
@@ -187,7 +198,7 @@ static void fmt_float(out_t *o, long double v, char conv, int width, int prec, i
             }
             /* иначе — цифрами, как ниже */
             {
-                long double m = normalize(v, &e);
+                xdouble m = normalize(v, &e);
                 int total = e + 1 + prec;
                 if (total < 1) {
                     buf[n++] = '0';
@@ -210,7 +221,7 @@ static void fmt_float(out_t *o, long double v, char conv, int width, int prec, i
                 goto done_f;
             }
         } else {
-            long double m = normalize(v, &e);
+            xdouble m = normalize(v, &e);
             int total = e + 1 + prec, k;
             if (total > FBUF - 10) total = FBUF - 10;
             digits_of(m, total, digs, &e);
@@ -230,7 +241,7 @@ static void fmt_float(out_t *o, long double v, char conv, int width, int prec, i
             for (i = 0; i <= prec; i++) digs[i] = '0';
             e = 0;
         } else {
-            long double m = normalize(v, &e);
+            xdouble m = normalize(v, &e);
             digits_of(m, prec + 1, digs, &e);
         }
         buf[n++] = digs[0];
@@ -345,7 +356,7 @@ static int format(out_t *o, const char *fmt, va_list ap)
             break;
         }
         case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': {
-            long double v;
+            xdouble v;
             if (size == 3) v = va_arg(ap, long double);
             else v = va_arg(ap, double);
             fmt_float(o, v, conv, width, prec, flags);

@@ -22,7 +22,9 @@ Everything needed is here; source files are the final authority
   are supported (step 31): the kernel loads DLLs at spawn — search order: disk root
   (system DLLs) → the program's directory → the caller's current directory — places them
   in `0x80000000..0xBF000000` (own base, or elsewhere with `.reloc` HIGHLOW fixups) and
-  fills the IAT by name or ordinal. No DllMain call, no forwarders, ≤ 8 modules.
+  fills the IAT by name or ordinal. No DllMain call, no forwarders, ≤ 16 DLLs per process.
+  Step 32: run-time loading — `SYS_DLL_OPEN/SYM/CLOSE` (refcounted; dependencies are
+  loaded/unloaded with the DLL; DLLs loaded at start stay). C runtime: `/LIBC.DLL`.
   System library **USER** (GUI controls) is `/USER.DLL` (base `0xA0000000`); a NASM
   program imports it with `%define USE_USER` before `%include "lib.inc.asm"` and calls
   `call [ui_create]` (IAT cells, section 5.2).
@@ -169,6 +171,9 @@ Always `test eax, eax / js error` after calls that can fail.
 | 25 | `SYS_FSTAT` | EBX = fd, ECX → `fstat` | 0 |
 | 26 | `SYS_CHDIR` | EBX → path (absolute or relative) | 0; `-FS_E_NOTFOUND`; `-FS_E_NOTDIR` (4) |
 | 27 | `SYS_GETCWD` | EBX → buffer, ECX = size | length (buffer gets ASCIIZ); `-E_INVAL` if too small (`CWD_MAX` 256 is always enough) |
+| 28 | `SYS_DLL_OPEN` | EBX → DLL name (root, then current dir) or path | base (= handle); `-FS_E_NOTFOUND`, `-E_NOEXEC`, `-E_NOSYM` (114), `-E_NOMEM`. Already loaded (by name, case-insensitive) → same base, refcount + 1 |
+| 29 | `SYS_DLL_SYM` | EBX = base, ECX → function name or ordinal (< 10000h) | address; `-E_INVAL` (no such DLL), `-E_NOSYM` |
+| 30 | `SYS_DLL_CLOSE` | EBX = base | 0 / `-E_INVAL`; last reference → unloaded with its dependencies (not DLLs loaded at start) |
 
 Details:
 
@@ -528,7 +533,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 512 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 522 tests,
    must print `SELFTEST PASSED`).
 
 ### 6.1. A program in C (step 29)
@@ -538,9 +543,11 @@ For C there is a host toolchain and a small libc:
 
 1. Create `c/progs/<name>.c` (name ≤ 8 chars, must not clash with a `user/*.asm`
    program — both go to `/BIN`). `make` compiles it with
-   `gcc -m32 -march=i386 -ffreestanding -nostdinc -isystem c/include -O2`, links
-   `crt0.o + <name>.o + libc.a` with `ld -m elf_i386 -r`, then `ld -m i386pe -T c/asmos.ld`
-   into the same PE32 the loader accepts, and **fails the build if the disassembly has any
+   `gcc -m32 -march=i386 -ffreestanding -nostdinc -isystem c/include -O2
+   -mlong-double-64 -freg-struct-return` (TCC's PE conventions, step 32), links
+   `crt0.o + <name>.o` with `ld -m elf_i386 -r`, then `ld -m i386pe -T c/asmos.ld` with the
+   import library `build/c/libc.dll.a` into the same PE32 the loader accepts. libc itself
+   is `/LIBC.DLL` (step 32; base `0xB0000000`, gcc + `ld --dll -T c/asmos_dll.ld`); and **fails the build if the disassembly has any
    post-386 instruction** (cmov, bswap, cmpxchg, fcomi, ...).
 2. Standard `int main(int argc, char **argv)`. argv is split by crt0 with the `arg_next`
    rules (blanks separate, `"..."` keeps spaces, `\"` = quote); `argv[0]` = name as run.
@@ -553,9 +560,14 @@ For C there is a host toolchain and a small libc:
    `EBADF` 102...), `assert.h`, `stdint.h`, `stdarg.h`, `limits.h`, `stdbool.h`, and
    **`asmos.h`** — every syscall as `sys_*()` (returns the raw kernel result, negative =
    −code), structs `asmos_fstat`, `asmos_dirent`, `asmos_datetime`.
-4. Floating point uses the x87 FPU (step 27): `double`/`long double` work; no `math.h` yet.
+4. Floating point uses the x87 FPU (step 27). Since step 32 `long double` is 8 bytes
+   (= `double`) in both gcc- and TCC-built code. libc DATA is behind functions: `errno`,
+   `stdin/stdout/stderr`, `environ`, `__asmos_name` are macros (`*__errno()`,
+   `__stdfile(1)`...) — never declare `extern int errno;` yourself.
 5. Since step 30 libc also has `math.h` (x87), `fcntl.h`/`unistd.h` (`open`, `read`,
-   `lseek`...), `sys/stat.h`, `sys/time.h`, `inttypes.h`, `realpath`. Not yet: `scanf`,
+   `lseek`...), `sys/stat.h`, `sys/time.h`, `inttypes.h`, `realpath`; since step 32
+   `dlfcn.h` (`dlopen`/`dlsym`/`dlclose`/`dlerror`: name = root then current dir, or a
+   path; handle = DLL base; addresses ≥ 0x80000000). Not yet: `scanf`,
    `rename`, windows/USER from C (use `sys_*` directly).
    Example: `c/progs/chello.c`; full libc self-test: `c/progs/ctest.c`
    (`run ctest one "two three" \"q` must print `all ... checks passed`).
@@ -563,9 +575,10 @@ For C there is a host toolchain and a small libc:
 ### 6.2. Compiling inside AsmOS (step 30)
 
 `/BIN/TCC.EXE` is TinyCC (sources `c/tcc`, AsmOS patch `c/tcc/asmos.patch`). It reads
-headers from `/TCC/INCLUDE`, links `/TCC/LIB/libc.a` (+ `crt0.o`) and `libtcc1.a` (both
-built by the same TCC on the host, `build/tccroot` = copy of `/TCC`), writes a PE32 the
-loader accepts (base `0x40000000`, NATIVE, no relocs/imports). Predefined: `__ASMOS__`,
+headers from `/TCC/INCLUDE`, links `/TCC/LIB/libcrt.a` (`crt0.o`, `dllstart.o`,
+`runmain.o`), `libc.def` (imports from `/LIBC.DLL`, step 32) and `libtcc1.a` (built on the
+host, `build/tccroot` = copy of `/TCC`), writes a PE32 the loader accepts (base
+`0x40000000`, NATIVE, no relocs). Predefined: `__ASMOS__`,
 `__TINYC__`, `__i386__` (not `_WIN32`). `long double` is `double` in TCC-built code.
 
 ```
@@ -582,8 +595,9 @@ run tcc -shared -o mylib.dll mylib.c   # DLL (base 0x90000000) + mylib.def; expo
 run tcc -o usedll.exe usedll.c mylib.def   # import: __attribute__((dllimport))
 ```
 
-A TCC DLL carries its own copy of libc. DLLs are not available to `-run` code.
-libc gained `chdir`, `getcwd`, `freopen`.
+libc gained `chdir`, `getcwd`, `freopen`. Step 32: TCC programs and DLLs use `/LIBC.DLL`
+(hello.exe = 1.5 KiB); `-run` code can use DLLs: `run tcc mylib.def -run usedll.c`
+(the DLL is found via dlopen: root, then current directory).
 
 ## 7. Autonomous testing (QEMU, no display)
 

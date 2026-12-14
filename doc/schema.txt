@@ -1214,7 +1214,8 @@ ret   "CF = 0; ошибка — E_NOEXEC, причина в pe_check_reason"
 end
 
 proc dll_load kernel/dll.inc.asm dll_load "dll_load — найти и прочитать DLL"
-check dll_load   "Модулей меньше DLL_MAX (8), имя короче 32?" fail=.too_many "«too many DLLs»"
+check dll_load   "Модулей меньше DLL_MAX, имя (без каталога) короче 32?" fail=.too_many "«too many DLLs»"
+step  @path      "Шаг 32: в имени «/» (путь из SYS_DLL_OPEN) — fs_open только по нему, от dirbase"
 step  @root      "fs_open(«/имя») — корень диска"
 step  @exedir    "Нет — в каталоге программы (если в её имени есть «/»)"
 step  @cwd       "Нет — fs_open(имя) от каталога того, кто запускает"
@@ -1224,8 +1225,9 @@ ret   "Добавлена в список (имя, образ, Optional Header, 
 end
 
 proc dll_map_all kernel/dll.inc.asm dll_map_all "dll_map_all — фаза 2: отобразить и связать"
-| Не спит. Программа уже отображена по 0x40000000.
-loop  .dll       "Каждая DLL"
+| Не спит. Программа уже отображена по 0x40000000. Шаг 32: модули mapped (уже в процессе — SYS_DLL_OPEN) пропускаются; при ошибке новые страницы снимаются (dll_unmap_new).
+step  .free_slots "Новых DLL не больше свободных мест proc.mods (PMOD_MAX = 16)"
+loop  .dll       "Каждая новая DLL"
 call  dll_place  "Место: свой ImageBase или первое свободное в области DLL (0x80000000..0xBF000000)"
 step  @map       "pe_map_at: заголовки и секции по базе"
 step  @reloc     "База не своя — поправить адреса"
@@ -1233,7 +1235,51 @@ call  dll_relocate "Релокации"
 loop  .link      "Каждый модуль (и программа)"
 step  @imports   "Заполнить его IAT"
 call  dll_bind   "IAT"
+call  dll_register "Новые DLL — в proc.mods (шаг 32)"
 ret   "CF = 0"
+end
+
+proc dll_register kernel/dll.inc.asm dll_register "dll_register — DLL в таблицу процесса"
+| Шаг 32. proc.mods: имя, база, размер, refs, deps (биты модулей, из которых DLL импортирует), PMOD_STATIC — загружена при запуске.
+loop  .place     "Каждой новой — свободное место (dmod.slot); при запуске — PMOD_STATIC"
+loop  .desc      "Её описатели импорта: DLL по имени"
+step  @dep       "Бит этой DLL — в deps; ей — ссылка (refs + 1)"
+ret   "возврат"
+end
+
+proc dll_release kernel/dll.inc.asm dll_release "dll_release — отпустить ссылку на DLL"
+check dll_release "Не PMOD_STATIC и после refs − 1 ссылок не осталось?" else=.done "Ничего"
+step  @unload    "Страницы [base, base + size) — снять и в PMM (sbrk_unmap); место свободно"
+loop  .dep       "Каждый модуль из deps — dll_release (рекурсия)"
+ret   "возврат"
+end
+
+proc sys_dll_open kernel/dll.inc.asm sys_dll_open "SYS_DLL_OPEN — загрузить DLL"
+| Шаг 32. Процесс текущий: таблицы экспорта загруженных DLL читаются прямо из их образов в процессе (dmod.mapped).
+step  sys_dll_open "Имя или путь — в ядро; имя модуля — без каталога"
+check @loaded    "Уже в proc.mods (без учёта регистра)?" else=.new "Загружать"
+ret   "refs + 1; EAX = база"
+step  .new       "Основа — текущий каталог (cwd_base_open); dll_ctx_runtime: модуль 0 — заглушка, за ним все DLL процесса (mapped)"
+step  @dir       "Дан путь — открыть каталог DLL (dll_open_exedir): нужные ей DLL ищутся и там"
+call  dll_load   "Сама DLL: путь — по нему, имя — корень, затем текущий каталог"
+call  dll_collect "Нужные ей DLL (уже загруженные не читаются)"
+step  @map       "Отобразить, сдвинуть, связать, внести в таблицу"
+call  dll_map_all "Как при запуске"
+ret   "Ей — ссылка программы; EAX = база. Ошибка: FS_E_NOTFOUND, E_NOEXEC, E_NOSYM, E_NOMEM"
+end
+
+proc sys_dll_sym kernel/dll.inc.asm sys_dll_sym "SYS_DLL_SYM — адрес функции DLL"
+check sys_dll_sym "DLL с такой базой есть в proc.mods?" fail=.inval "E_INVAL"
+step  .name      "Имя — в ядро (или номер < 10000h)"
+step  @lookup    "dll_export_sym по образу в процессе (тихо)"
+ret   "EAX = адрес; нет — E_NOSYM"
+end
+
+proc sys_dll_close kernel/dll.inc.asm sys_dll_close "SYS_DLL_CLOSE — отпустить DLL"
+check sys_dll_close "DLL с такой базой есть?" fail=.inval "E_INVAL"
+step  @release   "Отпустить ссылку"
+call  dll_release "Выгрузить, если больше не нужна"
+ret   "EAX = 0"
 end
 
 proc dll_place kernel/dll.inc.asm dll_place "dll_place — место для DLL"
@@ -1349,6 +1395,9 @@ call  sys_pipe   "или канал"
 call  sys_fstat  "или сведения о дескрипторе (шаг 28)"
 call  sys_chdir  "или смена текущего каталога (шаг 31)"
 call  sys_getcwd "или текущий каталог (шаг 31)"
+call  sys_dll_open "или загрузка DLL (шаг 32)"
+call  sys_dll_sym "или адрес функции DLL (шаг 32)"
+call  sys_dll_close "или выгрузка DLL (шаг 32)"
 call  pipe_write "(запись в канал — из sys_write)"
 step  @error     "CF = 1 — результат = −код"
 step  .ok        "Результат — в EAX кадра"
@@ -1651,6 +1700,7 @@ step  @spawn_hello "spawn(hello) и wait — код 0; дважды wait — −
 step  @sleep     "sleep 100 мс по SYS_TIME; yield; close(STDERR)"
 step  @stack_buf "Буфер в нетронутом стеке — законен; ниже 1 МиБ стека — нет"
 step  @cwd       "Шаг 31: GETCWD — «/»; CHDIR /BIN; OPEN и SPAWN по относительному пути; CHDIR ..; GETCWD без места — E_INVAL; CHDIR в несуществующий каталог и в файл — ошибки"
+step  @dll       "Шаг 32: DLL_OPEN USER.DLL — на 0xA0000000; DLL_SYM по имени и по номеру; нет функции — E_NOSYM; второй DLL_OPEN — та же база; два DLL_CLOSE — выгружена (DLL_SYM — E_INVAL); нет файла, не DLL — ошибки; снова DLL_OPEN"
 step  @args      "Шаг 28: аргументы в ядре — −E_FAULT, длиннее 1023 — −E_INVAL; args с аргументами в канал — код 3 и точный текст, канал — DT_PIPE; SYS_FSTAT: STDOUT — DT_CHAR, плохой fd и буфер, /BIN — DT_DIR; аргументы 1022 байта — два слова"
 halt  @exit      "SYS_EXIT(0)"
 end

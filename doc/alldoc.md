@@ -102,7 +102,7 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 | `0x00001000`–`0x2FFFFFFF` | физическая память «один в один» (ядро с `0x100000`, его BSS, битовая карта) |
 | `0x30000000`–`0x3FFFFFFF` | куча ядра (растёт по требованию, до 256 МиБ) |
 | `0x40000000`– | программа: заголовки PE, `.text`, `.data`, `.bss`, за ними куча (`SYS_SBRK`) |
-| `0x80000000`–`0xBEFFFFFF` | область DLL (шаг 31): DLL от TCC — с `0x90000000`, `/USER.DLL` — с `0xA0000000`; страницы свои у процесса |
+| `0x80000000`–`0xBEFFFFFF` | область DLL (шаг 31): DLL от TCC — с `0x90000000`, `/USER.DLL` — с `0xA0000000`, `/LIBC.DLL` — с `0xB0000000` (шаг 32); страницы свои у процесса |
 | `…`–`0xBFFFFFFF` | стек программы (до 1 МиБ, растёт вниз по требованию) |
 
 У каждого процесса свой каталог страниц; нижний гигабайт (ядро) общий.
@@ -200,11 +200,13 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 (`c/lib`): `crt0` (NASM) делит строку аргументов на `argv` по правилам `arg_next`;
 `stdio` с буферами и файлами, `printf` с `%f %e %g`, `malloc` поверх `SYS_SBRK`,
 `strtol`, `strtod`, `qsort`, `setjmp`, `time`, `system`; все системные вызовы — в `asmos.h`
-как `sys_*()`. Подробно — [29_c.md](29_c.md).
+как `sys_*()`. Подробно — [29_c.md](29_c.md). С шага 32 libc — общая `/LIBC.DLL`
+(в программе только `crt0`), gcc собирает с `-mlong-double-64 -freg-struct-return` —
+как TCC.
 
 **Компилятор внутри AsmOS (шаг 30).** `/BIN/TCC.EXE` — Tiny C Compiler, собранный для
-AsmOS. Заголовки — `/TCC/INCLUDE`, библиотеки — `/TCC/LIB` (`libc.a` с `crt0.o`,
-`libtcc1.a`), примеры исходников — `/SRC` (`hello.c`, `bad.c`, `chello.c`, `ctest.c`):
+AsmOS. Заголовки — `/TCC/INCLUDE`, библиотеки — `/TCC/LIB` (с шага 32: `libcrt.a` —
+`crt0.o` и др., `libc.def` — импорт из LIBC.DLL, `libtcc1.a`), примеры исходников — `/SRC` (`hello.c`, `bad.c`, `chello.c`, `ctest.c`):
 
 ```
 > run tcc -o /hello.exe /SRC/hello.c
@@ -217,7 +219,7 @@ Hello, AsmOS! (built by TCC inside AsmOS)
 **DLL и `tcc -run` (шаг 31).** Программа может импортировать функции из DLL; загрузчик
 ищет DLL в корне диска (системные, `/USER.DLL`), затем в каталоге программы, затем в
 текущем каталоге, ставит её на её базу или (по релокациям) в другое место области DLL
-и заполняет IAT. `DllMain` не вызывается, модулей в процессе — до 8. Внутри AsmOS:
+и заполняет IAT. `DllMain` не вызывается, DLL в процессе — до 16. Внутри AsmOS:
 
 ```
 > cd /SRC
@@ -228,6 +230,13 @@ Hello, AsmOS! (built by TCC inside AsmOS)
 ```
 
 Подробно — [31_dll.md](31_dll.md).
+
+**LIBC.DLL и `dlopen` (шаг 32).** Программы на Си берут libc из `/LIBC.DLL`; DLL
+можно загружать и во время работы: `dlopen`/`dlsym`/`dlclose` (`<dlfcn.h>`, вызовы
+`SYS_DLL_OPEN/SYM/CLOSE`). Уже загруженная DLL не грузится второй раз (ссылок + 1);
+при последнем `dlclose` она выгружается вместе с DLL, которые нужны были только ей;
+DLL, загруженные при запуске, остаются. `tcc -run` тоже подгружает DLL программы:
+`run tcc mylib.def -run usedll.c`. Подробно — [32_libc_dll.md](32_libc_dll.md).
 
 ### 3.3. Коды завершения
 
@@ -282,6 +291,9 @@ Hello, AsmOS! (built by TCC inside AsmOS)
 | 25 | `SYS_FSTAT` | `EBX` = fd, `ECX` → `fstat` (шаг 28) | 0 |
 | 26 | `SYS_CHDIR` | `EBX` → путь (шаг 31) | 0; `-FS_E_NOTFOUND`; `-FS_E_NOTDIR` (4) — не каталог |
 | 27 | `SYS_GETCWD` | `EBX` → буфер, `ECX` = размер (шаг 31) | длина; `-E_INVAL` — буфер мал |
+| 28 | `SYS_DLL_OPEN` | `EBX` → имя или путь DLL (шаг 32) | база; `-FS_E_NOTFOUND`, `-E_NOEXEC`, `-E_NOSYM`, `-E_NOMEM` |
+| 29 | `SYS_DLL_SYM` | `EBX` = база, `ECX` → имя или номер (< 10000h) | адрес; `-E_INVAL`, `-E_NOSYM` |
+| 30 | `SYS_DLL_CLOSE` | `EBX` = база | 0; `-E_INVAL` |
 
 ### 4.2. Подробности
 
@@ -511,7 +523,7 @@ h; w или h ≤ 0 — снять. Это состояние окна, а не 
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном (486, 64 МиБ памяти — с шага 28, как у платы DE0-CV)
-make test       # самопроверка ядра в QEMU без окна (512 тестов)
+make test       # самопроверка ядра в QEMU без окна (522 теста)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)

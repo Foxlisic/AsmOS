@@ -33,8 +33,8 @@
 ;  текущий).
 ; ============================================================================
 
-DLL_MAX         equ 8                   ; модулей в процессе (с программой)
-DLL_NAME_MAX    equ 32                  ; имя DLL с нулём
+DLL_MAX         equ PMOD_MAX + 8        ; модулей в контексте: программа,
+                                        ; уже загруженные и новые
 DLL_AREA_START  equ 0x80000000          ; область DLL: выше кучи программы
 DLL_AREA_END    equ 0xBF000000          ; (до USER_BASE + 1 ГиБ) и ниже стека
 DLL_GRANULE     equ 0x10000             ; шаг поиска свободного места
@@ -49,12 +49,16 @@ struc dmod
 .opt            resd 1                  ; -> Optional Header в buf
 .sects          resd 1                  ; -> таблица секций в buf
 .nsect          resd 1
+.mapped         resd 1                  ; 1 — уже в процессе (шаг 32): buf —
+                                        ; его адрес там, size — SizeOfImage
+.slot           resd 1                  ; номер в proc.mods (после регистрации)
 endstruc
 
 struc dctx
 .count          resd 1                  ; модулей в списке
 .dirbase        resd 1                  ; текущий каталог запускающего (0 — корень)
 .exedir         resd 1                  ; каталог программы (FILE_ID, 0 — нет)
+.static         resd 1                  ; 1 — при запуске: модули PMOD_STATIC
 .mods           resb dmod_size * DLL_MAX
 endstruc
 
@@ -95,6 +99,7 @@ dll_ctx_new:
         mov     ebx, eax
         mov     [ebx + dctx.dirbase], edx
         mov     dword [ebx + dctx.count], 1
+        mov     dword [ebx + dctx.static], 1 ; при запуске — навсегда
         pop     eax
         mov     [ebx + dctx.mods + dmod.buf], eax
         mov     [ebx + dctx.mods + dmod.size], ecx
@@ -243,6 +248,8 @@ dll_ctx_free:
 ;         вне данных файла
 ; ----------------------------------------------------------------------------
 dmod_rva:
+        cmp     dword [esi + dmod.mapped], 0
+        jne     .mapped
         push    ebx
         push    edx
         push    edi
@@ -293,6 +300,17 @@ dmod_rva:
         pop     edx
         pop     ebx
         clc
+        ret
+.mapped:                                ; образ в процессе: RVA — от базы
+        cmp     eax, [esi + dmod.size]  ; (все страницы есть: dmod_mapped)
+        jae     .mapped_out
+        mov     ecx, [esi + dmod.size]
+        sub     ecx, eax
+        add     eax, [esi + dmod.buf]
+        clc
+        ret
+.mapped_out:
+        stc
         ret
 
 ; dmod_rva_n: то же, но нужно не меньше ECX байт подряд. EAX -> данные
@@ -433,6 +451,8 @@ dll_collect:
         jae     .done
         imul    esi, ebp, dmod_size
         lea     esi, [ebx + dctx.mods + esi]
+        cmp     dword [esi + dmod.mapped], 0
+        jne     .next_module            ; уже в процессе: импорт связан
         mov     edx, PE_DIR_IMPORT
         call    dmod_dir                ; EAX = RVA, ECX = размер
         test    eax, eax
@@ -479,36 +499,56 @@ dll_collect:
         stc
         ret
 
-; dll_load: EBX -> dctx, ESI -> имя DLL (в образе импортёра). Найти файл:
-; «/имя», затем имя от каталога dctx.dirbase; прочитать, проверить,
-; добавить в список. CF = 1 — нет (pe_check_reason, сообщение на консоль)
+; dll_load: EBX -> dctx, ESI -> имя DLL (в образе импортёра) или путь
+; (SYS_DLL_OPEN, шаг 32). Найти файл: имя — «/имя», каталог программы,
+; имя от dctx.dirbase; путь (есть «/») — только он, от dctx.dirbase.
+; Прочитать, проверить, добавить в список (имя модуля — без каталога).
+; CF = 1 — нет (pe_check_reason; при запуске — сообщение на консоль)
+DLD_BUF         equ 0                   ; «/имя»
+DLD_NAME        equ DLL_NAME_MAX + 4    ; -> имя модуля (без каталога)
+DLD_LOCK        equ DLD_NAME + 4        ; 1 — fs_lock взяли мы
+DLD_SIZE        equ DLD_LOCK + 4
+
 dll_load:
         pushad
         cmp     dword [ebx + dctx.count], DLL_MAX
         jae     .too_many
-        mov     edi, esi
-        call    kstrlen_edi             ; ECX = длина
+        call    dll_basename            ; EDI -> имя, EAX = 1 — путь
+        mov     ebp, eax
+        call    kstrlen_edi             ; ECX = длина имени
         cmp     ecx, DLL_NAME_MAX - 1
         jae     .bad_name
-        ; Путь «/имя» — во временный буфер на стеке
-        sub     esp, DLL_NAME_MAX + 4
-        mov     edi, esp
+        test    ecx, ecx
+        jz      .bad_name
+        sub     esp, DLD_SIZE
+        mov     [esp + DLD_NAME], edi
+        ; «/имя» — во временный буфер
+        push    esi
+        mov     esi, edi
+        lea     edi, [esp + 4 + DLD_BUF]
         mov     byte [edi], '/'
         inc     edi
-        push    esi
+        inc     ecx                     ; с нулём
         rep     movsb
-        mov     byte [edi], 0
         pop     esi
         ; Файловая система — под fs_lock (если её уже держим — не берём)
-        xor     edi, edi
+        mov     dword [esp + DLD_LOCK], 0
         mov     eax, [cur_proc]
         cmp     [fs_lock_owner], eax
         je      .locked
         call    fs_lock_acquire
-        inc     edi
+        mov     dword [esp + DLD_LOCK], 1
 .locked:
+        test    ebp, ebp
+        jz      .by_name
+..@dll_load.path:
+        mov     eax, [ebx + dctx.dirbase]
+        call    fs_open                 ; путь — только он
+        jc      .not_found
+        jmp     .read
+.by_name:
         push    esi
-        lea     esi, [esp + 4]          ; «/имя»
+        lea     esi, [esp + 4 + DLD_BUF] ; «/имя»
         xor     eax, eax
 ..@dll_load.root:
         call    fs_open                 ; 1. корень
@@ -528,11 +568,12 @@ dll_load:
 .read:
         call    exec_read_file          ; EAX -> буфер, ECX = размер
         jc      .not_found
-        test    edi, edi
-        jz      .keep1
+        cmp     dword [esp + DLD_LOCK], 0
+        je      .keep1
         call    fs_lock_release
 .keep1:
-        add     esp, DLL_NAME_MAX + 4
+        mov     esi, [esp + DLD_NAME]   ; ESI -> имя модуля
+        add     esp, DLD_SIZE
         ; Проверить как DLL
         push    esi
         push    ebx                     ; pe_check портит EBX, EDX, EDI
@@ -567,7 +608,10 @@ dll_load:
         pop     esi
         push    eax
         mov     eax, [pe_check_reason]
+        cmp     byte [dll_quiet], 0
+        jne     .bad_quiet
         KPRINTF `[spawn] %s: %s\n`, esi, eax
+.bad_quiet:
         pop     eax
         call    kfree
         mov     dword [pe_check_reason], str_dll_bad
@@ -575,12 +619,15 @@ dll_load:
         stc
         ret
 .not_found:
-        test    edi, edi
-        jz      .keep2
+        cmp     dword [esp + DLD_LOCK], 0
+        je      .keep2
         call    fs_lock_release
 .keep2:
-        add     esp, DLL_NAME_MAX + 4
+        add     esp, DLD_SIZE
+        cmp     byte [dll_quiet], 0
+        jne     .nf_quiet
         KPRINTF `[spawn] DLL not found: %s\n`, esi
+.nf_quiet:
         mov     dword [pe_check_reason], str_dll_missing
         popad
         stc
@@ -591,9 +638,32 @@ dll_load:
         stc
         ret
 .bad_name:
-        mov     dword [pe_check_reason], str_dll_bad_import
+        mov     dword [pe_check_reason], str_dll_bad_name
         popad
         stc
+        ret
+
+; dll_basename: ESI -> имя или путь -> EDI -> часть после последнего «/»
+; (или «\»), EAX = 1 — разделитель был (это путь), иначе 0
+dll_basename:
+        push    esi
+        mov     edi, esi
+        xor     eax, eax
+.scan:
+        cmp     byte [esi], 0
+        je      .done
+        cmp     byte [esi], '/'
+        je      .sep
+        cmp     byte [esi], '\'
+        jne     .next
+.sep:
+        lea     edi, [esi + 1]
+        mov     eax, 1
+.next:
+        inc     esi
+        jmp     .scan
+.done:
+        pop     esi
         ret
 
 ; ============================================================================
@@ -601,20 +671,33 @@ dll_load:
 ; ============================================================================
 
 ; ----------------------------------------------------------------------------
-;  dll_map_all — DLL в процесс, релокации, IAT всех модулей
+;  dll_map_all — DLL в процесс, релокации, IAT, таблица модулей процесса
 ;  Вход: EBP -> proc (программа уже отображена), EBX -> dctx
 ;  Выход: CF = 0 — готово; CF = 1 — EAX = E_NOMEM / E_NOEXEC
+;  Модули с dmod.mapped (уже в процессе — SYS_DLL_OPEN, шаг 32) не
+;  трогаются: из них только берутся адреса экспорта. Новые DLL заносятся
+;  в proc.mods (dll_register). При ошибке новые страницы снимаются.
 ;  Не спит.
 ; ----------------------------------------------------------------------------
 dll_map_all:
         pushad
+        cmp     dword [ebx + dctx.mods + dmod.mapped], 0
+        jne     .free_slots
         mov     dword [ebx + dctx.mods + dmod.base], PE_IMAGE_BASE
+.free_slots:
+        ; Хватит ли мест в proc.mods на новые DLL?
+        call    dll_new_count           ; ECX = новых
+        call    pmod_free_count         ; EAX = свободных мест
+        cmp     ecx, eax
+        ja      .too_many
         mov     ecx, 1
 .dll:
         cmp     ecx, [ebx + dctx.count]
         jae     .link
         imul    esi, ecx, dmod_size
         lea     esi, [ebx + dctx.mods + esi]
+        cmp     dword [esi + dmod.mapped], 0
+        jne     .dll_next
         push    ecx
         call    dll_place               ; EAX = база
         jc      .nomem_pop
@@ -630,34 +713,252 @@ dll_map_all:
         call    dll_relocate            ; база не своя — поправить адреса
         pop     ecx
         jc      .noexec
+.dll_next:
         inc     ecx
         jmp     .dll
 .link:
         xor     ecx, ecx
 .module:
         cmp     ecx, [ebx + dctx.count]
-        jae     .done
+        jae     .register
         imul    esi, ecx, dmod_size
         lea     esi, [ebx + dctx.mods + esi]
+        cmp     dword [esi + dmod.mapped], 0
+        jne     .module_next
 ..@dll_map_all.imports:
         call    dll_bind                ; IAT модуля
         jc      .noexec
+.module_next:
         inc     ecx
         jmp     .module
-.done:
+.register:
+        call    dll_register
         popad
         clc
         ret
+.too_many:
+        mov     dword [pe_check_reason], str_dll_too_many
+        popad
+        mov     eax, E_NOMEM
+        stc
+        ret
 .nomem_pop:
         pop     ecx
+        call    dll_unmap_new
         popad
         mov     eax, E_NOMEM
         stc
         ret
 .noexec:
+        call    dll_unmap_new
         popad
         mov     eax, E_NOEXEC
         stc
+        ret
+
+; dll_new_count: EBX -> dctx -> ECX = DLL без dmod.mapped (модуль 0 — не DLL)
+dll_new_count:
+        push    eax
+        push    esi
+        xor     ecx, ecx
+        mov     eax, 1
+.next:
+        cmp     eax, [ebx + dctx.count]
+        jae     .done
+        imul    esi, eax, dmod_size
+        cmp     dword [ebx + dctx.mods + esi + dmod.mapped], 0
+        jne     .skip
+        inc     ecx
+.skip:
+        inc     eax
+        jmp     .next
+.done:
+        pop     esi
+        pop     eax
+        ret
+
+; pmod_free_count: EBP -> proc -> EAX = свободных мест в proc.mods
+pmod_free_count:
+        push    ecx
+        push    esi
+        xor     eax, eax
+        xor     ecx, ecx
+        lea     esi, [ebp + proc.mods]
+.next:
+        cmp     dword [esi + pmod.base], 0
+        jne     .busy
+        inc     eax
+.busy:
+        add     esi, pmod_size
+        inc     ecx
+        cmp     ecx, PMOD_MAX
+        jb      .next
+        pop     esi
+        pop     ecx
+        ret
+
+; dll_unmap_new: EBP -> proc, EBX -> dctx. Снять страницы новых DLL, уже
+; получивших место (dmod.base ≠ 0): загрузка не удалась
+dll_unmap_new:
+        pushad
+        mov     edx, 1
+.next:
+        cmp     edx, [ebx + dctx.count]
+        jae     .done
+        imul    esi, edx, dmod_size
+        lea     esi, [ebx + dctx.mods + esi]
+        cmp     dword [esi + dmod.mapped], 0
+        jne     .skip
+        mov     eax, [esi + dmod.base]
+        test    eax, eax
+        jz      .skip
+        mov     ecx, [esi + dmod.opt]
+        mov     ecx, [ecx + pe_opt.image_size]
+        add     ecx, eax
+        call    sbrk_unmap              ; [EAX, ECX): снять и отдать кадры
+        mov     dword [esi + dmod.base], 0
+.skip:
+        inc     edx
+        jmp     .next
+.done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  dll_register — новые DLL контекста — в proc.mods (шаг 32)
+;  Вход: EBP -> proc, EBX -> dctx (все новые отображены и связаны; мест
+;  хватает — проверил dll_map_all). Каждая новая получает место (dmod.slot);
+;  затем для каждой — биты deps: из каких модулей она импортирует, и
+;  каждому из них — ссылка (refs + 1).
+; ----------------------------------------------------------------------------
+dll_register:
+        pushad
+        mov     edx, 1
+.place:
+        cmp     edx, [ebx + dctx.count]
+        jae     .deps
+        imul    esi, edx, dmod_size
+        lea     esi, [ebx + dctx.mods + esi]
+        cmp     dword [esi + dmod.mapped], 0
+        jne     .place_next
+        ; свободное место
+        xor     ecx, ecx
+        lea     edi, [ebp + proc.mods]
+.find:
+        cmp     dword [edi + pmod.base], 0
+        je      .found
+        add     edi, pmod_size
+        inc     ecx
+        jmp     .find                   ; место есть (проверено)
+.found:
+        mov     [esi + dmod.slot], ecx
+        mov     eax, [esi + dmod.base]
+        mov     [edi + pmod.base], eax
+        mov     eax, [esi + dmod.opt]
+        mov     eax, [eax + pe_opt.image_size]
+        mov     [edi + pmod.size], eax
+        mov     dword [edi + pmod.refs], 0
+        mov     dword [edi + pmod.deps], 0
+        mov     eax, [ebx + dctx.static]
+        mov     [edi + pmod.flags], eax ; 1 = PMOD_STATIC
+        push    esi
+        mov     ecx, DLL_NAME_MAX
+        rep     movsb                   ; dmod.name — первое поле
+        pop     esi
+.place_next:
+        inc     edx
+        jmp     .place
+.deps:
+        mov     edx, 1
+.module:
+        cmp     edx, [ebx + dctx.count]
+        jae     .done
+        imul    esi, edx, dmod_size
+        lea     esi, [ebx + dctx.mods + esi]
+        cmp     dword [esi + dmod.mapped], 0
+        jne     .module_next
+        imul    edi, [esi + dmod.slot], pmod_size
+        lea     edi, [ebp + proc.mods + edi] ; EDI -> pmod этой DLL
+        push    edx
+        mov     edx, PE_DIR_IMPORT
+        call    dmod_dir                ; EAX = RVA описателей
+        pop     edx
+        test    eax, eax
+        jz      .module_next
+        mov     ecx, eax
+.desc:
+        mov     eax, ecx
+        push    ecx
+        mov     ecx, IMP_SIZE
+        call    dmod_rva_n              ; связывание прошло: таблица цела
+        pop     ecx
+        jc      .module_next
+        mov     eax, [eax + IMP_NAME]
+        test    eax, eax
+        jz      .module_next
+        call    dmod_str
+        jc      .module_next
+        push    esi
+        mov     esi, eax
+        call    dll_find                ; EAX -> dmod библиотеки
+        pop     esi
+        jc      .desc_next
+..@dll_register.dep:
+        mov     eax, [eax + dmod.slot]
+        bts     [edi + pmod.deps], eax
+        jc      .desc_next              ; уже учтена (дважды в импорте)
+        imul    eax, eax, pmod_size
+        inc     dword [ebp + proc.mods + eax + pmod.refs]
+.desc_next:
+        add     ecx, IMP_SIZE
+        jmp     .desc
+.module_next:
+        inc     edx
+        jmp     .module
+.done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  dll_release — отпустить ссылку на модуль процесса (шаг 32)
+;  Вход: EBP -> proc, ECX = номер в proc.mods
+;  PMOD_STATIC — ничего. Иначе refs - 1; стало 0 — страницы снять, место
+;  освободить и отпустить каждый модуль из deps (рекурсия: глубина не
+;  больше PMOD_MAX).
+; ----------------------------------------------------------------------------
+dll_release:
+        pushad
+        imul    esi, ecx, pmod_size
+        lea     esi, [ebp + proc.mods + esi]
+        cmp     dword [esi + pmod.base], 0
+        je      .done
+        test    dword [esi + pmod.flags], PMOD_STATIC
+        jnz     .done
+        cmp     dword [esi + pmod.refs], 0
+        je      .unload
+        dec     dword [esi + pmod.refs]
+        jnz     .done
+.unload:
+..@dll_release.unload:
+        mov     eax, [esi + pmod.base]
+        mov     ecx, [esi + pmod.size]
+        add     ecx, eax
+        call    sbrk_unmap              ; страницы — назад
+        inc     dword [dll_unloads]
+        mov     edx, [esi + pmod.deps]
+        mov     dword [esi + pmod.base], 0
+        mov     dword [esi + pmod.deps], 0
+        xor     ecx, ecx
+.dep:
+        btr     edx, ecx
+        jnc     .dep_next
+        call    dll_release
+.dep_next:
+        inc     ecx
+        cmp     ecx, PMOD_MAX
+        jb      .dep
+.done:
+        popad
         ret
 
 ; dll_place: EBP -> proc, ESI -> dmod -> EAX = база: ImageBase, если он в
@@ -962,21 +1263,34 @@ dll_bind:
 ; списка импорта -> EAX = адрес функции в процессе; CF = 1 — нет (на
 ; консоль — что не нашлось)
 dll_export:
-        push    ebx
-        push    ecx
-        push    edx
         push    edi
-        push    ebp
-        mov     ebp, esi                ; EBP -> импортёр
         mov     edi, eax                ; EDI = элемент
         test    edi, edi
-        js      .by_ordinal
-        mov     eax, edi
+        js      .by_ordinal             ; старший бит — номер
         add     eax, 2                  ; имя — за подсказкой
         call    dmod_str
         jc      .bad
         mov     edi, eax                ; EDI -> имя функции
 .by_ordinal:
+        call    dll_export_sym
+        pop     edi
+        ret
+.bad:
+        mov     dword [pe_check_reason], str_dll_bad_import
+        pop     edi
+        stc
+        ret
+
+; dll_export_sym: [dll_lib] -> dmod библиотеки, EDI -> имя функции или
+; 80000000h | номер -> EAX = адрес в процессе; CF = 1 — нет (не тихо —
+; сообщение на консоль). Регистры, кроме EAX, сохраняются
+dll_export_sym:
+        push    ebx
+        push    ecx
+        push    edx
+        push    edi
+        push    ebp
+        mov     ebp, esi                ; EBP — сохранить ESI
         mov     esi, [dll_lib]
         mov     edx, PE_DIR_EXPORT
         call    dmod_dir                ; EAX = RVA, ECX = размер
@@ -1050,6 +1364,8 @@ dll_export:
         jmp     .fail
 .missing:
         mov     esi, [dll_lib]
+        cmp     byte [dll_quiet], 0
+        jne     .missing_r
         test    edi, edi
         js      .missing_ord
         KPRINTF `[spawn] %s: no function %s\n`, esi, edi
@@ -1073,8 +1389,343 @@ dll_export:
         pop     ebx
         ret
 
+; ============================================================================
+;  Загрузка во время работы (шаг 32): SYS_DLL_OPEN, SYS_DLL_SYM,
+;  SYS_DLL_CLOSE. Процесс — текущий: его память ядру видна прямо, а
+;  таблицы экспорта загруженных модулей читаются из их образов в процессе
+;  (dmod.mapped).
+; ============================================================================
+
+; dmod_mapped: ESI -> dmod, EAX = база, ECX = SizeOfImage, EBP -> proc
+; (текущий). Описать модуль, уже отображённый в процессе. CF = 1 — не
+; все его страницы на месте (тогда его таблицы читать нельзя)
+dmod_mapped:
+        pushad
+        mov     [esi + dmod.buf], eax
+        mov     [esi + dmod.base], eax
+        mov     [esi + dmod.size], ecx
+        mov     dword [esi + dmod.mapped], 1
+        mov     dword [esi + dmod.owned], 0
+        mov     edi, eax
+        add     ecx, eax                ; конец
+        mov     ebx, [ebp + proc.page_dir]
+.page:
+        cmp     edi, ecx
+        jae     .ok
+        push    ecx
+        mov     eax, edi
+        call    vmm_translate
+        pop     ecx
+        jc      .fail
+        add     edi, PAGE_SIZE
+        jmp     .page
+.ok:
+        mov     eax, esi
+        call    dmod_parse              ; заголовки — первая страница образа
+        popad
+        clc
+        ret
+.fail:
+        popad
+        stc
+        ret
+
+; ----------------------------------------------------------------------------
+;  dll_ctx_runtime — контекст для SYS_DLL_OPEN
+;  Вход: EBP -> proc (текущий), EDX = каталог-основа (0 — корень)
+;  Выход: CF = 0 — EAX -> dctx; CF = 1 — EAX = E_NOMEM / E_NOEXEC
+;  Модуль 0 — заглушка программы (mapped: её импорт уже связан), за ним —
+;  все DLL из proc.mods (mapped, со своими номерами). Новые DLL dll_load
+;  добавит за ними.
+; ----------------------------------------------------------------------------
+dll_ctx_runtime:
+        push    ebx
+        push    ecx
+        push    esi
+        push    edi
+        mov     ecx, dctx_size
+        call    kzalloc
+        jc      .nomem
+        mov     ebx, eax
+        mov     [ebx + dctx.dirbase], edx
+        mov     dword [ebx + dctx.count], 1
+        mov     dword [ebx + dctx.mods + dmod.mapped], 1
+        xor     edi, edi                ; номер в proc.mods
+.mod:
+        imul    esi, edi, pmod_size
+        lea     esi, [ebp + proc.mods + esi]
+        cmp     dword [esi + pmod.base], 0
+        je      .next
+        mov     eax, [ebx + dctx.count]
+        imul    eax, eax, dmod_size
+        lea     eax, [ebx + dctx.mods + eax]
+        push    edi
+        push    esi
+        xchg    esi, eax                ; ESI -> dmod, EAX -> pmod
+        mov     edi, esi
+        push    esi
+        mov     esi, eax
+        mov     ecx, DLL_NAME_MAX
+        rep     movsb                   ; имя
+        pop     esi
+        mov     ecx, [eax + pmod.size]
+        mov     eax, [eax + pmod.base]
+        call    dmod_mapped
+        pop     esi
+        pop     edi
+        jc      .bad
+        mov     eax, [ebx + dctx.count]
+        imul    eax, eax, dmod_size
+        mov     [ebx + dctx.mods + eax + dmod.slot], edi
+        inc     dword [ebx + dctx.count]
+.next:
+        inc     edi
+        cmp     edi, PMOD_MAX
+        jb      .mod
+        mov     eax, ebx
+        clc
+        jmp     .done
+.bad:
+        mov     eax, ebx
+        call    kfree
+        mov     eax, E_NOEXEC
+        stc
+        jmp     .done
+.nomem:
+        mov     eax, E_NOMEM
+.done:
+        pop     edi
+        pop     esi
+        pop     ecx
+        pop     ebx
+        ret
+
+; pmod_by_name: EBP -> proc, ESI -> имя -> CF = 0 — ECX = номер; CF = 1 — нет
+pmod_by_name:
+        push    edi
+        xor     ecx, ecx
+.next:
+        imul    edi, ecx, pmod_size
+        lea     edi, [ebp + proc.mods + edi]
+        cmp     dword [edi + pmod.base], 0
+        je      .skip
+        call    dll_strcase             ; pmod.name — первое поле
+        je      .found
+.skip:
+        inc     ecx
+        cmp     ecx, PMOD_MAX
+        jb      .next
+        pop     edi
+        stc
+        ret
+.found:
+        pop     edi
+        clc
+        ret
+
+; pmod_by_base: EBP -> proc, EBX = база -> CF = 0 — ECX = номер, ESI -> pmod
+pmod_by_base:
+        xor     ecx, ecx
+        test    ebx, ebx
+        jz      .none
+.next:
+        imul    esi, ecx, pmod_size
+        lea     esi, [ebp + proc.mods + esi]
+        cmp     [esi + pmod.base], ebx
+        je      .found
+        inc     ecx
+        cmp     ecx, PMOD_MAX
+        jb      .next
+.none:
+        stc
+        ret
+.found:
+        clc
+        ret
+
+; dll_reason_code: pe_check_reason -> EAX = код ошибки для программы
+dll_reason_code:
+        mov     eax, [pe_check_reason]
+        cmp     eax, str_dll_missing
+        je      .missing
+        cmp     eax, str_dll_no_func
+        je      .nosym
+        cmp     eax, str_dll_too_many
+        je      .nomem
+        mov     eax, E_NOEXEC
+        ret
+.missing:
+        mov     eax, FS_E_NOTFOUND
+        ret
+.nosym:
+        mov     eax, E_NOSYM
+        ret
+.nomem:
+        mov     eax, E_NOMEM
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_DLL_OPEN: EBX -> имя DLL («LIBC.DLL») или путь («/SRC/mylib.dll»,
+;  «sub/x.dll» — от текущего каталога)
+;  Выход: база DLL в процессе (она же — описатель); ошибки: FS_E_NOTFOUND
+;  (нет файла), E_NOEXEC (не DLL, испорчена), E_NOSYM (в её импорте —
+;  функция, которой нет), E_NOMEM (нет памяти, мест или адресов)
+;  Уже загруженная (по имени без каталога, без учёта регистра) — та же
+;  база, ссылок + 1. Новая ищется так: путь — только по нему; имя —
+;  корень, затем текущий каталог. Нужные ей DLL — как при запуске: корень,
+;  каталог этой DLL (если дан путь), текущий каталог; уже загруженные
+;  берутся как есть.
+; ----------------------------------------------------------------------------
+DOP_PATH        equ 0
+DOP_BASE        equ SYS_PATH_MAX        ; каталог-основа (FILE_ID, 0 — корень)
+DOP_CTX         equ DOP_BASE + 4
+DOP_SIZE        equ DOP_CTX + 4
+
+sys_dll_open:
+        sub     esp, DOP_SIZE
+        mov     dword [esp + DOP_BASE], 0
+        mov     dword [esp + DOP_CTX], 0
+        mov     esi, ebx
+        mov     edi, esp
+        call    user_strcpy             ; путь -> ядро
+        jc      .out
+        mov     ebp, [cur_proc]
+        mov     esi, esp
+        call    dll_basename            ; EDI -> имя
+        mov     esi, edi
+..@sys_dll_open.loaded:
+        call    pmod_by_name            ; уже загружена?
+        jc      .new
+        imul    esi, ecx, pmod_size
+        lea     esi, [ebp + proc.mods + esi]
+        inc     dword [esi + pmod.refs] ; (у PMOD_STATIC refs не важны)
+        mov     eax, [esi + pmod.base]
+        clc
+        jmp     .out
+.new:
+        call    fs_lock_acquire
+        mov     esi, esp
+        call    cwd_base_open           ; EAX = основа (0 — корень)
+        call    fs_lock_release
+        jc      .out
+        mov     [esp + DOP_BASE], eax
+        mov     edx, eax
+        call    dll_ctx_runtime         ; EAX -> dctx
+        jc      .close
+        mov     [esp + DOP_CTX], eax
+        mov     ebx, eax
+        mov     esi, esp
+..@sys_dll_open.dir:
+        call    dll_open_exedir         ; путь — нужные ей DLL ищутся и рядом
+        mov     byte [dll_quiet], 1     ; ошибку узнает программа
+        mov     edx, [ebx + dctx.count] ; номер будущей DLL
+        call    dll_load
+        jc      .reason
+        call    dll_collect             ; и всё, что ей нужно (может спать)
+        jc      .reason
+..@sys_dll_open.map:
+        call    dll_map_all             ; не спит
+        jc      .reason
+        imul    esi, edx, dmod_size
+        lea     esi, [ebx + dctx.mods + esi]
+        imul    ecx, [esi + dmod.slot], pmod_size
+        inc     dword [ebp + proc.mods + ecx + pmod.refs] ; ссылка программы
+        mov     eax, [esi + dmod.base]
+        clc
+        jmp     .close
+.reason:
+        call    dll_reason_code
+        stc
+.close:
+        mov     byte [dll_quiet], 0
+        pushfd
+        push    eax
+        mov     eax, [esp + 8 + DOP_CTX]
+        call    dll_ctx_free            ; и образы файлов
+        mov     eax, [esp + 8 + DOP_BASE]
+        test    eax, eax
+        jz      .no_base
+        call    fs_lock_acquire
+        call    fs_close
+        call    fs_lock_release
+.no_base:
+        pop     eax
+        popfd
+.out:
+        lea     esp, [esp + DOP_SIZE]
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_DLL_SYM: EBX = база DLL (от SYS_DLL_OPEN или любой DLL процесса),
+;  ECX -> имя функции или номер (< 10000h)
+;  Выход: адрес; ошибки: E_INVAL (нет такой DLL), E_NOSYM (нет функции)
+; ----------------------------------------------------------------------------
+sys_dll_sym:
+        sub     esp, SYS_PATH_MAX
+        mov     ebp, [cur_proc]
+        mov     edx, ecx                ; EDX -> имя или номер
+        call    pmod_by_base            ; ESI -> pmod
+        jc      .inval
+        cmp     edx, 0x10000
+        jae     .name
+        mov     edi, edx
+        or      edi, 0x80000000         ; номер — как в таблице импорта
+        jmp     .find
+.name:
+        push    esi
+        mov     esi, edx
+        lea     edi, [esp + 4]
+        call    user_strcpy             ; имя -> ядро
+        pop     esi
+        jc      .out
+        mov     edi, esp
+.find:
+        mov     eax, [esi + pmod.base]
+        mov     ecx, [esi + pmod.size]
+        mov     esi, dll_tmp
+        call    dmod_mapped
+        jc      .noexec
+        mov     [dll_lib], esi
+        mov     byte [dll_quiet], 1
+..@sys_dll_sym.lookup:
+        call    dll_export_sym          ; EAX = адрес
+        mov     byte [dll_quiet], 0
+        jnc     .out
+        call    dll_reason_code
+        stc
+        jmp     .out
+.noexec:
+        mov     eax, E_NOEXEC
+        stc
+        jmp     .out
+.inval:
+        mov     eax, E_INVAL
+        stc
+.out:
+        lea     esp, [esp + SYS_PATH_MAX]
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_DLL_CLOSE: EBX = база DLL. Выход: 0; E_INVAL — нет такой DLL
+;  Ссылок - 1; не осталось — DLL выгружается (и то, что держала только
+;  она). DLL, загруженные при запуске программы, остаются всегда.
+; ----------------------------------------------------------------------------
+sys_dll_close:
+        mov     ebp, [cur_proc]
+        call    pmod_by_base            ; ECX = номер
+        jc      .inval
+..@sys_dll_close.release:
+        call    dll_release
+        xor     eax, eax                ; CF = 0
+        ret
+.inval:
+        mov     eax, E_INVAL
+        stc
+        ret
+
         section .rodata
 str_dll_bad_import db 'bad import table', 0
+str_dll_bad_name   db 'bad DLL name', 0
 str_dll_missing    db 'DLL not found', 0
 str_dll_bad        db 'bad DLL', 0
 str_dll_too_many   db 'too many DLLs', 0
@@ -1095,5 +1746,9 @@ dll_rel_left    resd 1
 dll_rel_ptr     resd 1
 dll_rel_count   resd 1                  ; счётчики — для самопроверки
 dll_bound       resd 1
+dll_unloads     resd 1                  ; сколько DLL выгружено (шаг 32)
+dll_quiet       resb 1                  ; 1 — без сообщений на консоль
+        alignb  4
+dll_tmp         resb dmod_size          ; модуль для SYS_DLL_SYM
 
         section .text

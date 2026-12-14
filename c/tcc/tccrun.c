@@ -236,7 +236,9 @@ LIBTCCAPI int tcc_run(TCCState *s1, int argc, char **argv)
     s1->run_main = "_runmain", top_sym = "main";
     if (s1->elf_entryname)
         s1->run_main = top_sym = s1->elf_entryname;
+#ifndef TCC_TARGET_ASMOS
     tcc_add_support(s1, "runmain.o");
+#endif /* AsmOS (шаг 32): _runmain — в libcrt.a (pe_add_runtime) */
 
     if (tcc_relocate(s1) < 0)
         return -1;

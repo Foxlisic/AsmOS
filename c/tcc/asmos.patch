@@ -36,12 +36,17 @@
 === tccpe.c
 --- upstream/tccpe.c
 +++ tcc/tccpe.c
-@@ -979,9 +979,13 @@
+@@ -979,9 +979,18 @@
  #ifdef TCC_IS_NATIVE
                  if (pe->type == PE_RUN) {
                      if (dllref) {
 +#ifdef TCC_TARGET_ASMOS
-+                        v = 0;  /* AsmOS: в -run DLL не загружаются */
++                        /* AsmOS (шаг 32): DLL — через SYS_DLL_OPEN/SYM;
++                           LIBC.DLL уже в процессе TCC — та же самая */
++                        if (!dllref->handle)
++                            dllref->handle = dlopen(dllref->name, RTLD_NOW);
++                        v = dllref->handle ? (ADDR3264)dlsym(dllref->handle,
++                                ordinal ? (char*)0 + ordinal : name) : 0;
 +#else
                          if ( !dllref->handle )
                              dllref->handle = LoadLibraryA(dllref->name);
@@ -50,14 +55,14 @@
                      }
                      if (!v)
                          tcc_error_noabort("could not resolve symbol '%s'", name);
-@@ -2092,6 +2096,20 @@
+@@ -2092,6 +2101,20 @@
      const char *start_symbol;
      int pe_type;
  
 +#ifdef TCC_TARGET_ASMOS
-+    /* AsmOS: программа — _start из crt0.o (внутри libc.a); -run —
-+       _runmain (runmain.o, шаг 31); DLL — _dllstart из libc (ядро её не
-+       вызывает). WinMain нет; выбор ниже пропускается целиком */
++    /* AsmOS: программа — _start из crt0.o; -run — _runmain (шаг 31);
++       DLL — _dllstart (ядро её не вызывает). Все три — в libcrt.a (шаг
++       32). WinMain нет; выбор ниже пропускается целиком */
 +    if (TCC_OUTPUT_DLL == s1->output_type) {
 +        pe_type = PE_DLL;
 +        start_symbol = "__dllstart";
@@ -71,12 +76,13 @@
      if (TCC_OUTPUT_DLL == s1->output_type) {
          pe_type = PE_DLL;
          start_symbol = PE_STDSYM("__dllstart","@12");
-@@ -2152,11 +2170,17 @@
+@@ -2152,11 +2175,18 @@
  
      if (0 == s1->nostdlib) {
          static const char * const libs[] = {
 +#ifdef TCC_TARGET_ASMOS
-+            "c", NULL                   /* AsmOS: своя libc.a, без DLL */
++            "crt", "c", NULL            /* AsmOS (шаг 32): libcrt.a — в
++                                           программу, libc.def — LIBC.DLL */
 +#else
              "msvcrt", "kernel32", "", "user32", "gdi32", NULL
 +#endif
@@ -89,7 +95,7 @@
          s1->static_link = 0; /* no static crt for tcc */
          for (pp = libs; 0 != (p = *pp); ++pp) {
              if (*p)
-@@ -2164,6 +2188,11 @@
+@@ -2164,6 +2194,11 @@
              else if (PE_DLL != pe_type && PE_GUI != pe_type)
                  break;
          }
@@ -101,7 +107,7 @@
      }
  
      /* need this for 'tccelf.c:relocate_sections()' */
-@@ -2243,6 +2272,16 @@
+@@ -2243,6 +2278,16 @@
  
      if (s1->has_text_addr)
          pe->imagebase = s1->text_addr;
@@ -133,3 +139,16 @@
      "_WIN32\0"
  # if PTR_SIZE == 8
      "_WIN64\0"
+=== tccrun.c
+--- upstream/tccrun.c
++++ tcc/tccrun.c
+@@ -236,7 +236,9 @@
+     s1->run_main = "_runmain", top_sym = "main";
+     if (s1->elf_entryname)
+         s1->run_main = top_sym = s1->elf_entryname;
++#ifndef TCC_TARGET_ASMOS
+     tcc_add_support(s1, "runmain.o");
++#endif /* AsmOS (шаг 32): _runmain — в libcrt.a (pe_add_runtime) */
+ 
+     if (tcc_relocate(s1) < 0)
+         return -1;

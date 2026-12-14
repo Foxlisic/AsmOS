@@ -57,6 +57,23 @@ FD_FREE             equ 0
 FD_KEYBOARD         equ 0xFFFFFFFE
 FD_CONSOLE          equ 0xFFFFFFFF
 
+; Модули DLL процесса (шаг 32): загруженные при запуске (PMOD_STATIC —
+; остаются до конца) и через SYS_DLL_OPEN (счётчик ссылок; при нуле
+; страницы снимаются). deps — биты номеров модулей, из которых этот
+; импортирует: каждый такой держит на нём одну ссылку.
+DLL_NAME_MAX    equ 32                  ; имя DLL с нулём
+PMOD_MAX        equ 16                  ; DLL в процессе
+PMOD_STATIC     equ 1
+
+struc pmod
+.name           resb DLL_NAME_MAX
+.base           resd 1                  ; 0 — место свободно
+.size           resd 1                  ; SizeOfImage
+.refs           resd 1                  ; SYS_DLL_OPEN + модули, что из неё импортируют
+.deps           resd 1                  ; из каких модулей импортирует (биты)
+.flags          resd 1                  ; PMOD_STATIC
+endstruc
+
 struc proc
 .pid            resd 1
 .state          resd 1
@@ -84,6 +101,7 @@ struc proc
 .fpu            resb FPU_STATE_SIZE     ; его состояние FPU, пока он не владелец
 .fds            resd PROC_FDS
 .name           resb PROC_NAME_LEN
+.mods           resb pmod_size * PMOD_MAX ; DLL процесса (шаг 32)
 endstruc
 
         section .text

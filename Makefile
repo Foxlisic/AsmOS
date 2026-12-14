@@ -1,8 +1,9 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 31: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 32: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
-#          + программы на Си (c/progs/*.c, gcc + ld, libc из c/lib) — в /BIN
+#          + программы на Си (c/progs/*.c, gcc + ld) — в /BIN; их libc (c/lib) —
+#            общая /LIBC.DLL в корне диска (шаг 32)
 #          + компилятор TCC (c/tcc) — /BIN/TCC.EXE, его заголовки и библиотеки
 #            — в /TCC, примеры исходников — в /SRC
 #          + библиотека USER (ulib/user.asm) — /USER.DLL в корне диска,
@@ -201,18 +202,28 @@ CC        := gcc
 C_INC     := $(wildcard c/include/*.h)
 CFLAGS_C  := -m32 -march=i386 -mtune=i386 -D__ASMOS__ -ffreestanding -nostdinc -isystem c/include \
              -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables \
-             -fno-unwind-tables -O2 -std=gnu11 -Wall -Wextra
+             -fno-unwind-tables -fno-ident -O2 -std=gnu11 -Wall -Wextra \
+             -mlong-double-64 -freg-struct-return
+# Последняя строка (шаг 32) — соглашения TCC для PE: long double = double,
+# малые структуры возвращаются в регистрах. Тогда одна LIBC.DLL годится и
+# программам от gcc, и программам от TCC.
 # libc: без подстановки встроенных функций — иначе gcc превратит цикл
 # внутри memset в вызов memset (бесконечная рекурсия)
 CFLAGS_LIBC := $(CFLAGS_C) -fno-builtin -fno-tree-loop-distribute-patterns
 LDFLAGS_C := -m i386pe -T c/asmos.ld --image-base 0x40000000 --subsystem native \
-             --section-alignment 4096 --file-alignment 512 -s --disable-reloc-section -nostdlib
+             --section-alignment 4096 --file-alignment 512 -s --disable-reloc-section -nostdlib \
+             --no-leading-underscore
 LIBC_C    := $(wildcard c/lib/*.c)
 LIBC_ASM  := $(filter-out c/lib/crt0.asm,$(wildcard c/lib/*.asm))
 LIBC_OBJ  := $(patsubst c/lib/%.c,$(BUILD)/c/lib/%.o,$(LIBC_C)) \
              $(patsubst c/lib/%.asm,$(BUILD)/c/lib/%.o,$(LIBC_ASM))
-LIBC      := $(BUILD)/c/libc.a
 CRT0      := $(BUILD)/c/lib/crt0.o
+# libc — общая DLL в корне диска (шаг 32): /LIBC.DLL, база 0xB0000000.
+# Программы от gcc компонуются с библиотекой импорта (libc.dll.a), от TCC —
+# с /TCC/LIB/libc.def. В программе остаётся только crt0.
+LIBC_DLL  := $(BUILD)/c/LIBC.DLL
+LIBC_IMP  := $(BUILD)/c/libc.dll.a
+LIBC_BASE := 0xB0000000
 C_SRC     := $(wildcard c/progs/*.c)
 C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC)) $(BUILD)/c/tcc.exe
 # Команды 486 и новее (и FPU P6): их не должно быть в программах
@@ -230,9 +241,16 @@ $(BUILD)/c/lib/%.o: c/lib/%.c $(C_INC) | $(BUILD)/c/lib
 $(BUILD)/c/lib/%.o: c/lib/%.asm | $(BUILD)/c/lib
 	$(NASM) -f elf32 -w+all $< -o $@
 
-$(LIBC): $(LIBC_OBJ)
-	rm -f $@
-	ar rcs $@ $^
+# Экспортируется всё глобальное (--export-all-symbols); имена — как в Си,
+# без «_» (--no-leading-underscore): так их ждёт и TCC. Точка входа —
+# _dllstart (ядро её не вызывает). Релокации (.reloc) ld делает сам.
+$(LIBC_DLL) $(LIBC_IMP) &: $(LIBC_OBJ) c/asmos_dll.ld
+	ld -m i386pe --dll -T c/asmos_dll.ld --no-leading-underscore --export-all-symbols -e _dllstart \
+	   --image-base $(LIBC_BASE) --subsystem native --section-alignment 4096 \
+	   --file-alignment 512 -s -nostdlib --out-implib $(LIBC_IMP) -o $(LIBC_DLL) $(LIBC_OBJ)
+	@if objdump -d $(LIBC_DLL) | grep -E -w -q $(NOT386); then \
+	    objdump -d $(LIBC_DLL) | grep -E -w $(NOT386) | head; \
+	    echo "$(LIBC_DLL): команды новее 386"; rm -f $(LIBC_DLL); exit 1; fi
 
 $(BUILD)/c/progs/%.o: c/progs/%.c $(C_INC) | $(BUILD)/c/progs
 	$(CC) $(CFLAGS_C) -c $< -o $@
@@ -246,19 +264,16 @@ $(BUILD)/c/progs/tcc.o: $(TCC_SRC) $(C_INC) | $(BUILD)/c/progs
 # --- /TCC на диске (шаг 30) --------------------------------------------------
 # TCC внутри AsmOS ищет заголовки в /TCC/INCLUDE, библиотеки — в /TCC/LIB.
 # Библиотеки для него собирает тот же TCC, только для хоста (tcc-host):
-# у TCC свои соглашения (long double = double, малые структуры — в
-# регистрах), и libc для его программ должна быть собрана им самим.
-#   libc.a    — c/lib/*.c (кроме divdi3.c: деление даёт libtcc1) и
-#               crt0.o, setjmp.o (NASM, ELF);
+#   libcrt.a  — то, что входит в каждую программу (шаг 32): crt0.o (NASM,
+#               ELF), dllstart.o (точка входа DLL), runmain.o (tcc -run);
+#   libc.def  — экспорт /LIBC.DLL (tcc -impdef): сама libc — в DLL;
 #   libtcc1.a — помощники TCC: 64-битная арифметика, преобразования
 #               чисел, __chkstk (кадр больше 4 КиБ), alloca.
 # Всё это сначала складывается в $(TCCROOT) — точная копия /TCC.
 TCC_HOST  := $(BUILD)/tcc-host/tcc
 TCCROOT   := $(BUILD)/tccroot
 TCC_HINC  := tccdefs.h float.h stdalign.h stdnoreturn.h varargs.h
-TCC_LIBC_SRC := $(filter-out c/lib/divdi3.c,$(LIBC_C))
-TCC_LIBC_OBJ := $(patsubst c/lib/%.c,$(BUILD)/tccobj/%.o,$(TCC_LIBC_SRC)) \
-                $(BUILD)/tccobj/crt0.o $(BUILD)/tccobj/setjmp.o
+TCC_CRT_OBJ := $(BUILD)/tccobj/crt0.o $(BUILD)/tccobj/dllstart.o $(BUILD)/tccobj/runmain.o
 TCC_RT_OBJ   := $(BUILD)/tccobj/libtcc1.o $(BUILD)/tccobj/chkstk.o $(BUILD)/tccobj/alloca.o
 TCCROOT_STAMP := $(BUILD)/tccroot.stamp
 SAMPLES   := $(wildcard c/samples/*.c)
@@ -288,27 +303,27 @@ $(TCCROOT)/include/.stamp: $(C_INC) $(wildcard c/include/sys/*.h) $(addprefix c/
 	cp $(addprefix c/tcc/include/,$(TCC_HINC)) $(TCCROOT)/include/
 	touch $@
 
-$(TCCROOT)/lib/libc.a: $(TCC_LIBC_OBJ)
+$(TCCROOT)/lib/libcrt.a: $(TCC_CRT_OBJ)
 	rm -f $@
 	$(TCC_HOST) -ar rcs $@ $^
+
+$(TCCROOT)/lib/libc.def: $(LIBC_DLL) $(TCC_HOST) $(TCCROOT)/include/.stamp
+	$(TCC_HOST) -impdef $(LIBC_DLL) -o $@
 
 $(TCCROOT)/lib/libtcc1.a: $(TCC_RT_OBJ)
 	rm -f $@
 	$(TCC_HOST) -ar rcs $@ $^
 
-# runmain.o — для tcc -run (шаг 31): свой, c/tcc/lib/runmain.c
-$(TCCROOT)/lib/runmain.o: $(BUILD)/tccobj/runmain.o
-	cp $< $@
+TCC_LIBS := $(addprefix $(TCCROOT)/lib/,libcrt.a libc.def libtcc1.a)
 
-$(TCCROOT_STAMP): $(TCCROOT)/include/.stamp $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a $(TCCROOT)/lib/runmain.o
+$(TCCROOT_STAMP): $(TCCROOT)/include/.stamp $(TCC_LIBS)
 	touch $@
 
-# Два прохода ld: сначала в формате ELF (-r) — crt0, программа и нужные
-# модули libc.a в один объект (архив ELF ld понимает только в режиме ELF),
-# затем этот объект — в PE
-$(BUILD)/c/%.exe: $(BUILD)/c/progs/%.o $(CRT0) $(LIBC) c/asmos.ld
-	ld -m elf_i386 -r -o $(BUILD)/c/progs/$*.all.o $(CRT0) $< $(LIBC)
-	ld $(LDFLAGS_C) -o $@ $(BUILD)/c/progs/$*.all.o
+# Два прохода ld: сначала в формате ELF (-r) — crt0 и программа в один
+# объект, затем он — в PE вместе с импортом из LIBC.DLL (шаг 32)
+$(BUILD)/c/%.exe: $(BUILD)/c/progs/%.o $(CRT0) $(LIBC_IMP) c/asmos.ld
+	ld -m elf_i386 -r -o $(BUILD)/c/progs/$*.all.o $(CRT0) $<
+	ld $(LDFLAGS_C) -o $@ $(BUILD)/c/progs/$*.all.o $(LIBC_IMP)
 	@if objdump -d $@ | grep -E -w -q $(NOT386); then \
 	    objdump -d $@ | grep -E -w $(NOT386) | head; \
 	    echo "$@: команды новее 386"; rm -f $@; exit 1; fi
@@ -354,10 +369,11 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 #   -o  перезаписывать существующий файл без вопросов
 #   mmd -D s  каталог уже есть — пропустить (без -D mmd спрашивает, что
 #             делать, и ждёт ответа с клавиатуры: make «зависает»)
-$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) | $(DISK_IMG)
+$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(LIBC_DLL) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) | $(DISK_IMG)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	mcopy -o -i $(FATVOL) $(ULIB_DLL) ::USER.DLL
+	mcopy -o -i $(FATVOL) $(LIBC_DLL) ::LIBC.DLL
 	mmd -D s -i $(FATVOL) ::BIN 2>/dev/null || true
 	for f in $(USER_BIN) $(C_BIN); do \
 	    mcopy -o -i $(FATVOL) $$f ::BIN/$$(basename $$f | tr a-z A-Z); \
@@ -365,7 +381,7 @@ $(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(C_BIN) $(
 	mmd -D s -i $(FATVOL) ::TCC ::TCC/INCLUDE ::TCC/INCLUDE/SYS ::TCC/LIB ::SRC 2>/dev/null || true
 	mcopy -o -i $(FATVOL) $(TCCROOT)/include/*.h ::TCC/INCLUDE/
 	mcopy -o -i $(FATVOL) $(TCCROOT)/include/sys/*.h ::TCC/INCLUDE/SYS/
-	mcopy -o -i $(FATVOL) $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a $(TCCROOT)/lib/runmain.o ::TCC/LIB/
+	mcopy -o -i $(FATVOL) $(TCC_LIBS) ::TCC/LIB/
 	mcopy -o -i $(FATVOL) $(SAMPLES) c/progs/*.c ::SRC/
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"

@@ -33,7 +33,10 @@ static FILE files[FOPEN_MAX] = {
     { STDOUT, F_WRITE | F_LINE, stdout_buf, BUFSIZ, 0, 0, 0, -1 },
     { STDERR, F_WRITE | F_NBF,  0,          0,      0, 0, 0, -1 },
 };
-FILE *stdin = &files[0], *stdout = &files[1], *stderr = &files[2];
+FILE *__stdfile(int n)                  /* stdin, stdout, stderr (шаг 32) */
+{
+    return &files[n];
+}
 
 static int set_errno(int r)
 {

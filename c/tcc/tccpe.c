@@ -980,7 +980,12 @@ static void pe_build_imports(struct pe_info *pe)
                 if (pe->type == PE_RUN) {
                     if (dllref) {
 #ifdef TCC_TARGET_ASMOS
-                        v = 0;  /* AsmOS: в -run DLL не загружаются */
+                        /* AsmOS (шаг 32): DLL — через SYS_DLL_OPEN/SYM;
+                           LIBC.DLL уже в процессе TCC — та же самая */
+                        if (!dllref->handle)
+                            dllref->handle = dlopen(dllref->name, RTLD_NOW);
+                        v = dllref->handle ? (ADDR3264)dlsym(dllref->handle,
+                                ordinal ? (char*)0 + ordinal : name) : 0;
 #else
                         if ( !dllref->handle )
                             dllref->handle = LoadLibraryA(dllref->name);
@@ -2097,9 +2102,9 @@ static void pe_add_runtime(TCCState *s1, struct pe_info *pe)
     int pe_type;
 
 #ifdef TCC_TARGET_ASMOS
-    /* AsmOS: программа — _start из crt0.o (внутри libc.a); -run —
-       _runmain (runmain.o, шаг 31); DLL — _dllstart из libc (ядро её не
-       вызывает). WinMain нет; выбор ниже пропускается целиком */
+    /* AsmOS: программа — _start из crt0.o; -run — _runmain (шаг 31);
+       DLL — _dllstart (ядро её не вызывает). Все три — в libcrt.a (шаг
+       32). WinMain нет; выбор ниже пропускается целиком */
     if (TCC_OUTPUT_DLL == s1->output_type) {
         pe_type = PE_DLL;
         start_symbol = "__dllstart";
@@ -2171,7 +2176,8 @@ static void pe_add_runtime(TCCState *s1, struct pe_info *pe)
     if (0 == s1->nostdlib) {
         static const char * const libs[] = {
 #ifdef TCC_TARGET_ASMOS
-            "c", NULL                   /* AsmOS: своя libc.a, без DLL */
+            "crt", "c", NULL            /* AsmOS (шаг 32): libcrt.a — в
+                                           программу, libc.def — LIBC.DLL */
 #else
             "msvcrt", "kernel32", "", "user32", "gdi32", NULL
 #endif

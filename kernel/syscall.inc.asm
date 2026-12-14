@@ -1563,6 +1563,9 @@ sys_table:
         dd      sys_fstat               ; 25 SYS_FSTAT (шаг 28)
         dd      sys_chdir               ; 26 SYS_CHDIR (шаг 31)
         dd      sys_getcwd              ; 27 SYS_GETCWD (шаг 31)
+        dd      sys_dll_open            ; 28 SYS_DLL_OPEN (шаг 32)
+        dd      sys_dll_sym             ; 29 SYS_DLL_SYM (шаг 32)
+        dd      sys_dll_close           ; 30 SYS_DLL_CLOSE (шаг 32)
 %if ($ - sys_table) / 4 != SYS_COUNT
   %error "sys_table does not match SYS_COUNT"
 %endif

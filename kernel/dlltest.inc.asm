@@ -84,6 +84,21 @@ st_dll_round:
         seta    al
         cmp     al, 1
         ST_CHECK "useboth: the second DLL was relocated"
+        ; Шаг 32: загрузка во время работы (dlopen) и DLL в tcc -run
+        ST_RUN_ARGS "tcc", 0, "-shared -o /SRC/chain.dll /SRC/chain.c /SRC/second.def"
+        ST_RUN_ARGS "tcc", 0, "-o /SRC/dyn.exe /SRC/dyn.c"
+        mov     eax, [dll_unloads]
+        mov     [st_dll_unl0], eax
+        ST_RUN_ARGS "/SRC/dyn.exe", 0, "/SRC/"
+        mov     eax, [dll_unloads]
+        sub     eax, [st_dll_unl0]
+        cmp     eax, 200                ; цикл dlopen/dlclose и chain + second
+        setae   al
+        cmp     al, 1
+        ST_CHECK "dyn.exe: DLLs loaded and unloaded at run time"
+        call    st_dll_cwd_src          ; DLL для -run ищется в текущем каталоге
+        ST_RUN_ARGS "tcc", 0, "mylib.def -run usedll.c"
+        call    st_dll_cwd_restore
         ; Нет функции: на месте mylib.dll — DLL без mylib_add
         ST_RUN_ARGS "tcc", 0, "-shared -o /SRC/mylib.dll /SRC/second.c"
         ST_RUN_ARGS "/SRC/usedll.exe", 0xDEADDEAD, ""     ; не запустилась
@@ -99,6 +114,9 @@ st_dll_round:
         ST_FSW_RM "/SRC/useboth.exe"
         ST_FSW_RM "/SRC/mylib.def"
         ST_FSW_RM "/SRC/second.def"
+        ST_FSW_RM "/SRC/chain.dll"
+        ST_FSW_RM "/SRC/chain.def"
+        ST_FSW_RM "/SRC/dyn.exe"
         ; Всё собранное удалено (удаление открытого файла — FS_E_BUSY:
         ; так видна и утечка дескриптора)
         ST_DLL_GONE "/SRC/mylib.def"
@@ -106,9 +124,33 @@ st_dll_round:
         ST_DLL_GONE "/SRC/second.dll"
         ST_DLL_GONE "/SRC/usedll.exe"
         ST_DLL_GONE "/SRC/useboth.exe"
+        ST_DLL_GONE "/SRC/chain.dll"
+        ST_DLL_GONE "/SRC/dyn.exe"
         xor     eax, eax
         cmp     [st_dll_left], eax
         ST_CHECK "DLL round: all built files removed"
+        ret
+
+; st_dll_cwd_src / st_dll_cwd_restore: текущий каталог монитора — «/SRC»
+; (его получают запускаемые программы) и обратно
+st_dll_cwd_src:
+        pushad
+        mov     esi, mon_cwd_path
+        mov     edi, st_dll_saved_cwd
+        mov     ecx, MON_PATH_MAX
+        rep     movsb
+        mov     dword [mon_cwd_path], '/SRC'
+        mov     byte [mon_cwd_path + 4], 0
+        popad
+        ret
+
+st_dll_cwd_restore:
+        pushad
+        mov     esi, st_dll_saved_cwd
+        mov     edi, mon_cwd_path
+        mov     ecx, MON_PATH_MAX
+        rep     movsb
+        popad
         ret
 
         section .rodata
@@ -121,6 +163,7 @@ st_dll_pid      resd 1
 st_dll_free0    resd 1
 st_dll_left     resd 1                  ; не удалённых файлов (все круги)
 st_dll_rel0     resd 1
+st_dll_unl0     resd 1
 st_dll_saved_cwd resb MON_PATH_MAX
 
         section .text

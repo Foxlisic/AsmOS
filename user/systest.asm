@@ -436,6 +436,60 @@ start:
         mov     ebx, hello_bin          ; это файл, а не каталог
         SYSCALL SYS_CHDIR
         CHECK   53, -4                  ; FS_E_NOTDIR
+        ; --- DLL во время работы (шаг 32): своего импорта у systest нет ---
+..@user_systest.dll:
+        mov     ebx, user_dll
+        SYSCALL SYS_DLL_OPEN            ; EAX = база
+        CHECK   54, ULIB_BASE           ; своя база USER.DLL свободна
+        mov     ebx, ULIB_BASE
+        mov     ecx, s_ui_create
+        SYSCALL SYS_DLL_SYM
+        mov     [dll_fn], eax
+        cmp     eax, ULIB_BASE
+        mov     ebx, 55
+        jbe     fail
+        cmp     eax, ULIB_BASE + 0x100000
+        jae     fail
+        mov     ebx, ULIB_BASE
+        mov     ecx, 1                  ; номер 1 — ui_create (ulib/user.def)
+        SYSCALL SYS_DLL_SYM
+        CHECK   56, [dll_fn]
+        mov     ebx, ULIB_BASE
+        mov     ecx, s_nosuch
+        SYSCALL SYS_DLL_SYM
+        CHECK   57, -E_NOSYM
+        mov     ebx, user_dll_lc        ; та же DLL (регистр не важен)
+        SYSCALL SYS_DLL_OPEN
+        CHECK   58, ULIB_BASE
+        cmp     word [ULIB_BASE], 'MZ'  ; заголовки отображены
+        mov     ebx, 59
+        jne     fail
+        mov     ebx, ULIB_BASE
+        SYSCALL SYS_DLL_CLOSE           ; ссылок было 2
+        CHECK   60, 0
+        mov     ebx, ULIB_BASE
+        mov     ecx, s_ui_create
+        SYSCALL SYS_DLL_SYM
+        CHECK   61, [dll_fn]            ; ещё загружена
+        mov     ebx, ULIB_BASE
+        SYSCALL SYS_DLL_CLOSE           ; последняя: выгружена
+        CHECK   62, 0
+        mov     ebx, ULIB_BASE
+        mov     ecx, s_ui_create
+        SYSCALL SYS_DLL_SYM
+        CHECK   63, -E_INVAL            ; такой DLL больше нет
+        mov     ebx, ULIB_BASE
+        SYSCALL SYS_DLL_CLOSE
+        CHECK   64, -E_INVAL
+        mov     ebx, nodll
+        SYSCALL SYS_DLL_OPEN
+        CHECK   65, -FS_E_NOTFOUND
+        mov     ebx, hello_bin          ; программа, а не DLL
+        SYSCALL SYS_DLL_OPEN
+        CHECK   66, -E_NOEXEC
+        mov     ebx, user_dll           ; снова — на прежнее место
+        SYSCALL SYS_DLL_OPEN
+        CHECK   67, ULIB_BASE
         PRINT   `systest: all checks passed\n`
 ..@user_systest.exit:
         EXIT    0
@@ -462,12 +516,18 @@ hello_exe db    `HELLO.EXE`, 0
 hello_bin db    `/BIN/HELLO.EXE`, 0
 sections_exe db `SECTIONS.EXE`, 0
 dotdot  db      `..`, 0
+user_dll db     `USER.DLL`, 0
+user_dll_lc db  `/user.dll`, 0
+nodll   db      `NOSUCH.DLL`, 0
+s_ui_create db  `ui_create`, 0
+s_nosuch db     `no_such_function`, 0
 
         section .bss
 now     resb    datetime_size
 de      resb    dirent_size
 PIPEBUF_SIZE equ 128
 cwdbuf  resb    64
+dll_fn  resd    1
 pipebuf resb    PIPEBUF_SIZE
 st      resb    fstat_size
 longarg resb    SPAWN_ARGS_MAX + 1

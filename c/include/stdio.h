@@ -18,7 +18,11 @@
 typedef struct __file FILE;
 typedef long fpos_t;
 
-extern FILE *stdin, *stdout, *stderr;
+/* Потоки — внутри LIBC.DLL (шаг 32): данные из DLL не импортируются */
+FILE *__stdfile(int n);
+#define stdin  (__stdfile(0))
+#define stdout (__stdfile(1))
+#define stderr (__stdfile(2))
 
 FILE *fopen(const char *path, const char *mode);
 FILE *fdopen(int fd, const char *mode);

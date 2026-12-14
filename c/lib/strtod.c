@@ -9,9 +9,20 @@
 #include <ctype.h>
 #include <errno.h>
 
-static long double pow10l_int(int e)
+/* Внутренние вычисления — в 80 битах FPU (шаг 32): у gcc long double
+ * теперь 64-битный (-mlong-double-64, как у TCC — одно соглашение для
+ * LIBC.DLL), а __float80 остаётся полным. У TCC такого типа нет. */
+#if defined(__GNUC__) && !defined(__TINYC__)
+typedef __float80 xdouble;
+#define XD(x) x##W
+#else
+typedef long double xdouble;
+#define XD(x) x##L
+#endif
+
+static xdouble pow10l_int(int e)
 {
-    long double r = 1.0L, p = 10.0L;
+    xdouble r = XD(1.0), p = XD(10.0);
     int neg = e < 0;
     if (neg) e = -e;
     while (e) {
@@ -19,7 +30,7 @@ static long double pow10l_int(int e)
         p *= p;
         e >>= 1;
     }
-    return neg ? 1.0L / r : r;
+    return neg ? XD(1.0) / r : r;
 }
 
 static int match_ci(const char *s, const char *w)
@@ -30,10 +41,10 @@ static int match_ci(const char *s, const char *w)
     return 1;
 }
 
-long double strtold(const char *s, char **end)
+static xdouble strtox(const char *s, char **end)
 {
     const char *p = s;
-    long double v;
+    xdouble v;
     unsigned long long m = 0;           /* до 19 значащих цифр — точно */
     int neg = 0, digits = 0, exp10 = 0, sig = 0;
     while (isspace((unsigned char)*p))
@@ -43,12 +54,12 @@ long double strtold(const char *s, char **end)
     if (match_ci(p, "inf")) {
         p += match_ci(p, "infinity") ? 8 : 3;
         if (end) *end = (char *)p;
-        v = 1.0L / 0.0L;
+        v = XD(1.0) / XD(0.0);
         return neg ? -v : v;
     }
     if (match_ci(p, "nan")) {
         if (end) *end = (char *)(p + 3);
-        return 0.0L / 0.0L;
+        return XD(0.0) / XD(0.0);
     }
     for (; isdigit((unsigned char)*p); p++, digits++) {
         if (sig < 19) {
@@ -90,9 +101,9 @@ long double strtold(const char *s, char **end)
     /* Цифры — целым числом (одно округление при переводе), потом порядок:
      * отрицательный — делением на точную степень 10, а не умножением на
      * неточную 10^-k (так 0.1 получается ровно как у компилятора) */
-    v = (long double)m;
+    v = (xdouble)m;
     if (m != 0 && exp10) {
-        if (exp10 > 4950) v = 1.0L / 0.0L;
+        if (exp10 > 4950) v = XD(1.0) / XD(0.0);
         else if (exp10 < -4950) v = 0;
         else if (exp10 > 0) v *= pow10l_int(exp10);
         else if (exp10 >= -4900) v /= pow10l_int(-exp10);
@@ -104,9 +115,14 @@ long double strtold(const char *s, char **end)
     return neg ? -v : v;
 }
 
+long double strtold(const char *s, char **end)
+{
+    return strtox(s, end);
+}
+
 double strtod(const char *s, char **end)
 {
-    long double v = strtold(s, end);
+    xdouble v = strtox(s, end);           /* 80 бит: видно выход за double */
     double d = (double)v;
     if ((v != 0 && d == 0) || (d - d != 0 && v - v == 0))
         errno = ERANGE;                 /* ушло в ноль или в бесконечность */

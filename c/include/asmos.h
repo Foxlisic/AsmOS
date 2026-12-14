@@ -35,6 +35,9 @@
 #define SYS_CHDIR       26
 #define SYS_GETCWD      27
 #define CWD_MAX         256
+#define SYS_DLL_OPEN    28      /* шаг 32 */
+#define SYS_DLL_SYM     29
+#define SYS_DLL_CLOSE   30
 
 #define O_READ          0
 #define O_WRITE         1       /* нет файла — создать, есть — обнулить */
@@ -57,6 +60,7 @@
 #define DT_PIPE         4
 
 #define E_BADCALL       100
+#define FS_E_NOTFOUND   3       /* файловая система: нет такого */
 #define E_FAULT         101
 #define E_BADFD         102
 #define E_NOPROC        103
@@ -68,6 +72,7 @@
 #define E_INTR          109
 #define E_NOEXEC        110
 #define E_AGAIN         113
+#define E_NOSYM         114     /* в DLL нет такой функции (шаг 32) */
 
 struct asmos_fstat {
     unsigned int   size;
@@ -116,10 +121,16 @@ static inline int sys_datetime(struct asmos_datetime *d) { return __asmos_call(S
 static inline int sys_fstat(int fd, struct asmos_fstat *st) { return __asmos_call(SYS_FSTAT, fd, (int)st, 0); }
 static inline int sys_chdir(const char *path) { return __asmos_call(SYS_CHDIR, (int)path, 0, 0); }
 static inline int sys_getcwd(char *buf, int size) { return __asmos_call(SYS_GETCWD, (int)buf, size, 0); }
+/* DLL во время работы (шаг 32): база (она же описатель) или -код */
+static inline int sys_dll_open(const char *name) { return __asmos_call(SYS_DLL_OPEN, (int)name, 0, 0); }
+static inline int sys_dll_sym(int base, const char *name) { return __asmos_call(SYS_DLL_SYM, base, (int)name, 0); }
+static inline int sys_dll_close(int base) { return __asmos_call(SYS_DLL_CLOSE, base, 0, 0); }
 static inline __attribute__((noreturn)) void sys_exit(int code) { __asmos_call(SYS_EXIT, code, 0, 0); for (;;) ; }
 
 /* Имя программы и строка аргументов, как их передало ядро (crt0) */
-extern const char *__asmos_name;
-extern const char *__asmos_args;
+const char **__asmos_name_loc(void);       /* в LIBC.DLL (шаг 32) */
+const char **__asmos_args_loc(void);
+#define __asmos_name (*__asmos_name_loc())
+#define __asmos_args (*__asmos_args_loc())
 
 #endif

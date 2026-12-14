@@ -6,7 +6,8 @@
         bits    32
         cpu     386
 
-        global  setjmp, longjmp, _setjmp
+        global  setjmp:function, longjmp:function, _setjmp:function ; функции —
+                                        ; для экспорта из LIBC.DLL (шаг 32)
 
         section .text
 ; int setjmp(jmp_buf env) — 0 сейчас, val — после longjmp

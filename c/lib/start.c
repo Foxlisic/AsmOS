@@ -1,5 +1,6 @@
 /* AsmOS libc — начало и конец программы (шаг 29).
- * crt0 вызывает __libc_start(имя, строка аргументов). Строка делится на
+ * crt0 вызывает __libc_start(имя, строка аргументов, main) — с шага 32
+ * libc в LIBC.DLL, и main ей передаёт crt0 программы. Строка делится на
  * слова по тем же правилам, что arg_next в user/lib.inc.asm:
  *   - слова разделяются пробелами и табуляциями;
  *   - "..." — часть слова с пробелами, сами кавычки в слово не входят;
@@ -9,9 +10,8 @@
 #include <asmos.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-extern char **environ;
-extern int main(int argc, char **argv, char **envp);
 
 /* Следующее слово: *pp — где продолжить; out — куда (может быть NULL —
  * только посчитать длину). Возвращает длину или -1, если слов больше нет. */
@@ -73,7 +73,9 @@ int __split_args(const char *args, char ***argvp)
     return argc;
 }
 
-void __libc_start(const char *name, const char *args)
+/* main — из программы: libc — в DLL (шаг 32), crt0 передаёт его адрес */
+void __libc_start(const char *name, const char *args,
+                  int (*main)(int argc, char **argv, char **envp))
 {
     char **argv;
     int argc;

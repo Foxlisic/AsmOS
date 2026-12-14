@@ -28,5 +28,6 @@ pid_t getpid(void);
 unsigned sleep(unsigned sec);
 int usleep(unsigned usec);
 int execvp(const char *file, char *const argv[]);
-extern char **environ;
+char ***__environ_loc(void);                /* LIBC.DLL (шаг 32) */
+#define environ (*__environ_loc())
 #endif

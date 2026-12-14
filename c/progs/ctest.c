@@ -300,6 +300,23 @@ int main(int argc, char **argv)
         CHECK(122, system("args a \"b c\" d") == 3);
     }
 
+    /* --- 12. Соглашения LIBC.DLL (шаг 32): одна DLL для gcc и TCC --- */
+    {
+        char buf[64];
+        div_t d = div(-17, 5);              /* структура — в EDX:EAX */
+        ldiv_t ld = ldiv(1000000007L, 10L);
+        long double x = 2.5L;               /* long double — 8 байт */
+        CHECK(130, d.quot == -3 && d.rem == -2);
+        CHECK(131, ld.quot == 100000000L && ld.rem == 7);
+        CHECK(132, sizeof(long double) == 8);
+        snprintf(buf, sizeof buf, "%.3Lf|%Lg", x, x * 4);
+        CHECK(133, strcmp(buf, "2.500|10") == 0);
+        CHECK(134, strtold("0.125", 0) == 0.125L);
+        errno = 0;
+        x = strtod("1e400", 0);             /* за double: бесконечность */
+        CHECK(135, x > 0 && x - x != x - x && errno == ERANGE);
+    }
+
     printf("ctest: all %d checks passed\n", checks);
     return 0;
 }

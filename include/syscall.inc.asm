@@ -54,7 +54,10 @@ SYS_WIN_TIMER   equ 24      ; EBX = id окна, ECX = таймер 0..7, EDX = 
 SYS_FSTAT       equ 25      ; EBX = fd, ECX -> fstat (шаг 28)      -> 0
 SYS_CHDIR       equ 26      ; EBX -> путь (шаг 31)                 -> 0
 SYS_GETCWD      equ 27      ; EBX -> буфер, ECX = размер (шаг 31)  -> длина
-SYS_COUNT       equ 28
+SYS_DLL_OPEN    equ 28      ; EBX -> имя или путь DLL (шаг 32)      -> база
+SYS_DLL_SYM     equ 29      ; EBX = база, ECX -> имя или номер     -> адрес
+SYS_DLL_CLOSE   equ 30      ; EBX = база                           -> 0
+SYS_COUNT       equ 31
 CWD_MAX         equ 256     ; текущий каталог процесса — до 255 байт и нуль
 WIN_TIMERS      equ 8       ; таймеров у окна; 7 — у библиотеки USER
 
@@ -93,6 +96,7 @@ E_NOEXEC        equ 110     ; файл — не программа AsmOS (не P
 E_NOWM          equ 111     ; оконная система не запущена (команда монитора wm)
 E_BADWIN        equ 112     ; нет такого окна (или оно чужое)
 E_AGAIN         equ 113     ; ещё не готово (SYS_WAIT с WAIT_NOHANG)
+E_NOSYM         equ 114     ; в DLL нет такой функции (шаг 32)
 
 ; --- Адресное пространство процесса -----------------------------------------
 USER_BASE       equ 0x40000000  ; сюда загружается программа, с неё начинается

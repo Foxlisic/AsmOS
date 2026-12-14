@@ -5,11 +5,18 @@
 #include <asmos.h>
 #include <stdlib.h>
 
-const char *__asmos_name;
-const char *__asmos_args;
-int errno;
-char *__environ_empty[1] = { 0 };
-char **environ = __environ_empty;
+/* Данные libc — за функциями: программа не импортирует данные из DLL
+ * (шаг 32), заголовки делают из errno, environ и __asmos_name макросы */
+static const char *asmos_name = "";
+static const char *asmos_args = "";
+static int errno_value;
+static char *environ_empty[1] = { 0 };
+static char **environ_value = environ_empty;
+
+int *__errno(void) { return &errno_value; }
+char ***__environ_loc(void) { return &environ_value; }
+const char **__asmos_name_loc(void) { return &asmos_name; }
+const char **__asmos_args_loc(void) { return &asmos_args; }
 
 void __stdio_flush_all(void);
 
