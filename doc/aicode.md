@@ -222,6 +222,8 @@ Colours: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 light gr
 | `WD_PIXEL` 3 | pixel |
 | `WD_TEXT` 4 | ASCIIZ at .ptr, 8×16 font, fg .color, bg .color2 (`WD_TRANSPARENT` 0xFF = none) |
 | `WD_BLIT` 5 | w×h bytes at .ptr, row by row (no transparency) |
+| `WD_PTEXT` 6 | UTF-8 string at .ptr in the **proportional font** (11 px high, `WD_PTEXT_H`; ASCII + Russian А–я, Ё, ё; other chars → `?`), fg .color, bg .color2. **Returns the text width in pixels** in EAX |
+| `WD_PTEXT_W` 7 | only measure: EAX = width of the UTF-8 string at .ptr, nothing drawn |
 
 Clipped to the client area. Text: 8 px per char, 16 px per line.
 
@@ -269,6 +271,8 @@ Wrappers in `user/win.inc.asm` (preserve all registers except EAX = result):
 | `wd_line` | EAX = x0, EDX = y0, ECX = x1, ESI = y1, BL = colour |
 | `wd_pixel` | EAX = x, EDX = y, BL = colour |
 | `wd_text` | EAX = x, EDX = y, ESI → ASCIIZ, BL = fg, BH = bg (`WD_TRANSPARENT`) |
+| `wd_ptext` | same args, proportional font, UTF-8 (Russian works: NASM sources are UTF-8); EAX = width in px |
+| `ptext_width` | ESI → UTF-8 string; EAX = width in px (needs a window: `[win_id]`) |
 | `win_wait` | EDX = timeout ms (-1 forever, 0 poll); event → `wev`; EAX = 1 / 0 / <0 |
 | `str_begin`, `str_add` (ESI), `str_num` (EAX), `str_num2` (EAX, 2 digits) | build a string in `sbuf` |
 | `utoa` | EAX → decimal ASCIIZ at EDI (EDI ends on the zero) |
@@ -411,11 +415,11 @@ Event-loop rules:
    file `/BIN/<NAME>.EXE`).
 2. `make` — builds `build/user/<name>.exe` and copies it to the disk image. NASM errors
    appear here (file:line).
-3. Optional: add `Label=<name>` to `files/MENU.TXT` (Start menu, max 12 items, label ≤ 23
+3. Optional: add `Label=<name>` to `files/MENU.TXT` (Start menu, max 12 items, label ≤ 47 bytes of UTF-8,
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 404 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 407 tests,
    must print `SELFTEST PASSED`).
 
 ## 7. Autonomous testing (QEMU, no display)

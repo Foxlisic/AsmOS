@@ -326,18 +326,23 @@ endstruc
 
 ```nasm
 struc wdraw
-.op     resd 1      ; WD_FILL 0, WD_FRAME 1, WD_LINE 2, WD_PIXEL 3, WD_TEXT 4, WD_BLIT 5
+.op     resd 1      ; WD_FILL 0, WD_FRAME 1, WD_LINE 2, WD_PIXEL 3, WD_TEXT 4, WD_BLIT 5,
+                    ; WD_PTEXT 6, WD_PTEXT_W 7
 .x      resd 1
 .y      resd 1
 .w      resd 1      ; ширина (WD_LINE: x второго конца)
 .h      resd 1      ; высота (WD_LINE: y второго конца)
 .color  resd 1      ; 0..15
-.color2 resd 1      ; WD_TEXT: фон, WD_TRANSPARENT (0FFh) — без фона
-.ptr    resd 1      ; WD_TEXT: -> ASCIIZ; WD_BLIT: -> w × h байт
+.color2 resd 1      ; WD_TEXT, WD_PTEXT: фон, WD_TRANSPARENT (0FFh) — без фона
+.ptr    resd 1      ; WD_TEXT, WD_PTEXT: -> строка; WD_BLIT: -> w × h байт
 endstruc
 ```
 
 `WD_TEXT` — шрифт 8 × 16. `WD_BLIT` копирует точки как есть (прозрачности нет).
+`WD_PTEXT` (шаг 21) — **пропорциональный шрифт** высотой 11 точек (`WD_PTEXT_H`),
+строка в UTF-8: ASCII, русские А–я, Ё, ё (прочее — «?»); `SYS_WIN_DRAW` возвращает
+ширину строки в точках. `WD_PTEXT_W` — только измерить, без рисования. Этим же шрифтом
+ядро пишет заголовки окон, панель задач и меню. Подробно — [21_pfont.md](21_pfont.md).
 
 **События** — `SYS_WIN_EVENT`, очередь 32 события на окно. Полная справка — поля,
 порядок, особые случаи, примеры — в [events.md](events.md).
@@ -369,7 +374,8 @@ endstruc
 `WEV_MODS` (модификаторы `KMOD_*`).
 
 Обёртки для программ — `user/win.inc.asm`: `win_create`, `win_destroy`, `wd_fill`,
-`wd_frame`, `wd_line`, `wd_pixel`, `wd_text`, `win_wait`; строки — `str_begin`,
+`wd_frame`, `wd_line`, `wd_pixel`, `wd_text`, `wd_ptext` (→ ширина), `ptext_width`,
+`win_wait`; строки — `str_begin`,
 `str_add`, `str_num`, `str_num2`, `utoa`.
 
 Цвета — стандартные 16 цветов VGA: 0 чёрный, 1 синий, 2 зелёный, 3 бирюзовый,
@@ -384,7 +390,7 @@ endstruc
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном
-make test       # самопроверка ядра в QEMU без окна (404 теста)
+make test       # самопроверка ядра в QEMU без окна (407 тестов)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)

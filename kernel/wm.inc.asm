@@ -50,8 +50,10 @@ WM_MAX_H        equ WM_DESK_H - 2 * WM_BORDER - WM_TITLE
 WM_QUEUE        equ 32                  ; событий в очереди окна
 WM_DCLICK_TICKS equ 50                  ; двойной щелчок: не дольше 0,5 с
 WM_DCLICK_DIST  equ 4                   ; и не дальше 4 точек от прошлого
-WM_TITLE_LEN    equ 32
+WM_TITLE_LEN    equ 64                  ; байт с нулём (UTF-8: русских — до 31)
 WM_DIRTY_MAX    equ 16
+WM_TEXT_Y       equ 4                   ; текст в полосе 18 точек: на 4 ниже
+                                        ; (строки 0..10 шрифта, буквы — 1..8)
 
 WM_DESKTOP      equ 3                   ; цвета
 WM_FRAME        equ 7
@@ -83,7 +85,7 @@ TB_BTN_END      equ GFX_WIDTH - TB_CLOCK_W - 4
 WM_MENU_MAX     equ 12
 WM_MENU_ITEM    equ 18                  ; высота пункта
 WM_MENU_W       equ 176
-WM_MENU_LABEL   equ 24                  ; байт на подпись
+WM_MENU_LABEL   equ 48                  ; байт на подпись (UTF-8)
 WM_MENU_PROG    equ 40                  ; байт на программу
 WM_MENU_ENTRY   equ WM_MENU_LABEL + WM_MENU_PROG
 WM_MENU_FILE_MAX equ 4096
@@ -555,12 +557,15 @@ wm_resize:
 
 ; ----------------------------------------------------------------------------
 ;  wm_draw — команда рисования в окне
-;  Вход: ESI -> win, EDI -> wdraw (в памяти ядра; WD_TEXT/WD_BLIT: ptr уже
-;        проверен вызывающим). Выход: CF = 1 — EAX = E_INVAL
+;  Вход: ESI -> win, EDI -> wdraw (в памяти ядра; WD_TEXT/WD_PTEXT/WD_BLIT:
+;        ptr уже проверен вызывающим).
+;  Выход: CF = 0 — EAX = 0, у WD_PTEXT и WD_PTEXT_W — ширина строки;
+;         CF = 1 — EAX = E_INVAL
 ;  Рисует в буфер окна и помечает грязным прямоугольник рисунка.
 ; ----------------------------------------------------------------------------
 wm_draw:
         pushad
+        mov     dword [esp + 28], 0     ; результат (EAX из кадра PUSHAD)
         mov     eax, [edi + wdraw.op]
         cmp     eax, WD_COUNT
         jae     .inval
@@ -633,6 +638,28 @@ wm_draw:
         call    cv_blit
         pop     edi
         jmp     .dirty_rect
+..@wm_draw.ptext:
+.ptext:                                 ; пропорциональный шрифт (шаг 21)
+        mov     eax, [edi + wdraw.x]
+        mov     edx, [edi + wdraw.y]
+        mov     esi, [edi + wdraw.ptr]
+        mov     bh, bl
+        mov     cl, [edi + wdraw.color2]
+        call    cv_ptext
+        push    eax
+        call    pf_width
+        mov     ecx, eax
+        mov     [esp + 4 + 28], eax     ; результат — ширина
+        pop     eax
+        mov     esi, PF_HEIGHT
+        jmp     .dirty
+.ptext_w:                               ; только ширина
+        mov     esi, [edi + wdraw.ptr]
+        call    pf_width
+        mov     [esp + 28], eax
+        popad
+        clc
+        ret
 .rect_args:
         mov     eax, [edi + wdraw.x]
         mov     edx, [edi + wdraw.y]
@@ -654,7 +681,7 @@ wm_draw:
         stc
         ret
         align   4
-.ops:   dd      .fill, .frame, .line, .pixel, .text, .blit
+.ops:   dd      .fill, .frame, .line, .pixel, .text, .blit, .ptext, .ptext_w
 
 ; ----------------------------------------------------------------------------
 ;  wm_post — событие в очередь окна, разбудить владельца
@@ -1155,11 +1182,11 @@ wm_compose:
         mov     bl, WM_DESKTOP
         call    cv_fill
         mov     eax, 8
-        mov     edx, WM_DESK_H - 20
+        mov     edx, WM_DESK_H - 16
         mov     esi, str_wm_desktop
         mov     bh, 15
         mov     cl, CV_TRANSPARENT
-        call    cv_text
+        call    cv_ptext
         ; Окна
         xor     edi, edi
 .window:
@@ -1250,12 +1277,12 @@ wm_draw_window:
         call    cv_fill
         pop     esi
         push    esi
-        add     eax, 4
-        inc     edx
+        add     eax, 5                  ; заголовок — пропорциональным
+        add     edx, WM_TEXT_Y          ; шрифтом (шаг 21)
         lea     esi, [esi + win.title]
         mov     bh, 15
         mov     cl, CV_TRANSPARENT
-        call    cv_text
+        call    cv_ptext
         pop     esi
         ; Кнопки: ×, развернуть, свернуть (справа налево)
         mov     eax, [esi + win.x]
@@ -1840,12 +1867,16 @@ wm_draw_taskbar:
         mov     ecx, TB_START_W
         mov     bl, [wm_menu_open]      ; меню открыто — кнопка «нажата»
         call    wm_tb_button
-        mov     eax, 2 + 8
-        mov     edx, TB_Y + 4
-        mov     esi, str_wm_start
+        mov     esi, str_wm_start       ; «Start» — посередине кнопки
+        call    pf_width
+        neg     eax
+        add     eax, TB_START_W
+        shr     eax, 1
+        add     eax, 2
+        mov     edx, TB_Y + 3 + WM_TEXT_Y
         mov     bh, 0
         mov     cl, CV_TRANSPARENT
-        call    cv_text
+        call    cv_ptext
         ; Кнопки окон — по порядку слотов
         call    wm_tb_layout            ; ECX = окон, EBX = ширина
         mov     [wm_tb_w], ebx
@@ -1867,16 +1898,18 @@ wm_draw_taskbar:
 .btn:
         mov     ebp, wm_screen
         call    wm_tb_button
-        ; Заголовок, сколько влезет: (ширина − 8) / 8 символов
+        ; Заголовок, сколько влезет по ширине (иначе — с «..» в конце)
         push    esi
+        push    edi
         lea     esi, [esi + win.title]
+        mov     edi, wm_tb_text
         mov     ecx, [wm_tb_w]
-        sub     ecx, 10
-        shr     ecx, 3
-        call    wm_tb_label             ; -> wm_tb_text
+        sub     ecx, 12
+        call    pf_fit
+        pop     edi
         pop     esi
         add     eax, 5
-        mov     edx, TB_Y + 4
+        mov     edx, TB_Y + 3 + WM_TEXT_Y
         mov     bh, 0
         test    dword [esi + win.flags], WF_MIN
         jz      .label
@@ -1884,7 +1917,7 @@ wm_draw_taskbar:
 .label:
         mov     cl, CV_TRANSPARENT
         mov     esi, wm_tb_text
-        call    cv_text
+        call    cv_ptext
         pop     eax
         add     eax, [wm_tb_w]
 .next:
@@ -1895,12 +1928,14 @@ wm_draw_taskbar:
         movzx   eax, byte [wm_clock_hour]
         movzx   ecx, byte [wm_clock_minute]
         KSPRINTF wm_tb_text, `%02u:%02u`, eax, ecx
-        mov     eax, GFX_WIDTH - TB_CLOCK_W
-        mov     edx, TB_Y + 4
-        mov     esi, wm_tb_text
+        mov     esi, wm_tb_text         ; по правому краю
+        call    pf_width
+        neg     eax
+        add     eax, GFX_WIDTH - 10
+        mov     edx, TB_Y + 3 + WM_TEXT_Y
         mov     bh, 0
         mov     cl, CV_TRANSPARENT
-        call    cv_text
+        call    cv_ptext
         popad
         ret
 
@@ -1918,26 +1953,6 @@ wm_tb_button:
         call    cv_fill
         mov     bl, 0
         call    cv_frame
-        popad
-        ret
-
-; wm_tb_label: ESI -> заголовок, ECX = не больше символов -> wm_tb_text
-wm_tb_label:
-        pushad
-        mov     edi, wm_tb_text
-        test    ecx, ecx
-        jle     .end
-        cmp     ecx, WM_TITLE_LEN - 1
-        jbe     .copy
-        mov     ecx, WM_TITLE_LEN - 1
-.copy:
-        lodsb
-        test    al, al
-        jz      .end
-        stosb
-        loop    .copy
-.end:
-        mov     byte [edi], 0
         popad
         ret
 
@@ -2186,14 +2201,14 @@ wm_draw_menu:
         mov     esi, str_wm_menu_exit
 .label:
         add     eax, 8
-        inc     edx
+        add     edx, WM_TEXT_Y
         mov     bh, 0
         cmp     edi, [wm_menu_hot]
         jne     .color
         mov     bh, 15
 .color:
         mov     cl, CV_TRANSPARENT
-        call    cv_text
+        call    cv_ptext
         pop     edx
         pop     eax
         add     edx, WM_MENU_ITEM
@@ -2602,7 +2617,7 @@ wm_click_x      resd 1
 wm_click_y      resd 1
 wm_menu         resb WM_MENU_MAX * WM_MENU_ENTRY
 wm_menu_text    resb WM_MENU_FILE_MAX
-wm_tb_text      resb WM_TITLE_LEN
+wm_tb_text      resb WM_TITLE_LEN + 4    ; + «..» (pf_fit)
 wm_active       resb 1
 wm_menu_open    resb 1
 wm_exit         resb 1                  ; «Выход» из меню

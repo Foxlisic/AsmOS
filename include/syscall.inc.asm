@@ -121,8 +121,8 @@ struc wdraw
 .w          resd 1      ; ширина (WD_LINE: x второго конца)
 .h          resd 1      ; высота (WD_LINE: y второго конца)
 .color      resd 1      ; цвет 0..15
-.color2     resd 1      ; WD_TEXT: фон (WD_TRANSPARENT — без фона)
-.ptr        resd 1      ; WD_TEXT: -> строка; WD_BLIT: -> точки (w × h байт)
+.color2     resd 1      ; WD_TEXT, WD_PTEXT: фон (WD_TRANSPARENT — без фона)
+.ptr        resd 1      ; WD_TEXT, WD_PTEXT: -> строка; WD_BLIT: -> точки (w × h)
 endstruc
 
 WD_FILL         equ 0       ; прямоугольник
@@ -131,7 +131,11 @@ WD_LINE         equ 2       ; отрезок (x, y) — (w, h)
 WD_PIXEL        equ 3       ; точка
 WD_TEXT         equ 4       ; строка шрифтом 8 × 16
 WD_BLIT         equ 5       ; картинка: байт на точку, строка за строкой
-WD_COUNT        equ 6
+WD_PTEXT        equ 6       ; строка UTF-8 пропорциональным шрифтом (шаг 21);
+                            ; SYS_WIN_DRAW -> EAX = ширина строки в точках
+WD_PTEXT_W      equ 7       ; только измерить: EAX = ширина, не рисует
+WD_COUNT        equ 8
+WD_PTEXT_H      equ 11      ; высота строки пропорционального шрифта
 WD_TRANSPARENT  equ 0xFF
 
 ; Событие окна (SYS_WIN_EVENT). Полная справка — doc/events.md.

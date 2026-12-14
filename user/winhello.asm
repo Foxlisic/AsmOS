@@ -1,7 +1,8 @@
 ; ============================================================================
 ;  AsmOS — user/winhello.asm
 ;  Первая оконная программа: окно с текстом. Показывает размер окна (после
-;  изменения — новый), последнюю нажатую клавишу и место щелчка. Кнопка ×
+;  изменения — новый), последнюю нажатую клавишу и место щелчка; две
+;  строки — пропорциональным шрифтом (шаг 21), по-русски. Кнопка ×
 ;  закрывает. Только на диске (/BIN/WINHELLO.EXE).
 ; ============================================================================
 %include "lib.inc.asm"
@@ -106,6 +107,24 @@ redraw:
         mov     esi, sbuf
         mov     bx, (WD_TRANSPARENT << 8) | 0
         call    wd_text
+..@user_winhello.ptext:
+        ; Пропорциональный шрифт: строка UTF-8; вызов возвращает её ширину
+        mov     eax, 12
+        mov     edx, 72
+        mov     esi, str_prop
+        mov     bx, (WD_TRANSPARENT << 8) | 2
+        call    wd_ptext                ; EAX = ширина в точках
+        call    str_begin
+        mov     esi, str_prop_w
+        call    str_add
+        call    str_num
+        mov     esi, str_dots
+        call    str_add
+        mov     eax, 12
+        mov     edx, 85
+        mov     esi, sbuf
+        mov     bx, (WD_TRANSPARENT << 8) | 8
+        call    wd_ptext
         call    redraw_status
         popad
         ret
@@ -152,6 +171,9 @@ str_key     db 'Key: ', 0
 str_click   db '   click: ', 0
 str_comma   db ',', 0
 str_spaces  db '        ', 0
+str_prop    db 'Пропорциональный шрифт: съешь ещё булок, Ёё', 0
+str_prop_w  db 'Ширина строки выше: ', 0
+str_dots    db ' точек', 0
 key         db '-'
 key_str     db 0, 0
 

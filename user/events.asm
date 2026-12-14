@@ -4,7 +4,8 @@
 ;  разобранными полями; сверху — состояние окна: фокус, указатель над
 ;  рабочей областью, свёрнуто/развёрнуто. Движения мыши подряд — одна
 ;  строка (последнее место). Пособие к doc/events.md: что именно и в каком
-;  порядке приходит программе. Только на диске (/BIN/EVENTS.EXE).
+;  порядке приходит программе. Текст — пропорциональным шрифтом (шаг 21):
+;  строк помещается больше. Только на диске (/BIN/EVENTS.EXE).
 ; ============================================================================
 %include "lib.inc.asm"
 %include "keys.inc.asm"
@@ -12,7 +13,7 @@
 
 LOG_MAX         equ 32                  ; строк в журнале
 LINE_LEN        equ 64                  ; байт на строку (с нулём)
-ROW_H           equ 16                  ; высота строки шрифта
+ROW_H           equ WD_PTEXT_H + 2      ; строка: пропорциональный шрифт (шаг 21)
 COL_HEAD        equ 1                   ; цвета: строка состояния
 COL_TEXT        equ 0
 COL_MOVE        equ 8                   ; движение — серым
@@ -311,10 +312,10 @@ redraw:
         mov     eax, [state]
         call    add_state
         mov     eax, 4
-        mov     edx, 1
+        mov     edx, 2
         mov     esi, sbuf
         mov     bx, (WD_TRANSPARENT << 8) | COL_HEAD
-        call    wd_text
+        call    wd_ptext
         ; Журнал: сколько строк помещается под строкой состояния
         mov     eax, [height]
         sub     eax, ROW_H + 4
@@ -340,7 +341,7 @@ redraw:
 .draw:
         mov     bh, WD_TRANSPARENT
         mov     eax, 4
-        call    wd_text
+        call    wd_ptext
         add     edx, ROW_H
         inc     ecx
         jmp     .line

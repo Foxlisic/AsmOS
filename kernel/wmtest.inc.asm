@@ -135,6 +135,79 @@ selftest_wm:
 .blit_bad:
         ST_CHECK "canvas: blit clipped, source offset accordingly"
 
+        ; --- Пропорциональный шрифт (шаг 21) ---
+        ; Разбор UTF-8: A, Ё, я, € (3 байта — «?»), 01h, одинокое 80h, D0h
+        ; без продолжения («?», затем x), конец
+        mov     esi, st_pf_utf8
+        mov     edi, st_pf_idx
+.pf_dec:
+        call    pf_next
+        cmp     eax, [edi]
+        jne     .pf_dec_bad
+        add     edi, 4
+        test    eax, eax
+        jns     .pf_dec
+        cmp     esi, st_pf_utf8_end     ; конец не сдвигает ESI
+.pf_dec_bad:
+        ST_CHECK "pfont: UTF-8 decoding: ASCII, Cyrillic, Yo, unknown and broken -> '?'"
+        mov     esi, st_pf_privet
+        call    pf_width
+        cmp     eax, 37                 ; П7 р6 и6 в6 е6 т6
+        jne     .pf_w_bad
+        mov     esi, st_pf_terminal     ; 40 точек в 30: «Term..»
+        mov     edi, st_pf_buf
+        mov     ecx, 30
+        call    pf_fit
+        mov     esi, st_pf_buf
+        mov     edi, st_pf_term_fit
+        call    kstrcmp
+        jne     .pf_w_bad
+        mov     esi, st_pf_terminal     ; влезает — как есть
+        mov     edi, st_pf_buf
+        mov     ecx, 40
+        call    pf_fit
+        mov     esi, st_pf_buf
+        mov     edi, st_pf_terminal
+        call    kstrcmp
+.pf_w_bad:
+        ST_CHECK "pfont: text width, fit with '..'"
+        ; «ЩЖ» в (0, 0): Щ начинается с бита 6 байта картинки (3 байта на строку)
+        mov     edi, st_cv_buf
+        mov     ecx, ST_CV_W * ST_CV_H
+        xor     al, al
+        rep     stosb
+        mov     ebp, st_cv
+        mov     eax, st_cv_buf
+        mov     ecx, ST_CV_W
+        mov     edx, ST_CV_H
+        call    cv_init
+        xor     eax, eax
+        xor     edx, edx
+        mov     esi, st_pf_shch
+        mov     bh, 1
+        mov     cl, CV_TRANSPARENT
+        call    cv_ptext
+        xor     edx, edx                ; строка холста -> маска (бит 31 — x = 0)
+.pf_row:
+        xor     ebx, ebx
+        imul    esi, edx, ST_CV_W
+        add     esi, st_cv_buf
+        mov     ecx, ST_CV_W
+.pf_col:
+        lodsb
+        cmp     al, 1
+        cmc                             ; CF = точка есть
+        rcl     ebx, 1
+        loop    .pf_col
+        cmp     ebx, [st_pf_masks + edx * 4]
+        jne     .pf_draw_bad
+        inc     edx
+        cmp     edx, PF_HEIGHT
+        jb      .pf_row
+        cmp     byte [st_cv_buf + PF_HEIGHT * ST_CV_W + 2], 0 ; ниже — пусто
+.pf_draw_bad:
+        ST_CHECK "pfont: glyphs drawn bit-exact (Shch: from bit 6, 11 wide), nothing below"
+
         ; --- Оконная система ---
         call    wm_start
         jc      .start_bad_f
@@ -910,6 +983,21 @@ st_ev_min:      ST_EV WE_STATE, -1, WS_MIN
                 ST_EV WE_STATE, -1, 0
                 ST_EV WE_FOCUS, 0, 0
                 dd    0
+; Пропорциональный шрифт (шаг 21)
+st_pf_utf8      db 'A', 0xD0, 0x81, 0xD1, 0x8F, 0xE2, 0x82, 0xAC, 0x01, 0x80
+                db 0xD0, 'x', 0
+st_pf_utf8_end  equ $ - 1
+                align 4, db 0
+st_pf_idx       dd 'A' - 32, 160, 159, PF_BAD, PF_BAD, PF_BAD, PF_BAD
+                dd 'x' - 32, -1
+st_pf_privet    db 'Привет', 0
+st_pf_terminal  db 'Terminal', 0
+st_pf_term_fit  db 'Term..', 0
+st_pf_shch      db 'ЩЖ', 0
+                align 4, db 0
+st_pf_masks     dd 0x00000000, 0x88993000, 0x88892000, 0x88854000, 0x88854000
+                dd 0x88838000, 0x88854000, 0x88892000, 0xFFD11000, 0x00400000
+                dd 0x00400000
 st_cv_src       db 0x00, 0x01, 0x02, 0x03
                 db 0x10, 0x11, 0x12, 0x13
                 db 0x20, 0x21, 0x22, 0x23
@@ -922,6 +1010,7 @@ st_cv_buf       resb ST_CV_W * ST_CV_H
 st_wm_ev        resb mouse_event_size
 st_wev          resb wevent_size
 st_wdraw        resb wdraw_size
+st_pf_buf       resb 16
 st_wm_id_a      resd 1
 st_wm_id_b      resd 1
 st_wm_a         resd 1

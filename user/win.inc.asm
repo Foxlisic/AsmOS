@@ -76,10 +76,24 @@ wd_pixel:
         mov     [wd + wdraw.y], edx
         jmp     wd_send
 
+; wd_ptext: то же пропорциональным шрифтом (строка UTF-8, высота
+; WD_PTEXT_H = 11) -> EAX = ширина строки в точках (шаг 21)
+wd_ptext:
+        mov     dword [wd + wdraw.op], WD_PTEXT
+        jmp     wd_text_args
+
+; ptext_width: ESI -> строка UTF-8 -> EAX = её ширина пропорциональным
+; шрифтом (не рисует; нужно своё окно win_id)
+ptext_width:
+        mov     dword [wd + wdraw.op], WD_PTEXT_W
+        mov     [wd + wdraw.ptr], esi
+        jmp     wd_send
+
 ; wd_text: EAX = x, EDX = y, ESI -> строка, BL = цвет, BH = фон
-; (WD_TRANSPARENT — без фона)
+; (WD_TRANSPARENT — без фона). Шрифт 8 × 16
 wd_text:
         mov     dword [wd + wdraw.op], WD_TEXT
+wd_text_args:
         mov     [wd + wdraw.x], eax
         mov     [wd + wdraw.y], edx
         mov     [wd + wdraw.ptr], esi

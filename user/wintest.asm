@@ -47,6 +47,15 @@ start:
         mov     bl, 4
         call    wd_fill
         CHECK   4, 0
+        ; 15, 16. пропорциональный шрифт: ширина строки (шаг 21)
+        mov     eax, 2
+        mov     edx, 2
+        mov     esi, privet
+        mov     bx, (WD_TRANSPARENT << 8) | 15
+        call    wd_ptext
+        CHECK   15, 37                  ; П7 р6 и6 в6 е6 т6
+        call    ptext_width
+        CHECK   16, 37
 ..@user_wintest.bad_args:
         ; 5. текст по указателю в память ядра
         xor     eax, eax
@@ -90,5 +99,6 @@ start:
 
         section .data
 title   db 'wintest', 0
+privet  db 'Привет', 0
 
         PE_END

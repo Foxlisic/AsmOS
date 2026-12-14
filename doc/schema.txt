@@ -1708,7 +1708,7 @@ step  .exit      "cursor_hide; текст; mouse_print_info"
 end
 
 # ============================================================================
-#  Оконная система — kernel/wm.inc.asm, canvas.inc.asm (шаги 18–19)
+#  Оконная система — kernel/wm.inc.asm, canvas.inc.asm (шаги 18–21)
 # ============================================================================
 proc cmd_wm kernel/wmcmd.inc.asm cmd_wm "wm — оконная система"
 | Монитор не держит fs_lock на время wm: программы окон читают файлы.
@@ -1799,8 +1799,35 @@ end
 proc wm_draw kernel/wm.inc.asm wm_draw "wm_draw — команда рисования"
 step  wm_draw    "Холст окна: буфер, cw × ch, отсечение — вся рабочая область"
 step  @dispatch  "По команде: cv_fill, cv_frame, cv_line, cv_pixel, cv_text, cv_blit"
+step  @ptext     "WD_PTEXT (шаг 21): ширина строки (pf_width) — результат вызова"
+call  cv_ptext   "Нарисовать пропорциональным шрифтом"
 step  .dirty     "Прямоугольник рисунка — в экранные координаты, грязный"
-ret   "CF = 0"
+ret   "CF = 0; EAX = 0 или ширина строки (WD_PTEXT_W — только ширина, без рисования)"
+end
+
+proc cv_ptext kernel/canvas.inc.asm cv_ptext "cv_ptext — строка пропорциональным шрифтом"
+| Шаг 21. Шрифт — kernel/pfont.inc.asm, собран из tools/pfont/font.h (make pfont). 162 символа высотой 11 точек, ширина у каждого своя.
+check cv_ptext   "Фон прозрачный?" else=@background "Фон: прямоугольник ширина строки (pf_width) × 11"
+loop  .next      "Следующий символ"
+call  pf_next    "UTF-8 -> номер символа в шрифте"
+call  pf_glyph   "Нарисовать; x += ширина символа (pf_size)"
+ret   "конец строки"
+end
+
+proc pf_next kernel/canvas.inc.asm pf_next "pf_next — символ UTF-8 -> номер в шрифте"
+check pf_next    "Не конец строки (0)?" else=.end "EAX = −1, ESI на месте"
+step  @ascii     "Байт < 80h: 20h..7Eh — номер = код − 20h; управляющие и 7Fh — «?»"
+check .multi     "Начальный байт 2-байтной последовательности (C0h..DFh)?" else=.long "Продолжение без начала — «?»; 3 и 4 байта — пропустить, «?»"
+step  @two       "Второй байт 10xxxxxx? Номер Unicode = (b0 & 1Fh) << 6 | (b1 & 3Fh); нет — «?», байт не съедается"
+step  @cyrillic  "Ё — 160, ё — 161, А..я (U+0410..U+044F) — 96..159; иначе «?»"
+ret   "EAX = номер, ESI — за символом"
+end
+
+proc pf_glyph kernel/canvas.inc.asm pf_glyph "pf_glyph — один символ"
+step  pf_glyph   "Смещение (pf_offset) -> байт и бит в строке картинки; ширина (pf_size)"
+loop  .row       "11 строк: 3 байта картинки старшим вперёд, сдвиг — первая точка в бит 31"
+loop  .col       "Ширина раз: SHL — бит в CF; 1 — cv_pixel цветом"
+ret   "возврат"
 end
 
 proc wm_post kernel/wm.inc.asm wm_post "wm_post — событие окну"
@@ -1879,6 +1906,7 @@ proc user_winhello user/winhello.asm start "winhello — окно с текст�
 step  start      "win_create (40, 50) 300 × 130; redraw"
 loop  .loop      "win_wait: событие"
 step  @dispatch  "WE_KEY (нажатие с символом) — показать; WE_MOUSE_DOWN — место щелчка"
+step  @ptext     "redraw: строка по-русски пропорциональным шрифтом (wd_ptext) и её ширина"
 step  .resize    "WE_RESIZE — новый размер, перерисовать всё"
 halt  .close     "WE_CLOSE — SYS_EXIT(0)"
 end
@@ -1922,7 +1950,7 @@ end
 proc user_wintest user/wintest.asm start "wintest — проверка оконных вызовов"
 | Запускает самопроверка ядра; × нажимает она же (событиями мыши в wm_mouse).
 step  start      "Чужое окно — −E_BADWIN; окно 2000 точек — −E_INVAL"
-step  .c4        "Окно 120 × 80 в (100, 100), красная заливка"
+step  .c4        "Окно 120 × 80 в (100, 100), красная заливка; «Привет» — WD_PTEXT и WD_PTEXT_W дают ширину 37"
 step  @bad_args  "Текст по указателю в ядро — −E_FAULT; команда 99 — −E_INVAL; первое событие — WE_FOCUS, других нет"
 loop  .wait      "Ждать WE_CLOSE (до 5 с)"
 halt  @destroy   "win_destroy; второй раз — −E_BADWIN; SYS_EXIT(0)"

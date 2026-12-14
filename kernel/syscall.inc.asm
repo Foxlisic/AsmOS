@@ -1001,6 +1001,10 @@ sys_win_draw:
         mov     eax, [esp + wdraw.op]
         cmp     eax, WD_TEXT
         je      .text
+        cmp     eax, WD_PTEXT
+        je      .text
+        cmp     eax, WD_PTEXT_W
+        je      .text
         cmp     eax, WD_BLIT
         jne     .draw
         ; Точки: w × h байт (размеры — в пределах экрана)
@@ -1028,9 +1032,7 @@ sys_win_draw:
         call    wm_get                  ; ESI -> win
         jc      .done
         mov     edi, esp
-        call    wm_draw
-        jc      .done
-        xor     eax, eax
+        call    wm_draw                 ; EAX = 0 или ширина строки (WD_PTEXT)
         jmp     .done
 .inval:
         mov     eax, E_INVAL

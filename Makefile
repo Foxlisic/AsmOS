@@ -1,6 +1,6 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 20: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 21: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + файлы из files/ (в том числе MENU.TXT — меню рабочего стола)
 #
@@ -26,6 +26,8 @@
 #                      были разорваны (проверка FAT-кода)
 #    make ls         — содержимое корневого каталога
 #    make fat        — цепочки кластеров LOADER.SYS и KERNEL.SYS
+#    make pfont      — пропорциональный шрифт: tools/pfont/font.h ->
+#                      kernel/pfont.inc.asm (после правки шрифта)
 #    make schema     — собрать интерактивную схему doc/schema.html
 #                      из doc/schema.txt (сама проверка схемы — часть
 #                      обычной сборки make)
@@ -119,7 +121,7 @@ SECT_PER_CLUS := 4
 FATVOL    = $(DISK_IMG)@@$$(( $(PART_START) * $(SECTOR) ))
 
 # ============================================================================
-.PHONY: all run run-debug run-chs check test fsck frag ls fat schema info dump clean
+.PHONY: all run run-debug run-chs check test fsck frag ls fat schema pfont info dump clean
 
 all: $(FILES)
 
@@ -342,6 +344,15 @@ SCHEMA_DATA   := $(BUILD)/schema_data.js
 ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm)
 
 schema: $(SCHEMA_HTML)
+
+# --- Пропорциональный шрифт (шаг 21) -----------------------------------------
+# Исходник шрифта — массивы C в tools/pfont/font.h (как для AVR); ядро
+# включает их перевод в NASM. Перевод хранится в проекте (kernel/pfont.inc.asm),
+# поэтому обычной сборке awk-скрипт не нужен; после правки font.h — make pfont.
+pfont:
+	awk -f tools/pfont/font2asm.awk tools/pfont/font.h > kernel/pfont.inc.asm.tmp
+	mv kernel/pfont.inc.asm.tmp kernel/pfont.inc.asm
+	@echo "Шрифт: kernel/pfont.inc.asm"
 
 # Ещё одна зависимость цели all (переменные схемы определены только здесь)
 all: $(SCHEMA_DATA)

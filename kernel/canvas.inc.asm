@@ -273,6 +273,235 @@ cv_text:
         popad
         ret
 
+; ============================================================================
+;  Пропорциональный шрифт (шаг 21): данные — kernel/pfont.inc.asm
+;
+;  Символ — PF_HEIGHT (11) строк точек; ширина своя у каждого (pf_size,
+;  вместе с промежутком справа). Строки — UTF-8: ASCII 20h..7Eh, русские
+;  А..я (U+0410..U+044F), Ё (U+0401), ё (U+0451); остальное — «?».
+;  Номер символа в шрифте (pf_next):
+;    0..94   ASCII 20h..7Eh       (код − 20h)
+;    96..127 А..Я                 (U+0410..U+042F)
+;    128..159 а..я                (U+0430..U+044F)
+;    160, 161 Ё, ё
+; ============================================================================
+
+PF_BAD          equ '?' - 0x20          ; номер «?»: вместо неизвестных символов
+PF_DOTS_W       equ 6                   ; ширина «..» (две точки по 3)
+
+; ----------------------------------------------------------------------------
+;  pf_next — следующий символ строки UTF-8
+;  Вход: ESI -> строка. Выход: EAX = номер символа в шрифте, ESI — за ним;
+;  конец строки (0) — EAX = −1, ESI не сдвигается.
+; ----------------------------------------------------------------------------
+pf_next:
+        movzx   eax, byte [esi]
+        test    eax, eax
+        jz      .end
+        inc     esi
+        cmp     al, 0x80
+        jae     .multi
+..@pf_next.ascii:
+        sub     eax, 0x20               ; управляющие (< 20h) и 7Fh — «?»
+        jb      .bad
+        cmp     eax, 0x7F - 0x20
+        jae     .bad
+        ret
+.multi:
+        cmp     al, 0xC0                ; продолжение без начала — «?»
+        jb      .bad
+        cmp     al, 0xE0                ; 3 и 4 байта — не наши символы
+        jae     .long
+..@pf_next.two:
+        push    ecx                     ; 2 байта: 110xxxxx 10yyyyyy
+        movzx   ecx, byte [esi]
+        mov     ch, cl
+        and     ch, 0xC0
+        cmp     ch, 0x80
+        jne     .bad_pop                ; нет продолжения — не съедать байт
+        inc     esi
+        and     eax, 0x1F
+        shl     eax, 6
+        and     ecx, 0x3F
+        or      eax, ecx                ; EAX = номер символа Unicode
+        pop     ecx
+..@pf_next.cyrillic:
+        cmp     eax, 0x401              ; Ё
+        je      .yo_cap
+        cmp     eax, 0x451              ; ё
+        je      .yo
+        sub     eax, 0x410              ; А..я — подряд
+        jb      .bad
+        cmp     eax, 64
+        jae     .bad
+        add     eax, 96
+        ret
+.yo_cap:
+        mov     eax, 160
+        ret
+.yo:
+        mov     eax, 161
+        ret
+.long:
+        mov     al, [esi]               ; пропустить байты продолжения
+        and     al, 0xC0
+        cmp     al, 0x80
+        jne     .bad
+        inc     esi
+        jmp     .long
+.bad_pop:
+        pop     ecx
+.bad:
+        mov     eax, PF_BAD
+        ret
+.end:
+        mov     eax, -1
+        ret
+
+; pf_width: ESI -> строка UTF-8 -> EAX = ширина в точках
+pf_width:
+        push    ecx
+        push    esi
+        xor     ecx, ecx
+.next:
+        call    pf_next
+        test    eax, eax
+        js      .done
+        movzx   eax, byte [pf_size + eax]
+        add     ecx, eax
+        jmp     .next
+.done:
+        mov     eax, ecx
+        pop     esi
+        pop     ecx
+        ret
+
+; ----------------------------------------------------------------------------
+;  pf_glyph — один символ
+;  Вход: EBP -> canvas, EAX = x, EDX = y, EDI = номер символа, BH = цвет
+;
+;  Строка символа берётся тремя байтами картинки (24 точки): символ шире
+;  11 точек не бывает, а начинаться он может с любого бита байта (до 7 —
+;  итого 18 точек). Байты собираются старшим вперёд, и строка сдвигается
+;  так, чтобы первая точка символа оказалась в бите 31.
+; ----------------------------------------------------------------------------
+pf_glyph:
+        pushad
+        movzx   ecx, word [pf_offset + edi * 2]
+        mov     esi, ecx
+        shr     esi, 3
+        add     esi, pf_bitmap          ; ESI -> байт строки 0
+        and     cl, 7                   ; CL = с какого бита
+        mov     bl, bh                  ; BL = цвет (для cv_pixel)
+        mov     bh, [pf_size + edi]     ; BH = ширина
+        push    dword PF_HEIGHT         ; [esp] — строк осталось
+.row:
+        push    eax
+        mov     ax, [esi + 1]
+        xchg    al, ah                  ; AX = байт 1 << 8 | байт 2
+        movzx   edi, byte [esi]
+        shl     edi, 16
+        mov     di, ax                  ; EDI = байты 0, 1, 2
+        pop     eax
+        shl     edi, 8
+        shl     edi, cl                 ; первая точка символа — бит 31
+        mov     ch, bh
+        push    eax
+.col:
+        shl     edi, 1
+        jnc     .skip
+        call    cv_pixel
+.skip:
+        inc     eax
+        dec     ch
+        jnz     .col
+        pop     eax
+        add     esi, PF_STRIDE
+        inc     edx
+        dec     dword [esp]
+        jnz     .row
+        add     esp, 4
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  cv_ptext — строка пропорциональным шрифтом
+;  Вход: EBP -> canvas, EAX = x, EDX = y (верх строки), ESI -> строка UTF-8,
+;        BH = цвет, CL = фон (CV_TRANSPARENT — без фона)
+;  Фон — прямоугольник: ширина строки × PF_HEIGHT.
+; ----------------------------------------------------------------------------
+cv_ptext:
+        pushad
+        cmp     cl, CV_TRANSPARENT
+        je      .next
+..@cv_ptext.background:
+        push    eax
+        call    pf_width
+        mov     ecx, eax                ; ширина фона
+        pop     eax
+        push    esi
+        mov     bl, [esp + 4 + 24]      ; цвет фона — CL из кадра PUSHAD
+        mov     esi, PF_HEIGHT
+        call    cv_fill
+        pop     esi
+.next:
+        push    eax
+        call    pf_next
+        mov     edi, eax
+        pop     eax
+        test    edi, edi
+        js      .done
+        call    pf_glyph
+        movzx   ecx, byte [pf_size + edi]
+        add     eax, ecx
+        jmp     .next
+.done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  pf_fit — строка, урезанная по ширине
+;  Вход: ESI -> строка UTF-8, EDI -> куда, ECX = не шире (точек)
+;  Влезает целиком — копия; иначе — столько целых символов, сколько влезет
+;  вместе с «..» в конце. Куда — не меньше длины строки + 3 байта.
+; ----------------------------------------------------------------------------
+pf_fit:
+        pushad
+        call    pf_width
+        cmp     eax, ecx
+        jle     .all
+        sub     ecx, PF_DOTS_W          ; место для «..»
+        xor     edx, edx                ; ширина набранного
+.next:
+        mov     ebx, esi                ; начало символа
+        call    pf_next
+        test    eax, eax
+        js      .dots
+        movzx   eax, byte [pf_size + eax]
+        add     edx, eax
+        cmp     edx, ecx
+        jg      .dots                   ; этот уже не влезает
+.copy:
+        mov     al, [ebx]               ; все байты символа
+        mov     [edi], al
+        inc     ebx
+        inc     edi
+        cmp     ebx, esi
+        jb      .copy
+        jmp     .next
+.dots:
+        mov     word [edi], '..'
+        mov     byte [edi + 2], 0
+        popad
+        ret
+.all:
+        lodsb
+        stosb
+        test    al, al
+        jnz     .all
+        popad
+        ret
+
 ; ----------------------------------------------------------------------------
 ;  cv_blit — скопировать прямоугольник точек
 ;  Вход: EAX = x, EDX = y, ECX = ширина, ESI = высота, EDI -> источник,
