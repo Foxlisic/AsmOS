@@ -5,3 +5,4 @@ Paint=wpaint
 Hello=winhello
 Events=events
 Controls=controls
+Basic=basic

@@ -533,7 +533,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 522 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 530 tests,
    must print `SELFTEST PASSED`).
 
 ### 6.1. A program in C (step 29)
@@ -598,6 +598,27 @@ run tcc -o usedll.exe usedll.c mylib.def   # import: __attribute__((dllimport))
 libc gained `chdir`, `getcwd`, `freopen`. Step 32: TCC programs and DLLs use `/LIBC.DLL`
 (hello.exe = 1.5 KiB); `-run` code can use DLLs: `run tcc mylib.def -run usedll.c`
 (the DLL is found via dlopen: root, then current directory).
+
+### 6.3. GUI programs in C (step 33)
+
+- `#include <asmoswin.h>` — windows/drawing/events: `struct wdraw`, `struct wevent`
+  (`type, win, short x, y, unsigned data`), `WD_*`, `WE_*`, `WS_*`, `KEY_*`, `KMOD_*`,
+  colours `C_*`, `FONT_W/H`; inline wrappers `win_create(x, y, w, h, title)`,
+  `win_destroy`, `win_event(win /*0 = any own*/, &e, ms)`, `win_timer`, `wd_fill`,
+  `wd_frame`, `wd_line`, `wd_text(win, x, y, s, fg, bg)`, `wd_ptext`, `wd_ptext_w`,
+  `wd_bevel`, `wd_clip`. Key: `KEV_CHAR(d)`, `KEV_KEY(d)`, `KEV_MODS(d)`,
+  `d & KEV_RELEASED`; mouse: `WEV_BUTTONS(&e)`, `WEV_CLICKS`, `WEV_WHEEL`.
+- `#include <asmosui.h>` — USER controls: `ui_new(type, win, x, y, w, h, text, value)`,
+  `ui_event(&e)` (ALWAYS first; 0 = consumed), `ui_paint(win)`, `ui_set_range`,
+  `ui_file_dialog(title, buf, size, UI_FILE_OPEN/SAVE)` … — the 18 USER functions as
+  normal C functions (libc loads USER.DLL with dlopen on first use; register calling
+  convention handled in `c/lib/ui.c`). Commands: `e.type == WE_COMMAND`, `e.x` = element,
+  `e.data` = menu command.
+- USER elements cannot be moved: on `WE_RESIZE` destroy and recreate them.
+- Example: the BASIC IDE `c/basic/basic.c` (menu, scrollbar, modal yes/no/cancel
+  window, file dialog, maximize/minimize). Built by gcc (`/BIN/BASIC.EXE`) and, in the
+  OS, by TCC: `cd /SRC/BASIC; run tcc -o basic.exe basic.c edit.c hilite.c`.
+- The 8×16 font (`WD_TEXT`) is ASCII; Russian text — `WD_PTEXT` (UTF-8).
 
 ## 7. Autonomous testing (QEMU, no display)
 

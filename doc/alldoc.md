@@ -191,7 +191,8 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 | `uitest` | проверка библиотеки USER для самопроверки ядра |
 | `chello` | первая программа на Си (шаг 29, `c/progs/chello.c`): pid, `argv`, `printf` с плавающей точкой; код — число аргументов |
 | `tcc` | компилятор Си (шаг 30, `c/tcc`): `run tcc -o /hello.exe /SRC/hello.c`; с шага 31 — `-shared` (DLL) и `-run` |
-| `ctest` | самопроверка libc изнутри AsmOS (76 проверок): строки, `printf`, числа из строк, 64-битное деление, `malloc`, `qsort`, `setjmp`, файлы, время, `system`; ждёт аргументы `one "two three" \"q`; код — номер неудавшейся проверки |
+| `basic` | IDE Бейсика (шаг 33, `c/basic`): редактор `.BAS` с подсветкой синтаксиса, открыть/сохранить; `run basic /BAS/DEMO.BAS`; «Basic» в меню «Пуск» |
+| `ctest` | самопроверка libc изнутри AsmOS (82 проверки): строки, `printf`, числа из строк, 64-битное деление, `malloc`, `qsort`, `setjmp`, файлы, время, `system`; ждёт аргументы `one "two three" \"q`; код — номер неудавшейся проверки |
 
 **Программы на Си (шаг 29).** `c/progs/<имя>.c` → `/BIN/<ИМЯ>.EXE`: gcc для 386 без своей
 среды (`-ffreestanding -nostdinc`, заголовки — `c/include`), компоновка `ld` в два прохода
@@ -237,6 +238,15 @@ Hello, AsmOS! (built by TCC inside AsmOS)
 при последнем `dlclose` она выгружается вместе с DLL, которые нужны были только ей;
 DLL, загруженные при запуске, остаются. `tcc -run` тоже подгружает DLL программы:
 `run tcc mylib.def -run usedll.c`. Подробно — [32_libc_dll.md](32_libc_dll.md).
+
+**IDE Бейсика (шаг 33).** `/BIN/BASIC.EXE` — редактор программ на Бейсике:
+поле 8 × 16 на синем фоне с подсветкой (ключевые слова, числа, строки, комментарии,
+метки), ключевые слова заглавными при уходе со строки, меню «Файл» (новая, открыть,
+сохранить, сохранить как — диалог USER), строка состояния; окно растягивается,
+разворачивается и сворачивается. Исходники — `/SRC/BASIC` (их собирает и TCC внутри
+AsmOS: `run tcc -o basic.exe basic.c edit.c hilite.c`), примеры — `/BAS`. Окна и
+элементы USER из Си — заголовки `asmoswin.h` и `asmosui.h`. Подробно —
+[33_basic_ide.md](33_basic_ide.md).
 
 ### 3.3. Коды завершения
 
@@ -523,7 +533,7 @@ h; w или h ≤ 0 — снять. Это состояние окна, а не 
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном (486, 64 МиБ памяти — с шага 28, как у платы DE0-CV)
-make test       # самопроверка ядра в QEMU без окна (522 теста)
+make test       # самопроверка ядра в QEMU без окна (530 тестов)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)

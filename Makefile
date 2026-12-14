@@ -1,6 +1,6 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 32: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 33: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + программы на Си (c/progs/*.c, gcc + ld) — в /BIN; их libc (c/lib) —
 #            общая /LIBC.DLL в корне диска (шаг 32)
@@ -225,7 +225,14 @@ LIBC_DLL  := $(BUILD)/c/LIBC.DLL
 LIBC_IMP  := $(BUILD)/c/libc.dll.a
 LIBC_BASE := 0xB0000000
 C_SRC     := $(wildcard c/progs/*.c)
-C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC)) $(BUILD)/c/tcc.exe
+C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC)) $(BUILD)/c/tcc.exe \
+             $(BUILD)/c/basic.exe
+# Бейсик (шаг 33): исходники c/basic/*.c, *.h — в /BIN/BASIC.EXE (gcc) и на
+# диск в /SRC/BASIC (их собирает TCC внутри AsmOS), примеры .BAS — в /BAS
+BASIC_C   := $(wildcard c/basic/*.c)
+BASIC_H   := $(wildcard c/basic/*.h)
+BASIC_OBJ := $(patsubst c/basic/%.c,$(BUILD)/c/basic/%.o,$(BASIC_C))
+BASIC_BAS := $(wildcard c/basic/examples/*.BAS)
 # Команды 486 и новее (и FPU P6): их не должно быть в программах
 NOT386    := '\b(bswap|cmpxchg|xadd|cpuid|invlpg|wbinvd|invd|rdtsc|rdmsr|wrmsr|cmov[a-z]*|fcmov[a-z]*|f[u]?comip?|sysenter|sysexit|movbe|popcnt|lzcnt)\b'
 
@@ -321,6 +328,19 @@ $(TCCROOT_STAMP): $(TCCROOT)/include/.stamp $(TCC_LIBS)
 
 # Два прохода ld: сначала в формате ELF (-r) — crt0 и программа в один
 # объект, затем он — в PE вместе с импортом из LIBC.DLL (шаг 32)
+$(BUILD)/c/basic:
+	mkdir -p $@
+
+$(BUILD)/c/basic/%.o: c/basic/%.c $(BASIC_H) $(C_INC) | $(BUILD)/c/basic
+	$(CC) $(CFLAGS_C) -c $< -o $@
+
+$(BUILD)/c/basic.exe: $(BASIC_OBJ) $(CRT0) $(LIBC_IMP) c/asmos.ld
+	ld -m elf_i386 -r -o $(BUILD)/c/basic/all.o $(CRT0) $(BASIC_OBJ)
+	ld $(LDFLAGS_C) -o $@ $(BUILD)/c/basic/all.o $(LIBC_IMP)
+	@if objdump -d $@ | grep -E -w -q $(NOT386); then \
+	    objdump -d $@ | grep -E -w $(NOT386) | head; \
+	    echo "$@: команды новее 386"; rm -f $@; exit 1; fi
+
 $(BUILD)/c/%.exe: $(BUILD)/c/progs/%.o $(CRT0) $(LIBC_IMP) c/asmos.ld
 	ld -m elf_i386 -r -o $(BUILD)/c/progs/$*.all.o $(CRT0) $<
 	ld $(LDFLAGS_C) -o $@ $(BUILD)/c/progs/$*.all.o $(LIBC_IMP)
@@ -369,7 +389,7 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 #   -o  перезаписывать существующий файл без вопросов
 #   mmd -D s  каталог уже есть — пропустить (без -D mmd спрашивает, что
 #             делать, и ждёт ответа с клавиатуры: make «зависает»)
-$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(LIBC_DLL) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) | $(DISK_IMG)
+$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(LIBC_DLL) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) $(BASIC_C) $(BASIC_H) $(BASIC_BAS) | $(DISK_IMG)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	mcopy -o -i $(FATVOL) $(ULIB_DLL) ::USER.DLL
@@ -383,6 +403,9 @@ $(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(LIBC_DLL)
 	mcopy -o -i $(FATVOL) $(TCCROOT)/include/sys/*.h ::TCC/INCLUDE/SYS/
 	mcopy -o -i $(FATVOL) $(TCC_LIBS) ::TCC/LIB/
 	mcopy -o -i $(FATVOL) $(SAMPLES) c/progs/*.c ::SRC/
+	mmd -D s -i $(FATVOL) ::SRC/BASIC ::BAS 2>/dev/null || true
+	mcopy -o -i $(FATVOL) $(BASIC_C) $(BASIC_H) ::SRC/BASIC/
+	mcopy -o -i $(FATVOL) $(BASIC_BAS) ::BAS/
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"
 

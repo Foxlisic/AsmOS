@@ -99,6 +99,7 @@ selftest:
         call    selftest_c
         call    selftest_tcc
         call    selftest_dll
+        call    selftest_basic
         call    selftest_vga
         call    selftest_mouse
         call    selftest_wm

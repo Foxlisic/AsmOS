@@ -1046,6 +1046,7 @@ selftest_wm:
         je      .ui_code_ok
         KPRINTF `  uitest exit code %d\n`, dword [st_ui_code]
 .ui_code_ok:
+        call    st_basic_wm             ; IDE Бейсика (шаг 33)
 
         ; --- Рабочий стол (шаг 19): панель задач, развернуть/свернуть, меню ---
         call    wm_flush
