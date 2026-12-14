@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 26
+;  AsmOS — шаг 29
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -254,6 +254,12 @@ print_system_info:
         mov     edx, [cpu_names - CPU_386 * 4 + eax * 4]
 .cpu:
         KPRINTF `  CPU        : %s\n`, edx
+        mov     edx, str_fpu_none
+        cmp     byte [fpu_present], 0
+        je      .fpu
+        mov     edx, str_fpu_387
+.fpu:
+        KPRINTF `  FPU        : %s\n`, edx
 
         movzx   eax, byte [ebx + boot_info.a20_method]
         cmp     eax, A20_FAST
@@ -402,6 +408,7 @@ print_system_info:
 %include "kernel/fatw.inc.asm"
 %include "kernel/fsck.inc.asm"
 %include "kernel/sched.inc.asm"
+%include "kernel/fpu.inc.asm"
 %include "kernel/syscall.inc.asm"
 %include "kernel/pipe.inc.asm"
 %include "kernel/progs.inc.asm"
@@ -425,6 +432,9 @@ print_system_info:
   %include "kernel/selftest.inc.asm"
   %include "kernel/proctest.inc.asm"
   %include "kernel/exectest.inc.asm"
+  %include "kernel/fputest.inc.asm"
+  %include "kernel/argtest.inc.asm"
+  %include "kernel/ctest.inc.asm"
   %include "kernel/vgatest.inc.asm"
   %include "kernel/mousetest.inc.asm"
   %include "kernel/wmtest.inc.asm"
@@ -447,6 +457,8 @@ str_color         db 'color', 0
 str_mono          db 'monochrome', 0
 str_cpu_386       db 'Intel 80386 (or compatible)', 0
 str_cpu_486       db '486 or newer', 0
+str_fpu_387       db '387-compatible, per-process state, lazy switching', 0
+str_fpu_none      db 'none (FPU instructions terminate the program)', 0
 str_a20_already   db 'was already on', 0
 str_a20_bios      db 'enabled by BIOS INT 15h', 0
 str_a20_kbc       db 'enabled by keyboard controller', 0

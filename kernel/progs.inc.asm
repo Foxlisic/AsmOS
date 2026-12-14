@@ -17,7 +17,7 @@ endstruc
 
 ; Список программ. Чтобы добавить свою: user/имя.asm и имя — сюда
 %define PROGRAM_LIST hello, tick, spin, keys, memhog, stack, files, \
-                     systest, nullptr, kread, cli
+                     systest, nullptr, kread, cli, fpu, fpuspin, fpuerr
 
 ; Таблица описаний (по 12 байт) и образы — два прохода по одному списку
 %macro PROG_TABLE 1-*

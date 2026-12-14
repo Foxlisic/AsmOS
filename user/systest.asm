@@ -92,12 +92,14 @@ start:
         ; 14. нет такой программы
         mov     ebx, noprog
         xor     ecx, ecx                ; вывод — на консоль, ждать будем
+        xor     edx, edx                ; без аргументов (шаг 28)
         SYSCALL SYS_SPAWN
         CHECK   14, -E_NOPROC
 ..@user_systest.spawn_hello:
         ; 15. запустить hello и дождаться: код 0
         mov     ebx, hello
         xor     ecx, ecx
+        xor     edx, edx                ; без аргументов (шаг 28)
         SYSCALL SYS_SPAWN
         test    eax, eax
         jg      .c16
@@ -218,6 +220,7 @@ start:
         js      .c29_bad
         mov     ebx, hello
         mov     ecx, esi
+        xor     edx, edx                ; без аргументов (шаг 28)
         SYSCALL SYS_SPAWN
         test    eax, eax
         jle     .c29_bad
@@ -247,6 +250,7 @@ start:
 .c30:   ; 30. ждать, не ожидая: spin ещё работает — -E_AGAIN; убить
         mov     ebx, spin
         xor     ecx, ecx
+        xor     edx, edx                ; без аргументов (шаг 28)
         SYSCALL SYS_SPAWN
         mov     esi, eax
         mov     ebx, esi
@@ -262,8 +266,122 @@ start:
         ; 32. запуск с чужим «каналом» (STDOUT) — -E_BADFD
         mov     ebx, hello
         mov     ecx, STDOUT
+        xor     edx, edx                ; без аргументов (шаг 28)
         SYSCALL SYS_SPAWN
         CHECK   32, -E_BADFD
+..@user_systest.args:
+        ; 33. аргументы в памяти ядра — -E_FAULT (шаг 28)
+        mov     ebx, hello
+        xor     ecx, ecx
+        mov     edx, 0x100000
+        SYSCALL SYS_SPAWN
+        CHECK   33, -E_FAULT
+        ; 34. аргументы длиннее SPAWN_ARGS_MAX - 1 — -E_INVAL
+        mov     edi, longarg
+        mov     ecx, SPAWN_ARGS_MAX
+        mov     al, 'a'
+        rep     stosb
+        mov     byte [edi], 0           ; 1024 буквы и нуль
+        mov     ebx, hello
+        xor     ecx, ecx
+        mov     edx, longarg
+        SYSCALL SYS_SPAWN
+        CHECK   34, -E_INVAL
+        ; 35. args с аргументами, вывод — в канал: код = число слов,
+        ; текст — каждое слово на своей строке
+        SYSCALL SYS_PIPE
+        mov     esi, eax
+        mov     ebx, args_prog
+        mov     ecx, esi
+        mov     edx, args_line
+        SYSCALL SYS_SPAWN
+        test    eax, eax
+        jle     .c35_bad
+        mov     ebx, eax
+        xor     ecx, ecx
+        SYSCALL SYS_WAIT
+        cmp     eax, 3
+        jne     .c35_bad
+        mov     ebx, esi
+        mov     ecx, pipebuf
+        mov     edx, PIPEBUF_SIZE - 1
+        SYSCALL SYS_READ
+        cmp     eax, args_out_len
+        jne     .c36_bad
+        push    esi
+        mov     esi, pipebuf
+        mov     edi, args_out
+        mov     ecx, args_out_len
+        repe    cmpsb
+        pop     esi
+        jne     .c36_bad
+        mov     ebx, esi                ; канал — DT_PIPE
+        mov     ecx, st
+        SYSCALL SYS_FSTAT
+        movzx   eax, byte [st + fstat.type]
+        cmp     eax, DT_PIPE
+        jne     .c36_bad
+        mov     ebx, esi
+        SYSCALL SYS_CLOSE
+        jmp     .c37
+.c35_bad:
+        mov     ebx, 35
+        jmp     fail
+.c36_bad:
+        mov     ebx, 36
+        jmp     fail
+.c42_bad:
+        mov     ebx, 42
+        jmp     fail
+.c37:   ; 37. SYS_FSTAT: STDOUT — устройство; плохой fd и буфер (шаг 28)
+        mov     ebx, STDOUT
+        mov     ecx, st
+        SYSCALL SYS_FSTAT
+        CHECK   37, 0
+        movzx   eax, byte [st + fstat.type]
+        CHECK   38, DT_CHAR
+        mov     ebx, 9
+        mov     ecx, st
+        SYSCALL SYS_FSTAT
+        CHECK   39, -E_BADFD
+        mov     ebx, STDOUT
+        mov     ecx, 0x100000
+        SYSCALL SYS_FSTAT
+        CHECK   40, -E_FAULT
+        ; 41. каталог /BIN: DT_DIR
+        mov     ebx, bindir
+        mov     ecx, O_READ
+        SYSCALL SYS_OPEN
+        mov     esi, eax
+        mov     ebx, esi
+        mov     ecx, st
+        SYSCALL SYS_FSTAT
+        movzx   eax, byte [st + fstat.type]
+        CHECK   41, DT_DIR
+        mov     ebx, esi
+        SYSCALL SYS_CLOSE
+        ; 42. аргументы почти предельной длины (1022 байта): 1020 букв,
+        ; пробел, «b» — два слова; вывод — в канал, его закрываем
+        mov     edi, longarg
+        mov     ecx, 1020
+        mov     al, 'a'
+        rep     stosb
+        mov     dword [edi], ' b'       ; « b» и нуль
+        SYSCALL SYS_PIPE
+        mov     esi, eax
+        mov     ebx, args_prog
+        mov     ecx, esi
+        mov     edx, longarg
+        SYSCALL SYS_SPAWN
+        test    eax, eax
+        jle     .c42_bad
+        mov     ebx, eax
+        xor     ecx, ecx
+        SYSCALL SYS_WAIT
+        cmp     eax, 2
+        jne     .c42_bad
+        mov     ebx, esi
+        SYSCALL SYS_CLOSE
         PRINT   `systest: all checks passed\n`
 ..@user_systest.exit:
         EXIT    0
@@ -281,10 +399,17 @@ nofile  db      `/NO/SUCH.TXT`, 0
 noprog  db      `nosuch`, 0
 hello   db      `hello`, 0
 spin    db      `spin`, 0
+args_prog db    `args`, 0
+args_line db    ` x  "y z"\\" q`, 0   ; три слова: «x», «y z"», «q»
+args_out db     `argv[0] = args\nargv[1] = x\nargv[2] = y z"\nargv[3] = q\n`
+args_out_len equ $ - args_out
 bindir  db      `/BIN`, 0
 
         section .bss
 now     resb    datetime_size
 de      resb    dirent_size
-pipebuf resb    64
+PIPEBUF_SIZE equ 128
+pipebuf resb    PIPEBUF_SIZE
+st      resb    fstat_size
+longarg resb    SPAWN_ARGS_MAX + 1
         PE_END

@@ -940,7 +940,7 @@ str_cmd_run     db 'run', 0
 str_cmd_ps      db 'ps', 0
 str_cmd_kill    db 'kill', 0
 str_help_progs  db 'built-in ring 3 programs', 0
-str_help_run    db 'run <program> [&] - start a process (& - in background, Ctrl+C stops)', 0
+str_help_run    db 'run <program> [args] [&] - start a process (& - in background, Ctrl+C stops)', 0
 str_help_ps     db 'process table', 0
 str_help_kill   db 'kill <pid> - terminate a process', 0
 str_help_help   db 'this list', 0

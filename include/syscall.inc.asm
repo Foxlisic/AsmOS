@@ -27,7 +27,8 @@ SYS_TIME        equ 8       ;                                     -> мс с з�
 SYS_SBRK        equ 9       ; EBX = прирост кучи (может быть < 0) -> старый конец
 SYS_SPAWN       equ 10      ; EBX -> имя программы или путь к .EXE,
                             ; ECX = 0 / fd канала (вывод потомка — в канал) /
-                            ; SPAWN_DETACHED (ждать не будем) -> pid
+                            ; SPAWN_DETACHED (ждать не будем),
+                            ; EDX -> строка аргументов или 0 (шаг 28) -> pid
 SYS_WAIT        equ 11      ; EBX = pid потомка, ECX = 0 / WAIT_NOHANG
                             ;                                     -> его код возврата
 SYS_KILL        equ 12      ; EBX = pid
@@ -50,10 +51,16 @@ SYS_WIN_POPUP   equ 23      ; EBX = id хозяина, ECX = x | y << 16 (в е�
                             ; высота якоря -> id всплывающего окна (шаг 25)
 SYS_WIN_TIMER   equ 24      ; EBX = id окна, ECX = таймер 0..7, EDX = мс
                             ; (0 — остановить) -> 0 (шаг 26); окну — WE_TIMER
-SYS_COUNT       equ 25
+SYS_FSTAT       equ 25      ; EBX = fd, ECX -> fstat (шаг 28)      -> 0
+SYS_COUNT       equ 26
 WIN_TIMERS      equ 8       ; таймеров у окна; 7 — у библиотеки USER
 
 SPAWN_DETACHED  equ -1      ; SYS_SPAWN: потомка уберёт ядро, вывод — на консоль
+SPAWN_ARGS_MAX  equ 1024    ; SYS_SPAWN: строка аргументов — до 1023 байт и нуль
+; Программа получает при запуске (шаг 28): EBX -> имя, как её запустили
+; (ASCIIZ), ECX -> строка аргументов (ASCIIZ, может быть пустой). Обе
+; строки — на вершине её стека, ESP — под ними (кратен 16). Разбирает
+; строку на слова сама программа: lib.inc.asm — arg_next, Си — crt0.
 WAIT_NOHANG     equ 1       ; SYS_WAIT: ещё работает — -E_AGAIN, не ждать
 
 ; --- Режимы открытия (SYS_OPEN) ---------------------------------------------
@@ -111,6 +118,21 @@ struc dirent
 endstruc
 DT_FILE         equ 1
 DT_DIR          equ 2
+DT_CHAR         equ 3       ; SYS_FSTAT: консоль или клавиатура (шаг 28)
+DT_PIPE         equ 4       ; SYS_FSTAT: канал
+
+; SYS_FSTAT (шаг 28): сведения об открытом дескрипторе. Первые поля — как
+; у dirent. Файл: размер и позиция; каталог: размер 0, позиция — курсор;
+; консоль, клавиатура, канал — только тип
+struc fstat
+.size       resd 1      ; байт (у каталога и устройств 0)
+.type       resb 1      ; DT_FILE / DT_DIR / DT_CHAR / DT_PIPE
+.attr       resb 1      ; атрибуты FAT
+.mdate      resw 1      ; дата и время изменения в формате FAT
+.mtime      resw 1
+.pad        resw 1
+.position   resd 1      ; файл: текущая позиция
+endstruc
 
 struc datetime
 .year       resw 1

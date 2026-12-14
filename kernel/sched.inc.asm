@@ -39,6 +39,7 @@ PROC_FDS            equ 16              ; дескрипторов файлов 
 PROC_KSTACK_PAGES   equ 2               ; стек ядра — 8 КиБ
 PROC_NAME_LEN       equ 16
 SCHED_QUANTUM       equ 5               ; квант — 5 тиков (50 мс)
+FPU_STATE_SIZE      equ 108             ; состояние FPU: FNSAVE/FRSTOR (шаг 27)
 
 ; Состояния
 P_UNUSED            equ 0
@@ -70,12 +71,15 @@ struc proc
 .wake_tick      resd 1                  ; 0 — без срока
 .wake_reason    resd 1
 .killed         resd 1                  ; 1 — убить при возврате в кольцо 3
+.kill_code      resd 1                  ; с каким кодом (0 — EXIT_KILLED)
 .autoreap       resd 1                  ; 1 — ядро уберёт зомби само
 .ticks          resd 1                  ; тиков процессора
 .slice          resd 1                  ; остаток кванта
 .brk_start      resd 1                  ; куча программы (SYS_SBRK)
 .brk            resd 1
 .wm_chan        resd 1                  ; канал: события его окон (адрес поля)
+.fpu_used       resd 1                  ; 1 — уже выполнял команды FPU
+.fpu            resb FPU_STATE_SIZE     ; его состояние FPU, пока он не владелец
 .fds            resd PROC_FDS
 .name           resb PROC_NAME_LEN
 endstruc
@@ -109,14 +113,9 @@ sched_init:
 ..@sched_init.tick_hook:
         mov     edx, sched_tick
         call    timer_add_hook
-        ; Сопроцессора процессам пока не даём: его состояние планировщик
-        ; не сохраняет. CR0.EM = 1 — команда FPU даёт исключение #NM,
-        ; и программа, которая попробует считать с плавающей точкой,
-        ; завершится с понятной ошибкой, а не испортит чужие регистры
-..@sched_init.fpu_off:
-        mov     eax, cr0
-        or      eax, CR0_EM
-        mov     cr0, eax
+        ; Сопроцессор: у каждого процесса своё состояние, переключение
+        ; ленивое (kernel/fpu.inc.asm, шаг 27)
+        call    fpu_init
         popad
         ret
 
@@ -199,6 +198,7 @@ sched_switch:
         mov     [esi + proc.esp], esp   ; здесь ESI вернётся к работе
 ..@sched_switch.cur:
         mov     [cur_proc], edi
+        call    fpu_switch_to           ; CR0.TS: FPU его или нет
 ..@sched_switch.dir_check:
         mov     eax, [edi + proc.page_dir]
         mov     ecx, cr3
@@ -331,7 +331,11 @@ sched_user_return:
         cmp     dword [esi + proc.killed], 0
         je      .resched
 ..@sched_user_return.killed:
+        mov     eax, [esi + proc.kill_code] ; ошибка FPU (шаг 27) или
+        test    eax, eax                ; просто убит
+        jnz     .exit
         mov     eax, EXIT_KILLED
+.exit:
         jmp     proc_exit               ; не возвращается
 .resched:
         cmp     byte [need_resched], 0
@@ -354,7 +358,8 @@ sched_yield:
 ; ============================================================================
 
 ; ----------------------------------------------------------------------------
-;  proc_spawn — запустить программу
+;  proc_spawn — запустить программу (без аргументов)
+;  proc_spawn_args — то же, EBX -> строка аргументов в ядре или 0 (шаг 28)
 ;  Вход: ESI -> имя встроенной программы или путь к файлу PE,
 ;        EAX = FILE_ID каталога для относительного пути (0 — корень),
 ;        EDX = pid родителя, ECX = 1 — уберёт ядро (родитель ждать не будет)
@@ -370,6 +375,8 @@ sched_yield:
 ;  4. Каталог страниц: копия записей ядра 0..255, остальное пусто.
 ;  5. Заголовки и секции — в кадры с USER_BASE (pe_map).
 ;  6. Стек: одна страница под USER_STACK_TOP, остальное — по требованию.
+;     На её вершине — имя (как запустили) и строка аргументов; при входе
+;     EBX и ECX указывают на них, ESP — под ними (шаг 28).
 ;  7. Стек ядра, а на нём — кадр прерывания, как будто процесс вошёл в
 ;     ядро из своей точки входа, и кадр sched_switch с адресом
 ;     возврата proc_first_run. Первый же sched_switch на этот процесс
@@ -379,16 +386,31 @@ SP_NAME         equ 0                   ; локальные переменны�
 SP_BUF          equ 4                   ; (на стеке над кадром PUSHAD)
 SP_SIZE         equ 8
 SP_OWNED        equ 12
-SP_REGS         equ 16                  ; кадр PUSHAD
+SP_UESP         equ 16                  ; начальные ESP, EBX, ECX программы
+SP_UNAME        equ 20                  ; (шаг 28)
+SP_UARGS        equ 24
+SP_REGS         equ 28                  ; кадр PUSHAD
 SP_EAX          equ SP_REGS + 28
 SP_ECX          equ SP_REGS + 24
 SP_EDX          equ SP_REGS + 20
+SP_EBX          equ SP_REGS + 16
+SP_ESI          equ SP_REGS + 4
 
 proc_spawn:
+        push    ebx
+        xor     ebx, ebx                ; аргументов нет
+        call    proc_spawn_args
+        pop     ebx                     ; POP флагов не меняет
+        ret
+
+proc_spawn_args:
         pushad
         call    exec_open               ; EAX = образ, ECX, EDX, EBX
 ..@proc_spawn.found:
         jc      .fail_code
+        push    dword 0                 ; SP_UARGS
+        push    dword 0                 ; SP_UNAME
+        push    dword USER_STACK_TOP    ; SP_UESP
         push    edx                     ; SP_OWNED
         push    ecx                     ; SP_SIZE
         push    eax                     ; SP_BUF
@@ -437,8 +459,23 @@ proc_spawn:
         ; --- Стек программы: первая страница ---
 ..@proc_spawn.user_stack:
         mov     edi, USER_STACK_TOP - PAGE_SIZE
-        call    proc_map_zero
-        jc      .free
+        call    proc_map_zero           ; EAX = кадр (ядро видит его «один
+        jc      .free                   ; в один»)
+        ; Строки — на вершину страницы: сначала аргументы, под ними имя
+..@proc_spawn.args:
+        push    esi                     ; ESI = точка входа — сохранить
+        lea     edi, [eax + PAGE_SIZE]  ; EDI — вершина (= USER_STACK_TOP)
+        mov     esi, [esp + 4 + SP_EBX]
+        mov     ecx, SPAWN_ARGS_MAX - 1
+        call    .push_str
+        mov     [esp + 4 + SP_UARGS], edx
+        mov     esi, [esp + 4 + SP_ESI]
+        mov     ecx, SYS_PATH_MAX - 1
+        call    .push_str
+        mov     [esp + 4 + SP_UNAME], edx
+        and     edx, ~15                ; ESP — кратен 16 (для Си)
+        mov     [esp + 4 + SP_UESP], edx
+        pop     esi
         ; --- Стек ядра ---
 ..@proc_spawn.kstack:
         mov     ecx, PROC_KSTACK_PAGES
@@ -463,7 +500,12 @@ proc_spawn:
         mov     [edi + int_frame.eip], esi
         mov     dword [edi + int_frame.cs], USER_CS
         mov     dword [edi + int_frame.eflags], EFLAGS_IF | 2 ; бит 1 всегда 1
-        mov     dword [edi + int_frame.user_esp], USER_STACK_TOP
+        mov     eax, [esp + SP_UESP]
+        mov     [edi + int_frame.user_esp], eax
+        mov     eax, [esp + SP_UNAME]   ; EBX -> имя, ECX -> аргументы
+        mov     [edi + int_frame.ebx], eax
+        mov     eax, [esp + SP_UARGS]
+        mov     [edi + int_frame.ecx], eax
         mov     dword [edi + int_frame.user_ss], USER_DS
         ; Под ним — кадр sched_switch: EDI, ESI, EBX, EBP и адрес возврата
 ..@proc_spawn.switch_frame:
@@ -523,6 +565,37 @@ proc_spawn:
         popad
         stc
         ret
+; .push_str: положить строку ESI (0 — пустая, не длиннее ECX байт без
+; нуля) под адрес EDI ядра — в верхнюю страницу стека программы.
+; Выход: EDI -> начало строки, EDX = её адрес в пространстве программы.
+; Страница стека — одна, строк две: 1024 + 256 байт в неё помещаются
+.push_str:
+        push    eax
+        push    ecx
+        xor     eax, eax                ; длина (без нуля), не больше ECX
+        test    esi, esi
+        jz      .len_done
+.len:
+        cmp     byte [esi + eax], 0
+        je      .len_done
+        inc     eax
+        cmp     eax, ecx
+        jb      .len
+.len_done:
+        dec     edi
+        mov     byte [edi], 0           ; нуль (длинная — обрезается)
+        sub     edi, eax
+        mov     ecx, eax
+        push    edi
+        rep     movsb
+        pop     edi
+        mov     edx, edi                ; адрес у программы: смещение в
+        and     edx, PAGE_SIZE - 1      ; странице + адрес страницы
+        add     edx, USER_STACK_TOP - PAGE_SIZE
+        pop     ecx
+        pop     eax
+        ret
+
 ; Отдать буфер с образом файла (встроенный образ — не наш). Вызывается
 ; из proc_spawn: локальные переменные — над адресом возврата
 .release:
@@ -642,7 +715,8 @@ proc_free_user:
 ; ----------------------------------------------------------------------------
 proc_free:
         pushad
-        call    proc_free_user
+        call    fpu_forget              ; (proc_exit уже сделал; на всякий
+        call    proc_free_user          ; случай: proc уйдёт в кучу)
         mov     eax, [ebx + proc.page_dir]
         test    eax, eax
         jz      .no_dir
@@ -721,6 +795,7 @@ proc_exit:
         cli
 ..@proc_exit.windows:
         call    wm_proc_exit            ; окна процесса — убрать
+        call    fpu_forget              ; его состояние FPU больше не нужно
 ..@proc_exit.free_user:
         call    proc_free_user
         ; Потомки становятся сиротами: их уберёт ядро

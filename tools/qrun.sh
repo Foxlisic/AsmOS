@@ -16,7 +16,7 @@
 #    -T сек        предельное время работы QEMU (120)
 #
 #  Действия (по порядку):
-#    type:текст    набрать текст (латиница, цифры, пробел, - / . , _ & " ! ~ =)
+#    type:текст    набрать текст (латиница, цифры, пробел, - / . , _ & " ! ~ = \)
 #    key:имя       клавиша по имени QEMU: ret, esc, backspace, tab, f12,
 #                  up, down, ctrl-c, shift-a ...
 #    sleep:сек     подождать (можно дробное: sleep:0.5)
@@ -84,6 +84,7 @@ keyname() {
         '"') echo shift-apostrophe ;;  "~") echo shift-grave_accent ;;
         ":") echo shift-semicolon ;;   ";") echo semicolon ;;
         "*") echo shift-8 ;;  "+") echo shift-equal ;;
+        '\') echo backslash ;;                  # шаг 29: аргументы с \"
         [A-Z]) echo "shift-${1,,}" ;;
         *) echo "$1" ;;
     esac
@@ -130,7 +131,7 @@ script() {
     echo quit
 }
 
-script "$@" | timeout "$LIMIT" qemu-system-i386 -cpu 486 -m 16M -boot c \
+script "$@" | timeout "$LIMIT" qemu-system-i386 -cpu 486 -m 64M -boot c \
     -rtc base=localtime -display none -monitor stdio \
     -debugcon file:"$LOG" \
     -drive file=$IMG,format=raw,if=none,id=hd0 \

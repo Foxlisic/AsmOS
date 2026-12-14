@@ -282,3 +282,127 @@ print_int:
         call    print_uint
         pop     eax
         ret
+
+; ============================================================================
+;  Аргументы (шаг 28)
+;
+;  При запуске EBX -> имя программы (как её запустили), ECX -> строка
+;  аргументов: всё, что после имени («run prog a "b c"» — «a "b c"»).
+;  Обе строки лежат на вершине стека программы — запомните указатели,
+;  если регистры понадобятся. На слова строку делит arg_next; те же
+;  правила будут у crt0 программ на Си:
+;    - слова разделяются пробелами и табуляциями;
+;    - "..." — часть слова с пробелами внутри; сами кавычки в слово не
+;      входят (a"b c"d — одно слово «ab cd», "" — пустое слово);
+;    - \" — кавычка в слове; остальные \ — обычные символы (пути).
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+;  arg_next — следующее слово строки аргументов
+;  Вход: ESI -> где продолжить, EDI -> буфер, ECX = размер буфера (с нулём)
+;  Выход: CF = 0 — слово в буфере (ASCIIZ, длинное — обрезано), EAX =
+;         длина, ESI — за словом; CF = 1 — слов больше нет (EAX = 0).
+;  Остальные регистры сохраняются.
+; ----------------------------------------------------------------------------
+arg_next:
+        push    ecx
+        push    edx
+        push    edi
+        dec     ecx                     ; место под нуль
+        xor     edx, edx                ; EDX = длина слова
+        xor     ah, ah                  ; AH = 1 — внутри кавычек
+.skip:
+        mov     al, [esi]
+        cmp     al, ' '
+        je      .blank
+        cmp     al, 9
+        jne     .start
+.blank:
+        inc     esi
+        jmp     .skip
+.start:
+        test    al, al
+        jz      .none
+.char:
+        mov     al, [esi]
+        test    al, al
+        jz      .end
+        test    ah, ah
+        jnz     .quoted
+        cmp     al, ' '                 ; вне кавычек пробел — конец слова
+        je      .end
+        cmp     al, 9
+        je      .end
+.quoted:
+        inc     esi
+        cmp     al, '"'
+        jne     .backslash
+        xor     ah, 1                   ; кавычка: внутрь / наружу
+        jmp     .char
+.backslash:
+        cmp     al, '\'
+        jne     .store
+        cmp     byte [esi], '"'
+        jne     .store
+        mov     al, '"'                 ; \" — кавычка как символ
+        inc     esi
+.store:
+        cmp     edx, ecx
+        jae     .char                   ; буфер полон: дальше — мимо
+        stosb
+        inc     edx
+        jmp     .char
+.end:
+        mov     byte [edi], 0
+        mov     eax, edx
+        pop     edi
+        pop     edx
+        pop     ecx
+        clc
+        ret
+.none:
+        xor     eax, eax
+        pop     edi
+        pop     edx
+        pop     ecx
+        stc
+        ret
+
+; ----------------------------------------------------------------------------
+;  parse_uint — десятичное число без знака из строки
+;  Вход: ESI -> строка. Выход: CF = 0 — EAX = число (вся строка — цифры,
+;  хотя бы одна, без переполнения); CF = 1 — не число. Регистры сохраняются.
+; ----------------------------------------------------------------------------
+parse_uint:
+        push    ecx
+        push    edx
+        push    esi
+        xor     eax, eax
+        cmp     byte [esi], 0
+        je      .bad
+.digit:
+        movzx   ecx, byte [esi]
+        test    ecx, ecx
+        jz      .ok
+        sub     ecx, '0'
+        cmp     ecx, 9
+        ja      .bad
+        mov     edx, 10
+        mul     edx
+        jc      .bad
+        add     eax, ecx
+        jc      .bad
+        inc     esi
+        jmp     .digit
+.ok:
+        pop     esi
+        pop     edx
+        pop     ecx
+        clc
+        ret
+.bad:
+        pop     esi
+        pop     edx
+        pop     ecx
+        stc
+        ret

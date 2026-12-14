@@ -1,7 +1,8 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 26: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 29: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
+#          + программы на Си (c/progs/*.c, gcc + ld, libc из c/lib) — в /BIN
 #          + библиотека USER (ulib/user.asm) — в ядре, в каждом процессе
 #          + файлы из files/ (в том числе MENU.TXT — меню рабочего стола)
 #
@@ -10,7 +11,8 @@
 #
 #  Используются только стандартные инструменты:
 #    nasm, dd, sfdisk (util-linux), mkfs.fat (dosfstools),
-#    mcopy/mdir/mshowfat (mtools), fsck.fat (dosfstools), qemu-system-i386, cmp
+#    mcopy/mdir/mshowfat (mtools), fsck.fat (dosfstools), qemu-system-i386, cmp;
+#    для программ на Си (шаг 29) — gcc, ld, ar, objdump (binutils)
 #
 #  Цели:
 #    make            — собрать образ диска и скопировать на него файлы
@@ -51,7 +53,7 @@ QEMU      := qemu-system-i386
 # -rtc base=localtime: в часах CMOS — местное время, как на PC с DOS и
 # Windows (по умолчанию QEMU ставит UTC, и даты файлов, созданных ядром,
 # разошлись бы с датами файлов, скопированных mtools)
-QEMUFLAGS := -cpu 486 -m 16M -boot c -rtc base=localtime
+QEMUFLAGS := -cpu 486 -m 64M -boot c -rtc base=localtime
 
 # Звук системного динамика. По умолчанию QEMU его не выводит: динамику
 # нужен звуковой драйвер хоста. AUDIO=1 подключает PulseAudio (в Ubuntu
@@ -176,6 +178,65 @@ $(ULIB_BIN): ulib/user.asm $(wildcard ulib/*.inc.asm) $(COMMON_INC) | $(BUILD)/u
 $(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) $(ULIB_BIN) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(KERNELFLAGS) $< -o $@
 
+# --- Программы на Си (шаг 29) ------------------------------------------------
+# Ядро и системные библиотеки — только NASM; программы с диска можно писать
+# на чём угодно. gcc собирает код для 386 (-march=i386) без своей среды
+# (-ffreestanding -nostdinc: заголовки — c/include), ld -m i386pe по
+# сценарию c/asmos.ld собирает файл PE32 под загрузчик ядра. libc — своя
+# (c/lib): crt0 и setjmp на NASM, остальное на Си. libgcc не нужна:
+# 64-битное деление — c/lib/divdi3.c.
+# Каждая c/progs/<имя>.c — программа /BIN/<ИМЯ>.EXE (только на диске).
+# После компоновки — проверка: ни одной команды новее 386 (на DE0-CV их нет).
+CC        := gcc
+C_INC     := $(wildcard c/include/*.h)
+CFLAGS_C  := -m32 -march=i386 -mtune=i386 -ffreestanding -nostdinc -isystem c/include \
+             -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables \
+             -fno-unwind-tables -O2 -std=gnu11 -Wall -Wextra
+# libc: без подстановки встроенных функций — иначе gcc превратит цикл
+# внутри memset в вызов memset (бесконечная рекурсия)
+CFLAGS_LIBC := $(CFLAGS_C) -fno-builtin -fno-tree-loop-distribute-patterns
+LDFLAGS_C := -m i386pe -T c/asmos.ld --image-base 0x40000000 --subsystem native \
+             --section-alignment 4096 --file-alignment 512 -s --disable-reloc-section -nostdlib
+LIBC_C    := $(wildcard c/lib/*.c)
+LIBC_ASM  := $(filter-out c/lib/crt0.asm,$(wildcard c/lib/*.asm))
+LIBC_OBJ  := $(patsubst c/lib/%.c,$(BUILD)/c/lib/%.o,$(LIBC_C)) \
+             $(patsubst c/lib/%.asm,$(BUILD)/c/lib/%.o,$(LIBC_ASM))
+LIBC      := $(BUILD)/c/libc.a
+CRT0      := $(BUILD)/c/lib/crt0.o
+C_SRC     := $(wildcard c/progs/*.c)
+C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC))
+# Команды 486 и новее (и FPU P6): их не должно быть в программах
+NOT386    := '\b(bswap|cmpxchg|xadd|cpuid|invlpg|wbinvd|invd|rdtsc|rdmsr|wrmsr|cmov[a-z]*|fcmov[a-z]*|f[u]?comip?|sysenter|sysexit|movbe|popcnt|lzcnt)\b'
+
+# Объектные файлы — не промежуточные: make не должен их удалять
+.SECONDARY: $(CRT0) $(patsubst c/progs/%.c,$(BUILD)/c/progs/%.o,$(C_SRC))
+
+$(BUILD)/c/lib $(BUILD)/c/progs:
+	mkdir -p $@
+
+$(BUILD)/c/lib/%.o: c/lib/%.c $(C_INC) | $(BUILD)/c/lib
+	$(CC) $(CFLAGS_LIBC) -c $< -o $@
+
+$(BUILD)/c/lib/%.o: c/lib/%.asm | $(BUILD)/c/lib
+	$(NASM) -f elf32 -w+all $< -o $@
+
+$(LIBC): $(LIBC_OBJ)
+	rm -f $@
+	ar rcs $@ $^
+
+$(BUILD)/c/progs/%.o: c/progs/%.c $(C_INC) | $(BUILD)/c/progs
+	$(CC) $(CFLAGS_C) -c $< -o $@
+
+# Два прохода ld: сначала в формате ELF (-r) — crt0, программа и нужные
+# модули libc.a в один объект (архив ELF ld понимает только в режиме ELF),
+# затем этот объект — в PE
+$(BUILD)/c/%.exe: $(BUILD)/c/progs/%.o $(CRT0) $(LIBC) c/asmos.ld
+	ld -m elf_i386 -r -o $(BUILD)/c/progs/$*.all.o $(CRT0) $< $(LIBC)
+	ld $(LDFLAGS_C) -o $@ $(BUILD)/c/progs/$*.all.o
+	@if objdump -d $@ | grep -E -w -q $(NOT386); then \
+	    objdump -d $@ | grep -E -w $(NOT386) | head; \
+	    echo "$@: команды новее 386"; rm -f $@; exit 1; fi
+
 # --- Образ раздела FAT16 -----------------------------------------------------
 # 1. Пустой файл размером с раздел.
 # 2. mkfs.fat создаёт файловую систему. Важные ключи:
@@ -217,11 +278,11 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 #   -o  перезаписывать существующий файл без вопросов
 #   mmd -D s  каталог уже есть — пропустить (без -D mmd спрашивает, что
 #             делать, и ждёт ответа с клавиатуры: make «зависает»)
-$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) | $(DISK_IMG)
+$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(C_BIN) | $(DISK_IMG)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	mmd -D s -i $(FATVOL) ::BIN 2>/dev/null || true
-	for f in $(USER_BIN); do \
+	for f in $(USER_BIN) $(C_BIN); do \
 	    mcopy -o -i $(FATVOL) $$f ::BIN/$$(basename $$f | tr a-z A-Z); \
 	done
 	touch $@
@@ -354,7 +415,7 @@ SCHEMA_AWK    := tools/schema/schema.awk
 SCHEMA_VIEWER := tools/schema/viewer.html
 SCHEMA_LABELS := $(BUILD)/labels.txt
 SCHEMA_DATA   := $(BUILD)/schema_data.js
-ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm ulib/*.asm)
+ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm ulib/*.asm c/lib/*.asm)
 
 schema: $(SCHEMA_HTML)
 

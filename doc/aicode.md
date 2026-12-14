@@ -9,8 +9,14 @@ Everything needed is here; source files are the final authority
 
 - CPU: Intel 80386, 32-bit protected mode, paging. **Only 386 instructions**
   (`cpu 386` is set; NASM rejects `bswap`, `cmpxchg`, `xadd`, `cpuid`, `pause`, `cmov*`).
-- **No FPU**: `CR0.EM` is set; any x87 instruction kills the program (`#NM`, exit 0x87).
-  Use integer math (fixed point, lookup tables — see `user/clock.asm`).
+- **FPU (x87, 387 level) is available** (step 27). Every process has its own FPU state;
+  the kernel switches it lazily (`CR0.TS` + `#NM`, `FNSAVE`/`FRSTOR`), so a program that
+  never touches the FPU pays nothing. The first FPU instruction of a process starts from
+  a clean `FNINIT` state: control word `037Fh` — all exceptions **masked**, 64-bit
+  precision, round to nearest. Masked errors give infinities/NaN and set status flags.
+  If a program **unmasks** an exception and it happens, the kernel kills the program
+  with exit code **0x90** (`#MF`, delivered via IRQ 13). Machine without FPU: any x87
+  instruction kills the program (`#NM`, exit 0x87). No SSE. Example: `user/fpu.asm`.
 - Programs run in ring 3, one process per program, preemptive scheduler (50 ms quantum).
 - Executable format: PE32, image base `0x40000000`, no relocations, no imports, no DLLs.
   One built-in shared library: **USER** (GUI controls), mapped into every process at
@@ -19,6 +25,8 @@ Everything needed is here; source files are the final authority
 - Display: VGA 640×480, 16 colours. Text console 80×25 in the kernel monitor.
 - Disk: FAT16, long names supported, case-insensitive. Programs live in `/BIN`.
 - Assembler: NASM, flat binary output (`-f bin`), no linker. One `.asm` file = one program.
+- **C** (step 29): disk-only programs may be written in C — `c/progs/<name>.c` becomes
+  `/BIN/<NAME>.EXE` (gcc `-march=i386`, own libc in `c/lib`). See section 6.1.
 
 ## 2. Repository layout (what matters for programs)
 
@@ -87,6 +95,8 @@ Library in `lib.inc.asm` (all preserve registers):
 | `print` | ESI → ASCIIZ | write to STDOUT |
 | `print_char` | AL | write one char |
 | `print_uint` / `print_int` | EAX | unsigned / signed decimal |
+| `arg_next` | ESI → position in the argument string, EDI → buffer, ECX = buffer size | next word: CF=0, EAX = length, ESI advanced; CF=1 — no more words |
+| `parse_uint` | ESI → ASCIIZ | CF=0, EAX = decimal value; CF=1 — not a number |
 
 ### 3.2. How the PE file is produced (from scratch)
 
@@ -136,7 +146,7 @@ Always `test eax, eax / js error` after calls that can fail.
 | 7 | `SYS_YIELD` | — | 0 |
 | 8 | `SYS_TIME` | — | ms since boot |
 | 9 | `SYS_SBRK` | EBX = delta (signed; 0 = query) | old heap end |
-| 10 | `SYS_SPAWN` | EBX → name or path; ECX = mode (see below) | child pid |
+| 10 | `SYS_SPAWN` | EBX → name or path; ECX = mode (see below); EDX → argument string or 0 | child pid |
 | 11 | `SYS_WAIT` | EBX = pid; ECX = 0 (block) / `WAIT_NOHANG` 1 | child exit code; `-E_AGAIN` if running (NOHANG) |
 | 12 | `SYS_KILL` | EBX = pid | 0 |
 | 13 | `SYS_MKDIR` | EBX → path | 0 |
@@ -151,6 +161,7 @@ Always `test eax, eax / js error` after calls that can fail.
 | 22 | `SYS_DATETIME` | EBX → `datetime` | 0 |
 | 23 | `SYS_WIN_POPUP` | EBX = owner window id, ECX = x \| y << 16 (owner client coords), EDX = w \| h << 16, ESI = anchor height | popup window id (no frame, on top, never takes focus, not on the taskbar; placed above the anchor if it does not fit below) |
 | 24 | `SYS_WIN_TIMER` | EBX = window id, ECX = timer 0..7, EDX = period ms (0 = stop) | 0; window gets `WE_TIMER` (data = timer); not re-queued while one is unread. Timer 7 belongs to the USER library |
+| 25 | `SYS_FSTAT` | EBX = fd, ECX → `fstat` | 0 |
 
 Details:
 
@@ -166,6 +177,16 @@ Details:
   Modes in ECX: `0` = output to console, parent must `SYS_WAIT`;
   a pipe read-fd = child's STDOUT and STDERR go into that pipe;
   `SPAWN_DETACHED` (-1) = fire and forget (kernel reaps it; output to console).
+  **EDX → argument string** (ASCIIZ, ≤ 1023 bytes, else `-E_INVAL`) **or 0 — always set
+  EDX** (garbage in EDX = a bad pointer = `-E_FAULT`).
+- **Arguments (step 28)**: at entry **EBX → program name** (as it was started) and
+  **ECX → argument string** (everything after the name; empty string if none), both
+  ASCIIZ at the top of the stack; ESP is below them, 16-byte aligned. Save EBX/ECX if you
+  need them. Split into words with `arg_next` (lib.inc.asm): blanks separate, `"..."` keeps
+  spaces, `\"` is a literal quote. Monitor/terminal: `run prog a "b c" &` passes `a "b c"`.
+  Example: `user/args.asm`.
+- **`SYS_FSTAT`**: file → size, attr, date, position; dir → `DT_DIR`; console/keyboard →
+  `DT_CHAR` (3); pipe → `DT_PIPE` (4).
 - **Pipes**: 4 KiB buffer. Read never blocks (0 = empty). Write blocks while full; data is
   dropped if no reader. Detect end of output by `SYS_WAIT(pid, WAIT_NOHANG) != -E_AGAIN`,
   then drain the pipe once more. Pattern: `user/term.asm`, `cmd_run`.
@@ -174,6 +195,7 @@ Details:
 Structures (`include/syscall.inc.asm`):
 
 ```nasm
+struc fstat:    .size dd, .type db (DT_FILE 1 / DT_DIR 2 / DT_CHAR 3 / DT_PIPE 4), .attr db, .mdate dw, .mtime dw, .pad dw, .position dd
 struc dirent:   .size dd, .type db (DT_FILE 1 / DT_DIR 2), .attr db, .mdate dw, .mtime dw, .pad dw, .name 256 bytes ASCIIZ
 struc datetime: .year dw, .month db, .day db, .hour db, .minute db, .second db, .pad db
 ```
@@ -201,7 +223,8 @@ Error codes (returned negated):
 | | | 113 | `E_AGAIN` |
 
 Exit codes set by the kernel: `-1` killed (Ctrl+C, `kill`, `SYS_KILL`);
-`0x80 + vector` on a CPU exception (`0x8E` page fault, `0x8D` GP fault, `0x80` divide).
+`0x80 + vector` on a CPU exception (`0x8E` page fault, `0x8D` GP fault, `0x80` divide,
+`0x90` unmasked FPU error, `0x87` FPU instruction on a machine without FPU).
 The kernel also prints `[pid name] killed: #PF at EIP 0x400010AC, address 0x00000000` —
 the EIP maps to your code: offset in `.text` = EIP − `0x40001000`.
 
@@ -470,6 +493,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
         mov     [pfd], eax
         mov     ebx, prog_name          ; 'hello', 0
         mov     ecx, eax                ; child's STDOUT/STDERR -> pipe
+        xor     edx, edx                ; no arguments (or EDX -> 'a b c', 0)
         SYSCALL SYS_SPAWN               ; EAX = pid (or <0)
         mov     [pid], eax
 .poll:  mov     ebx, [pfd]
@@ -495,8 +519,35 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 422 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 466 tests,
    must print `SELFTEST PASSED`).
+
+### 6.1. A program in C (step 29)
+
+Kernel and system libraries are NASM only; programs on disk may be in any language.
+For C there is a host toolchain and a small libc:
+
+1. Create `c/progs/<name>.c` (name ≤ 8 chars, must not clash with a `user/*.asm`
+   program — both go to `/BIN`). `make` compiles it with
+   `gcc -m32 -march=i386 -ffreestanding -nostdinc -isystem c/include -O2`, links
+   `crt0.o + <name>.o + libc.a` with `ld -m elf_i386 -r`, then `ld -m i386pe -T c/asmos.ld`
+   into the same PE32 the loader accepts, and **fails the build if the disassembly has any
+   post-386 instruction** (cmov, bswap, cmpxchg, fcomi, ...).
+2. Standard `int main(int argc, char **argv)`. argv is split by crt0 with the `arg_next`
+   rules (blanks separate, `"..."` keeps spaces, `\"` = quote); `argv[0]` = name as run.
+   Return value / `exit()` = exit code; `exit` flushes stdio.
+3. libc headers (`c/include`): `stdio.h` (FILE with buffers, `fopen` r/w/a/+, `fseek`
+   incl. `SEEK_END`, `printf` family with `%f %e %g`, no `scanf`), `stdlib.h` (`malloc`
+   K&R over `SYS_SBRK`, `strtol`/`strtod`, `qsort`, `bsearch`, `rand`, `system`,
+   `atexit`; `getenv` → NULL), `string.h`, `ctype.h` (ASCII), `setjmp.h`, `time.h` (CMOS
+   clock as if UTC; `clock()` = ms since boot), `errno.h` (errno = kernel code: `ENOENT` 3,
+   `EBADF` 102...), `assert.h`, `stdint.h`, `stdarg.h`, `limits.h`, `stdbool.h`, and
+   **`asmos.h`** — every syscall as `sys_*()` (returns the raw kernel result, negative =
+   −code), structs `asmos_fstat`, `asmos_dirent`, `asmos_datetime`.
+4. Floating point uses the x87 FPU (step 27): `double`/`long double` work; no `math.h` yet.
+5. Not yet: `math.h`, `scanf`, `rename`, windows/USER from C (use `sys_*` directly).
+   Example: `c/progs/chello.c`; full libc self-test: `c/progs/ctest.c`
+   (`run ctest one "two three" \"q` must print `all ... checks passed`).
 
 ## 7. Autonomous testing (QEMU, no display)
 
@@ -533,7 +584,7 @@ tools/qrun.sh [-d] [-o shot.png] [-t screen.txt] [-l console.log] [-w boot_wait_
 
 | Action | Meaning |
 |---|---|
-| `type:TEXT` | type characters (letters, digits, space, `-/.,_&"!~=:;*+`) |
+| `type:TEXT` | type characters (letters, digits, space, `-/.,_&"!~=:;*+\`) |
 | `key:NAME` | one key, QEMU names: `ret`, `esc`, `backspace`, `tab`, `f12`, `up`, `ctrl-c`, `shift-a`, `alt-f4` |
 | `sleep:S` | wait S seconds (fractions allowed) |
 | `mouseto:X,Y` | move pointer to absolute screen pixel (pixel-exact on the desktop) |
@@ -610,14 +661,14 @@ Other useful checks:
   `call [ui_destroy_win]` before `win_destroy`. `ULIB_BASE` pages are read-only.
 - Coordinates in events are `word`s: load with `movzx` (or `movsx` for captured moves).
 - `WD_LINE`'s `w,h` are the end point, not a size.
-- No FPU, no 486 instructions, no SSE.
+- x87 FPU only (387 level: `FSIN`, `FCOS`, `FPREM1` are fine); no 486 instructions, no SSE.
 - 16 colours only; there is no palette syscall.
 - A program spawned with `SPAWN_DETACHED` cannot be waited for.
 - Keyboard: on the desktop STDIN is unavailable (`-E_DENIED`); use `WE_KEY`.
 - Paths are absolute; there is no `cd` for programs.
 - Stack: up to 1 MiB, but deep recursion of big frames still costs page faults — fine.
 - Big buffers: `.bss` (up to the 16 MiB image limit) or `SYS_SBRK`.
-- Total RAM in QEMU is 16 MiB; the screen buffer and each window buffer come from the
+- Total RAM in QEMU is 64 MiB (step 28; the target board DE0-CV has 64 MiB too), about 62 MiB free for programs; no swapping; the screen buffer and each window buffer come from the
   kernel heap (a 600×400 window = 240 KB).
 
 ## 9. Execution schema anchors (`doc/schema.txt`)

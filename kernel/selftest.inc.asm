@@ -94,6 +94,9 @@ selftest:
         call    selftest_fsw
         call    selftest_procs
         call    selftest_exec
+        call    selftest_fpu
+        call    selftest_args
+        call    selftest_c
         call    selftest_vga
         call    selftest_mouse
         call    selftest_wm

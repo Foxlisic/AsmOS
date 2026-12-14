@@ -1,7 +1,8 @@
 ; ============================================================================
 ;  AsmOS — user/files.asm
 ;  Файлы из программы: создать, записать 6000 байт, дописать 100,
-;  прочитать и сверить, перейти на позицию, каталог создать и удалить,
+;  прочитать и сверить, перейти на позицию, размер и позиция (SYS_FSTAT,
+;  шаг 28), каталог создать и удалить,
 ;  файл удалить. Код возврата: 0 — всё верно, иначе номер шага.
 ; ============================================================================
 %include "lib.inc.asm"
@@ -118,6 +119,21 @@ start:
         cmp     eax, [ebp + 4096]
         mov     ebx, 12
         jne     fail
+        ; 18. SYS_FSTAT (шаг 28): размер — всё записанное, тип — файл,
+        ; позиция — после чтения 4 байт с 4096
+        mov     ebx, esi
+        mov     ecx, st
+        SYSCALL SYS_FSTAT
+        STEP    18
+        cmp     dword [st + fstat.size], TOTAL
+        mov     ebx, 19
+        jne     fail
+        cmp     byte [st + fstat.type], DT_FILE
+        mov     ebx, 20
+        jne     fail
+        cmp     dword [st + fstat.position], 4100
+        mov     ebx, 21
+        jne     fail
 ..@user_files.remove_busy:
         ; 13. удалить открытый нельзя
         mov     ebx, path
@@ -146,7 +162,7 @@ start:
         mov     ebx, 17
         jne     fail
 ..@user_files.exit:
-        PRINT   `files: create, write, append, read, seek, mkdir, remove ok\n`
+        PRINT   `files: create, write, append, read, seek, fstat, mkdir, remove ok\n`
         EXIT    0
 
 fail:
@@ -158,4 +174,7 @@ fail:
 
 path    db      `/PTEST.TXT`, 0
 dir     db      `/PDIR`, 0
+
+        section .bss
+st      resb    fstat_size
         PE_END

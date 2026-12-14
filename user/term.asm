@@ -327,16 +327,41 @@ cmd_cat:
         ret
 
 ; ----------------------------------------------------------------------------
-;  cmd_run — запустить программу cmd (аргументы: «&» — в фоне)
+;  cmd_run — запустить программу cmd с аргументами (шаг 28: строка после
+;  имени, без «&»); «&» в конце — в фоне
 ;  Не в фоне: вывод через канал — сюда, ждём завершения, Ctrl+C — убить.
 ; ----------------------------------------------------------------------------
 cmd_run:
         mov     esi, [args]
-        cmp     byte [esi], '&'
-        jne     .foreground
+        mov     edi, esi                ; EDI -> конец строки
+        xor     ebp, ebp                ; EBP = 1 — в фоне
+.end:
+        cmp     byte [edi], 0
+        je      .trim
+        inc     edi
+        jmp     .end
+.trim:                                  ; с конца: пробелы и один «&»
+        cmp     edi, esi
+        je      .mode
+        mov     al, [edi - 1]
+        cmp     al, ' '
+        je      .cut
+        cmp     al, '&'
+        jne     .mode
+        test    ebp, ebp
+        jnz     .mode
+        inc     ebp
+.cut:
+        dec     edi
+        mov     byte [edi], 0
+        jmp     .trim
+.mode:
+        test    ebp, ebp
+        jz      .foreground
 ..@user_term_run.detached:
         mov     ebx, cmd
         mov     ecx, SPAWN_DETACHED
+        mov     edx, [args]             ; аргументы
         SYSCALL SYS_SPAWN
         test    eax, eax
         js      report
@@ -357,6 +382,7 @@ cmd_run:
         mov     [pipe_fd], eax
         mov     ebx, cmd
         mov     ecx, eax
+        mov     edx, [args]             ; аргументы
         SYSCALL SYS_SPAWN
         test    eax, eax
         js      .spawn_error

@@ -3,8 +3,11 @@
 ;  kernel/proccmd.inc.asm — команды монитора для процессов
 ;
 ;    progs             встроенные программы
-;    run <prog> [&]    запустить встроенную программу или файл .EXE
-;                      (путь или имя из /BIN); без & — ждать завершения (программа на
+;    run <prog> [аргументы] [&]
+;                      запустить встроенную программу или файл .EXE
+;                      (путь или имя из /BIN) с аргументами (шаг 28: строка
+;                      после имени, программе — как есть, без «&»);
+;                      без & — ждать завершения (программа на
 ;                      переднем плане: клавиатура у неё, Ctrl+C её убивает),
 ;                      с & — в фоне, монитор работает дальше
 ;    ps                таблица процессов
@@ -29,7 +32,7 @@ cmd_progs:
 .done:
         ret
 
-; run <программа> [&] — встроенная или файл PE (см. exec_open)
+; run <программа> [аргументы] [&] — встроенная или файл PE (см. exec_open)
 RUN_PATH_MAX    equ 256
 
 cmd_run:
@@ -58,16 +61,37 @@ cmd_run:
 .name_end:
         mov     byte [edi], 0
         call    skip_spaces
+        ; Остальное — аргументы (шаг 28); «&» в конце — в фоне
         xor     ebp, ebp                ; EBP = 1 — в фоне
-        cmp     byte [esi], '&'
+        mov     edi, esi
+.end:
+        cmp     byte [edi], 0
+        je      .trim
+        inc     edi
+        jmp     .end
+.trim:                                  ; EDI -> нуль: срезать пробелы и «&»
+        cmp     edi, esi
+        je      .spawn
+        mov     al, [edi - 1]
+        cmp     al, ' '
+        je      .cut
+..@cmd_run.ampersand:
+        cmp     al, '&'
         jne     .spawn
+        test    ebp, ebp                ; второй «&» — уже аргумент
+        jnz     .spawn
         inc     ebp
+.cut:
+        dec     edi
+        mov     byte [edi], 0
+        jmp     .trim
 .spawn:
+        mov     ebx, esi                ; EBX -> аргументы (может быть "")
         mov     esi, run_path
         mov     eax, [mon_cwd]          ; относительный путь — от текущего
         xor     edx, edx                ; родитель — ядро
         mov     ecx, ebp                ; фоновый — ядро уберёт само
-        call    proc_spawn
+        call    proc_spawn_args
         jc      .error
 ..@cmd_run.background:
         test    ebp, ebp
@@ -160,6 +184,18 @@ cmd_ps:
         KPRINTF `  switches: %u, idle ticks: %u, foreground: %u\n`, \
                 dword [sched_switches], dword [sched_idle_ticks], \
                 dword [foreground]
+        cmp     byte [fpu_present], 0
+        je      .no_fpu
+        xor     eax, eax                ; владелец FPU: pid или 0
+        mov     ebx, [fpu_owner]
+        test    ebx, ebx
+        jz      .fpu
+        mov     eax, [ebx + proc.pid]
+.fpu:
+        KPRINTF `  fpu: owner %u, traps %u, saves %u, restores %u, inits %u, errors %u\n`, \
+                eax, dword [fpu_traps], dword [fpu_saves], \
+                dword [fpu_restores], dword [fpu_inits], dword [fpu_errors]
+.no_fpu:
         ret
 
 ; kill <pid>

@@ -4,7 +4,8 @@ Read first:
 
 - `doc/aicode.md` — how to write, build and test programs (system facts, syscalls,
   windows, headless QEMU runner).
-- `doc/00_overview.md` — project rules (NASM only, 80386 only, Russian comments).
+- `doc/00_overview.md` — project rules (kernel and system libraries: NASM only; programs on
+  disk may be in any language — C via gcc, step 29; 80386 only; Russian comments).
 - `doc/schema.md` — the execution schema and its anchors.
 
 ## Execution schema: keep it in sync

@@ -147,19 +147,28 @@ user_check:
 ;  Вход: ESI -> строка программы, EDI -> буфер ядра (SYS_PATH_MAX байт)
 ;  Выход: CF = 1 — EAX = E_FAULT (не в памяти программы) или E_INVAL
 ;         (длиннее SYS_PATH_MAX - 1)
+;  user_strncpy — то же, размер буфера (с нулём) — в ECX (шаг 28)
 ;  Каждая страница проверяется, когда строка в неё заходит.
 ; ----------------------------------------------------------------------------
 user_strcpy:
         push    ecx
+        mov     ecx, SYS_PATH_MAX
+        call    user_strncpy
+        pop     ecx
+        ret
+
+user_strncpy:
+        push    ecx
         push    edx
         push    esi
         push    edi
-        mov     ecx, SYS_PATH_MAX
+        push    ebp
+        mov     ebp, ecx                ; EBP = размер: первый символ
         xor     edx, edx                ; только чтение
 .char:
         test    esi, PAGE_SIZE - 1
         jz      .check
-        cmp     ecx, SYS_PATH_MAX       ; первый символ — проверить всегда
+        cmp     ecx, ebp                ; первый символ — проверить всегда
         jne     .copy
 .check:
         push    ecx
@@ -180,6 +189,7 @@ user_strcpy:
 .fault:
         mov     eax, E_FAULT
 .fail:
+        pop     ebp
         pop     edi
         pop     esi
         pop     edx
@@ -187,6 +197,7 @@ user_strcpy:
         stc
         ret
 .done:
+        pop     ebp
         pop     edi
         pop     esi
         pop     edx
@@ -286,11 +297,32 @@ sys_wait:
 ;        fd канала (свой, конец для чтения) — STDOUT и STDERR потомка
 ;        пишут в этот канал;
 ;        SPAWN_DETACHED — ждать не будем, потомка уберёт ядро
+;  EDX -> строка аргументов (до SPAWN_ARGS_MAX с нулём) или 0 — без них
+;  (шаг 28). Строка копируется в кучу ядра, оттуда proc_spawn_args кладёт
+;  её на вершину стека потомка.
 ; ----------------------------------------------------------------------------
+SPN_ARGS        equ SYS_PATH_MAX        ; на стеке: имя, за ним -> аргументы
+
 sys_spawn:
+        push    dword 0                 ; SPN_ARGS: копия аргументов (0 — нет)
         sub     esp, SYS_PATH_MAX
         mov     ebp, ecx                ; EBP = режим
+..@sys_spawn.args:
+        test    edx, edx
+        jz      .mode
+        push    edx
+        mov     ecx, SPAWN_ARGS_MAX
+        call    kmalloc                 ; EAX -> буфер
+        pop     esi
+        jc      .nomem
+        mov     [esp + SPN_ARGS], eax
+        mov     edi, eax
+        mov     ecx, SPAWN_ARGS_MAX
+        call    user_strncpy            ; E_FAULT / E_INVAL (длиннее)
+        jc      .done
+.mode:
         xor     edi, edi                ; EDI -> канал (0 — нет)
+        mov     ecx, ebp
         test    ecx, ecx
         jz      .name
         cmp     ecx, SPAWN_DETACHED
@@ -316,6 +348,7 @@ sys_spawn:
         pop     edi
         jc      .done
         mov     esi, esp
+        mov     ebx, [esp + SPN_ARGS]   ; EBX -> аргументы (или 0)
         mov     edx, [cur_proc]
         mov     edx, [edx + proc.pid]
         xor     ecx, ecx                ; родитель будет ждать
@@ -324,7 +357,7 @@ sys_spawn:
         inc     ecx                     ; уберёт ядро
 .spawn:
         xor     eax, eax                ; путь — от корня
-        call    proc_spawn
+        call    proc_spawn_args
         jc      .done
 ..@sys_spawn.pipe_out:
         test    edi, edi
@@ -342,7 +375,21 @@ sys_spawn:
         clc
 .done:
         lea     esp, [esp + SYS_PATH_MAX] ; LEA флагов не меняет
+        pushfd                          ; копию аргументов — в кучу (она уже
+        push    eax                     ; на стеке потомка)
+        mov     eax, [esp + 8]
+        test    eax, eax
+        jz      .no_args
+        call    kfree
+.no_args:
+        pop     eax
+        popfd
+        lea     esp, [esp + 4]
         ret
+.nomem:
+        mov     eax, E_NOMEM
+        stc
+        jmp     .done
 .badfd:
         mov     eax, E_BADFD
         stc
@@ -836,6 +883,72 @@ sys_seek:
         ret
 
 ; ----------------------------------------------------------------------------
+;  SYS_FSTAT: EBX = fd, ECX -> fstat (шаг 28)
+;  Файл: размер, атрибуты, дата, позиция; каталог: тип DT_DIR, позиция —
+;  курсор; консоль и клавиатура — DT_CHAR, канал — DT_PIPE (остальное 0).
+;  Нужен libc: размер для fseek(SEEK_END), isatty — по типу.
+; ----------------------------------------------------------------------------
+sys_fstat:
+        mov     edi, ecx                ; EDI -> fstat программы
+        call    fd_get                  ; EAX = значение
+        jc      .ret
+        push    eax
+        mov     eax, edi
+        mov     ecx, fstat_size
+        mov     dl, 1                   ; ядро будет писать
+        call    user_check
+        pop     eax
+        jc      .fault
+        xor     ecx, ecx                ; обнулить всю структуру
+        mov     [edi + fstat.size], ecx
+        mov     [edi + fstat.type], ecx ; type, attr, mdate
+        mov     [edi + fstat.mtime], ecx ; mtime, pad
+        mov     [edi + fstat.position], ecx
+..@sys_fstat.file:
+        call    fd_is_file
+        jc      .file
+        mov     byte [edi + fstat.type], DT_CHAR
+        cmp     eax, FD_KEYBOARD        ; FD_KEYBOARD, FD_CONSOLE — устройства
+        jae     .ok
+        mov     byte [edi + fstat.type], DT_PIPE
+.ok:
+        xor     eax, eax
+        clc
+.ret:
+        ret
+.file:
+        sub     esp, fs_stat_size
+        push    edi
+        lea     edi, [esp + 4]
+        call    fs_lock_acquire
+        call    fs_info                 ; EAX = FILE_ID
+        call    fs_lock_release         ; флаги не меняет
+        pop     edi
+        jc      .unwind
+        mov     eax, [esp + fs_stat.size]
+        mov     [edi + fstat.size], eax
+        mov     al, [esp + fs_stat.type]
+        mov     [edi + fstat.type], al  ; FS_TYPE_* = DT_*
+        mov     al, [esp + fs_stat.attr]
+        mov     [edi + fstat.attr], al
+        mov     ax, [esp + fs_stat.mdate]
+        mov     [edi + fstat.mdate], ax
+        mov     ax, [esp + fs_stat.mtime]
+        mov     [edi + fstat.mtime], ax
+        mov     eax, [esp + fs_stat.position]
+        mov     [edi + fstat.position], eax
+        add     esp, fs_stat_size
+        jmp     .ok
+.unwind:
+        add     esp, fs_stat_size
+        stc
+        ret
+.fault:
+        mov     eax, E_FAULT
+        stc
+        ret
+
+; ----------------------------------------------------------------------------
 ;  SYS_MKDIR, SYS_REMOVE: EBX -> путь
 ; ----------------------------------------------------------------------------
 sys_mkdir:
@@ -1286,6 +1399,7 @@ sys_table:
         dd      sys_datetime            ; 22 SYS_DATETIME
         dd      sys_win_popup           ; 23 SYS_WIN_POPUP (шаг 25)
         dd      sys_win_timer           ; 24 SYS_WIN_TIMER (шаг 26)
+        dd      sys_fstat               ; 25 SYS_FSTAT (шаг 28)
 %if ($ - sys_table) / 4 != SYS_COUNT
   %error "sys_table does not match SYS_COUNT"
 %endif
