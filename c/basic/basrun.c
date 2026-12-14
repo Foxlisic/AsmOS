@@ -1,4 +1,4 @@
-/* AsmOS Basic — basrun.c: интерпретатор в консоли, без окон (шаг 35).
+/* AsmOS Basic — basrun.c: интерпретатор в консоли, без окон (шаги 35–36).
  *
  *   > run basrun /BAS/HELLO.BAS          — выполнить (вывод — на консоль)
  *   > run basrun -t a.bas b.bas ...      — проверка: вывод программы
@@ -6,6 +6,9 @@
  *                                          INPUT — из a.in (если есть)
  *   > run basrun -g a.bas ...            — записать a.out (новая проверка;
  *                                          его нужно просмотреть глазами)
+ *
+ * Строка «'@@» делит файл на независимые программы (шаг 36): так один
+ * тест проверяет много ошибок, хотя каждая останавливает свою программу.
  *
  * В режиме проверки код возврата — число неудавшихся программ. Экран —
  * 40 столбцов, как SCREEN 0 в IDE (зоны PRINT «,» и TAB считаются так же).
@@ -23,6 +26,7 @@ typedef struct {
     int len, cap;
     FILE *in;                           /* откуда ответы на INPUT */
     int test;
+    Interp *I;
 } Console;
 
 static void add(Console *c, const char *s, int n)
@@ -79,6 +83,41 @@ static int con_col(BasScreen *s) { return ((Console *)s->data)->col; }
 static int con_row(BasScreen *s) { return ((Console *)s->data)->row; }
 static int con_inkey(BasScreen *s) { (void)s; return 0; }
 
+/* Программа ждёт: ответ на INPUT — строка из файла (консоли), SLEEP —
+ * подождать. Зовёт и интерпретатор, если ждёт FUNCTION (шаг 36) */
+static void con_idle(BasScreen *s, int block)
+{
+    Console *con = s->data;
+    Interp *I = con->I;
+    int st = bas_state(I);
+    if (!block)
+        return;
+    if (st == BAS_INPUT) {
+        char line[256];
+        int len;
+        if (!con->in || !fgets(line, sizeof line, con->in)) {
+            bas_stop(I);                /* ввода больше нет */
+            return;
+        }
+        len = (int)strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = 0;
+        if (con->test) {                /* в протоколе — как на экране */
+            add(con, line, len);
+            add(con, "\n", 1);
+        }
+        con->col = 1;
+        con->row++;
+        bas_input(I, line);
+    } else if (st == BAS_SLEEP) {
+        long wake = bas_wake_time(I);
+        if (!con->test && wake > 0)
+            while ((long)clock() < wake)
+                ;
+        bas_wake(I);
+    }
+}
+
 /* Текст файла -> строки (без \r) */
 static char **read_lines(const char *path, int *count)
 {
@@ -128,45 +167,20 @@ static void free_lines(char **lines, int n)
     free(lines);
 }
 
-/* Выполнить программу path; -> 0 — без ошибки */
-static int run(const char *path, Console *con, BasScreen *scr)
+/* Выполнить программу из n строк; -> 0 — без ошибки */
+static int run_lines(char **lines, int n, Console *con, BasScreen *scr)
 {
-    int n, st;
-    char **lines = read_lines(path, &n);
-    Interp *I;
-    if (!lines) {
-        printf("basrun: cannot open %s\n", path);
+    Interp *I = bas_new(scr);
+    int st;
+    if (!I)
         return 2;
-    }
-    I = bas_new(scr);
+    con->I = I;
     st = bas_load(I, lines, n);
     while (st == BAS_RUNNING || st == BAS_INPUT || st == BAS_SLEEP) {
-        if (st == BAS_RUNNING) {
+        if (st == BAS_RUNNING)
             st = bas_run(I, 10000);
-        } else if (st == BAS_INPUT) {
-            char line[256];
-            int len;
-            if (!con->in || !fgets(line, sizeof line, con->in)) {
-                bas_stop(I);            /* ввода больше нет */
-                st = bas_state(I);
-                break;
-            }
-            len = (int)strlen(line);
-            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-                line[--len] = 0;
-            if (con->test) {            /* в протоколе — как на экране */
-                add(con, line, len);
-                add(con, "\n", 1);
-            }
-            con->col = 1;
-            con->row++;
-            st = bas_input(I, line);
-        } else {                        /* SLEEP */
-            long wake = bas_wake_time(I);
-            if (!con->test && wake > 0)
-                while ((long)clock() < wake)
-                    ;
-            bas_wake(I);
+        else {
+            scr->idle(scr, 1);
             st = bas_state(I);
         }
     }
@@ -177,8 +191,27 @@ static int run(const char *path, Console *con, BasScreen *scr)
         con_print(scr, msg);
     }
     bas_free(I);
-    free_lines(lines, n);
     return st == BAS_ERROR;
+}
+
+/* Выполнить файл path. Строка «'@@» делит файл на независимые программы
+ * (так в одном тесте — много ошибок, каждая останавливает свою) */
+static int run(const char *path, Console *con, BasScreen *scr)
+{
+    int n, from = 0, i, r = 0;
+    char **lines = read_lines(path, &n);
+    if (!lines) {
+        printf("basrun: cannot open %s\n", path);
+        return 2;
+    }
+    for (i = 0; i <= n; i++) {
+        if (i == n || strncmp(lines[i], "'@@", 3) == 0) {
+            r |= run_lines(lines + from, i - from, con, scr);
+            from = i + 1;
+        }
+    }
+    free_lines(lines, n);
+    return r;
 }
 
 static char *read_file(const char *path)
@@ -236,6 +269,7 @@ int main(int argc, char **argv)
     scr.col = con_col;
     scr.row = con_row;
     scr.inkey = con_inkey;
+    scr.idle = con_idle;
     scr.width = 40;
     scr.height = 12;
     scr.data = &con;

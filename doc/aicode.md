@@ -533,7 +533,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 542 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 547 tests,
    must print `SELFTEST PASSED`).
 
 ### 6.1. A program in C (step 29)
@@ -628,12 +628,18 @@ libc gained `chdir`, `getcwd`, `freopen`. Step 32: TCC programs and DLLs use `/L
   ERROR`; never blocks — feed input with `bas_input`), `builtins.c` (tables `bas_funcs[]`
   `{name, min, max, fn(I, args, n, ret)}` and `bas_stmts[]` `{name, fn(I)}`: add a builtin
   = one table row + one function; the lexer uses the same tables), `outwin.c` (output
-  window implementing `BasScreen`: print/cls/color/locate/col/row/inkey). IDE build:
+  window implementing `BasScreen`: print/cls/color/locate/col/row/inkey/idle). Step 36:
+  arrays, DATA/READ, SUB/FUNCTION. Variables live in scopes (module, one per call,
+  STATIC per procedure); a by-reference parameter is a local Var whose Cell pointer
+  points into the caller's cell. CALL pushes a frame (stepwise, like GOSUB); a
+  FUNCTION inside an expression runs synchronously (`run_nested`) and calls
+  `BasScreen.idle(scr, block)` so the host can process events / deliver INPUT. IDE build:
   `run tcc -o basic.exe basic.c dialog.c edit.c hilite.c interp.c lexer.c builtins.c outwin.c`.
 - `basrun` (`/BIN/BASRUN.EXE`): console interpreter. `basrun f.bas` runs it;
   `basrun -t a.bas b.bas` compares output with `a.out` (stdin from `a.in`, input lines
   echoed), exit code = number of failed programs; `basrun -g` writes `.out` files.
-  Test programs: `c/basic/tests` → `/SRC/BASIC/TESTS`. Host check:
+  A line `'@@` splits a test file into independent programs (one error each).
+  Test programs: `c/basic/tests` → `/SRC/BASIC/TESTS` (12 since step 36). Host check:
   `gcc -fsanitize=address,undefined -o /tmp/basrun c/basic/{basrun,interp,lexer,builtins}.c -lm`.
 - The 8×16 font (`WD_TEXT`) is ASCII; Russian text — `WD_PTEXT` (UTF-8).
 

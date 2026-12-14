@@ -1,15 +1,26 @@
-/* AsmOS Basic — interp.c: интерпретатор (шаг 35).
+/* AsmOS Basic — interp.c: интерпретатор (шаги 35–36).
  *
  * Программа перед запуском разобрана на лексемы (lexer.c). Счётчик
- * команд — (строка, лексема). Один шаг — один оператор. Стеки FOR и GOSUB
- * — свои, в данных интерпретатора, а не стек процессора: между шагами
- * интерпретатор отдаёт управление IDE. Парные конструкции (WHILE/WEND,
- * DO/LOOP, блочный IF, FOR/NEXT при пропуске) ищутся просмотром лексем.
+ * команд — (строка, лексема). Один шаг — один оператор. Стеки FOR, GOSUB и
+ * вызовов SUB — свои, в данных интерпретатора, а не стек процессора: между
+ * шагами интерпретатор отдаёт управление IDE. Парные конструкции
+ * (WHILE/WEND, DO/LOOP, блочный IF, FOR/NEXT при пропуске) ищутся
+ * просмотром лексем.
  *
  * Типы — как в QBasic: % INTEGER, & LONG, ! SINGLE (по умолчанию), #
  * DOUBLE, $ STRING. Числа хранятся в double; у SINGLE точность float;
  * INTEGER, вышедший за 16 бит в выражении, становится LONG; за 32 бита —
- * ошибка Overflow. */
+ * ошибка Overflow.
+ *
+ * Шаг 36: массивы, DATA/READ, SUB и FUNCTION.
+ *   - Значение переменной или элемента массива — ячейка Cell. Параметр,
+ *     переданный по ссылке, — переменная процедуры, чья ячейка — чужая.
+ *   - Переменные — в областях (Scope): общая (модуль), у каждого вызова —
+ *     своя, у STATIC-процедуры — ещё постоянная. Имя ищется в своей
+ *     области, потом среди SHARED и CONST модуля.
+ *   - CALL / END SUB — кадр в стеке вызовов, как GOSUB / RETURN.
+ *   - FUNCTION из выражения выполняется сразу (run_nested): выражение
+ *     вычисляется рекурсией Си и не может прерваться посередине. */
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -23,15 +34,40 @@
 #define GOSUB_MAX  256
 #define HASH       128
 #define STR_MAX    32767                /* длина строки Бейсика */
+#define DIM_MAX    8                    /* измерений массива */
+#define PARAM_MAX  16                   /* параметров процедуры */
+#define FRAME_MAX  2000                 /* вложенных вызовов SUB/FUNCTION */
+#define NEST_MAX   200                  /* FUNCTION из выражения — рекурсия Си */
+#define ELEM_MAX   4000000L             /* элементов массива */
+#define KEY_MAX    48                   /* имя с суффиксом и «(» */
+#define IDLE_STEPS 500                  /* FUNCTION: idle(0) раз в столько */
 
 typedef struct { int line, tok; } Pos;
 
+typedef struct {                        /* значение переменной / элемента */
+    double n;
+    char *s;                            /* строка (NULL = ""), владеет хозяин */
+} Cell;
+
+enum {
+    V_ARRAY = 1,                        /* массив (имя с «(») */
+    V_SHARED = 2,                       /* DIM SHARED: видна в процедурах */
+    V_CONST = 4,                        /* CONST */
+    V_REF = 8                           /* c — чужая ячейка (параметр по ссылке) */
+};
+
 typedef struct Var {
     struct Var *next;
-    char *name;                         /* заглавными, с суффиксом */
+    char *name;                         /* заглавными, с суффиксом; массив — «A!(» */
     int t;                              /* VT_* */
-    double n;
-    char *s;
+    int flags;
+    struct Var *alias;                  /* SHARED, STATIC, параметр-массив: настоящая */
+    Cell own, *c;                       /* простая: c = &own или чужая (V_REF) */
+    int nd;                             /* массив: измерений (0 — ещё нет) */
+    long lb[DIM_MAX], ub[DIM_MAX];
+    long cnt;
+    Cell *elem;
+    int locks;                          /* элемент передан по ссылке: нельзя ERASE */
 } Var;
 
 typedef struct Decl {                   /* DIM x AS тип: x без суффикса — этот тип */
@@ -41,24 +77,80 @@ typedef struct Decl {                   /* DIM x AS тип: x без суффи�
 } Decl;
 
 typedef struct {
-    Var *var;
+    Var *vars[HASH];
+    Decl *decls;
+} Scope;
+
+typedef struct {
+    char *base;                         /* имя без суффикса */
+    char suffix;                        /* суффикс или 0 */
+    int t;                              /* AS тип или -1 */
+    int array;                          /* a() */
+} Param;
+
+typedef struct {
+    char *name;                         /* без суффикса, заглавными */
+    int func;                           /* FUNCTION */
+    int t;                              /* тип результата */
+    int line, end;                      /* строки заголовка и END SUB/FUNCTION */
+    int np;
+    Param p[PARAM_MAX];
+    int stat;                           /* SUB x STATIC: переменные — постоянные */
+    Scope statics;                      /* переменные STATIC */
+} Proc;
+
+typedef struct {
+    int proc;
+    Scope sc;                           /* локальные переменные и параметры */
+    Pos ret;                            /* куда вернуться */
+    int nfor0, ngosub0;                 /* глубина стеков FOR/GOSUB при входе */
+    int nested;                         /* FUNCTION из выражения */
+    Cell result;                        /* значение FUNCTION */
+    Var *locked[PARAM_MAX];             /* массивы, чей элемент передан по ссылке */
+    int nlocked;
+} Frame;
+
+typedef struct {
+    Cell *c;
+    int t;
     double limit, step;
     Pos body;                           /* после оператора FOR */
 } ForFrame;
 
+typedef struct {                        /* значение из DATA */
+    char *text;
+    int line;
+} DataItem;
+
+typedef struct {                        /* ссылка на ячейку: присвоение, INPUT, READ */
+    Cell *c;
+    int t;
+    Var *var;                           /* чья (NULL — результат FUNCTION) */
+} LVal;
+
 struct Interp {
     BasScreen *scr;
     Line *lines;
+    int *lproc;                         /* строка -> процедура или -1 (модуль) */
     int n;
     Pos pc;
     int state;
     int err, err_line;
-    Var *vars[HASH];
-    Decl *decls;
+    Scope global;
+    int deftype[26];                    /* DEFINT A-Z ...: тип имени без суффикса */
+    int base;                           /* OPTION BASE */
+    Proc *procs;
+    int nproc;
+    Frame **frames;
+    int nframe, capframe;
+    int nest;                           /* глубина FUNCTION из выражений */
+    Value fret;                         /* результат последней FUNCTION */
     ForFrame fors[FOR_MAX];
     int nfor;
     Pos gosubs[GOSUB_MAX];
     int ngosub;
+    DataItem *data;
+    int ndata, data_pos;
     Pos input_at;                       /* INPUT: начало оператора */
     Pos input_vars;                     /* INPUT: список переменных */
     int input_whole;                    /* LINE INPUT */
@@ -74,7 +166,10 @@ static const char *const err_en[E_COUNT] = {
     "Illegal function call", "Out of memory", "Wrong number of arguments",
     "Block structure error", "WHILE without WEND", "DO without LOOP",
     "IF without END IF", "Not supported yet", "String too long",
-    "Duplicate label", "Stopped"
+    "Duplicate label", "Stopped",
+    "Subscript out of range", "Array already dimensioned", "Out of DATA",
+    "Out of stack space", "Parameter type mismatch", "Subprogram not defined",
+    "Duplicate definition", "SUB or FUNCTION without END"
 };
 
 static const char *const err_ru[E_COUNT] = {
@@ -83,7 +178,10 @@ static const char *const err_ru[E_COUNT] = {
     "Метка не найдена", "Недопустимый вызов функции", "Не хватает памяти",
     "Неверное число аргументов", "Ошибка в структуре блоков", "WHILE без WEND",
     "DO без LOOP", "IF без END IF", "Пока не поддерживается", "Слишком длинная строка",
-    "Метка определена дважды", "Остановлено"
+    "Метка определена дважды", "Остановлено",
+    "Индекс вне границ массива", "Массив уже объявлен", "Кончились DATA",
+    "Слишком глубокая рекурсия", "Тип параметра не совпадает",
+    "Процедура не найдена", "Имя уже определено", "SUB или FUNCTION без END"
 };
 
 const char *bas_error_text(int code)
@@ -138,9 +236,11 @@ static void adv(Interp *I)
 static int is_kw(Tok *t, int kw) { return t->type == T_KW && t->idx == kw; }
 static int is_op(Tok *t, int op) { return t->type == T_OP && t->idx == op; }
 
+/* Ошибка запоминается, только пока программа работает: после Ctrl+Break
+ * (BAS_DONE) выражения просто сворачиваются */
 int bas_fail(Interp *I, int code)
 {
-    if (I->state != BAS_ERROR) {
+    if (I->state == BAS_RUNNING) {
         I->state = BAS_ERROR;
         I->err = code;
         I->err_line = I->pc.line < I->n ? I->lines[I->pc.line].src : -1;
@@ -195,7 +295,7 @@ static void skip_statement(Interp *I)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Переменные                                                                */
+/* Переменные и массивы                                                      */
 /* ------------------------------------------------------------------------ */
 
 static int suffix_type(const char *name)
@@ -210,6 +310,8 @@ static int suffix_type(const char *name)
     return -1;
 }
 
+static char type_suffix(int t) { return "%&!#$"[t]; }
+
 static unsigned hash(const char *s)
 {
     unsigned h = 0;
@@ -218,45 +320,225 @@ static unsigned hash(const char *s)
     return h % HASH;
 }
 
-/* Имя без суффикса -> с суффиксом (DIM AS или SINGLE) в buf */
-static const char *full_name(Interp *I, const char *name, char *buf)
+static const char *cell_str(const Cell *c) { return c->s ? c->s : ""; }
+
+static Scope *cur_scope(Interp *I)
 {
-    Decl *d;
-    int n = (int)strlen(name);
-    if (suffix_type(name) >= 0)
-        return name;
-    for (d = I->decls; d; d = d->next)
-        if (strcmp(d->name, name) == 0)
-            break;
-    memcpy(buf, name, n);
-    buf[n] = "%&!#$"[d ? d->t : VT_SNG];
-    buf[n + 1] = 0;
-    return buf;
+    return I->nframe ? &I->frames[I->nframe - 1]->sc : &I->global;
 }
 
-static Var *get_var(Interp *I, const char *name)
+static Frame *top_frame(Interp *I)
 {
-    char buf[48];
-    const char *full = full_name(I, name, buf);
-    unsigned h = hash(full);
+    return I->nframe ? I->frames[I->nframe - 1] : 0;
+}
+
+static Decl *find_decl(Scope *sc, const char *name)
+{
+    Decl *d;
+    for (d = sc->decls; d; d = d->next)
+        if (strcmp(d->name, name) == 0)
+            return d;
+    return 0;
+}
+
+/* DIM x AS тип, параметр x AS тип: имя без суффикса -> тип */
+static int add_decl(Interp *I, Scope *sc, const char *name, int t)
+{
+    Decl *d = find_decl(sc, name);
+    if (d)
+        return d->t == t ? 1 : bas_fail(I, E_DUPDEF);
+    d = malloc(sizeof *d);
+    if (!d || !(d->name = bas_strdup(name))) {
+        free(d);
+        return bas_fail(I, E_MEMORY);
+    }
+    d->t = t;
+    d->next = sc->decls;
+    sc->decls = d;
+    return 1;
+}
+
+/* Тип имени без суффикса в области sc: AS, иначе DEFtype */
+static int name_type(Interp *I, Scope *sc, const char *name)
+{
+    Decl *d = find_decl(sc, name);
+    int c = toupper((unsigned char)name[0]);
+    if (d)
+        return d->t;
+    return c >= 'A' && c <= 'Z' ? I->deftype[c - 'A'] : VT_SNG;
+}
+
+/* Ключ переменной: имя с суффиксом, у массива ещё «(» */
+static void make_key(Interp *I, Scope *sc, const char *name, int array, char *key)
+{
+    int n = (int)strlen(name);
+    if (n > KEY_MAX - 3)
+        n = KEY_MAX - 3;
+    memcpy(key, name, n);
+    if (suffix_type(name) < 0)
+        key[n++] = type_suffix(name_type(I, sc, name));
+    if (array)
+        key[n++] = '(';
+    key[n] = 0;
+}
+
+static Var *find_var(Scope *sc, const char *key)
+{
     Var *v;
-    for (v = I->vars[h]; v; v = v->next)
-        if (strcmp(v->name, full) == 0)
+    for (v = sc->vars[hash(key)]; v; v = v->next)
+        if (strcmp(v->name, key) == 0)
             return v;
-    v = calloc(1, sizeof *v);
-    if (!v || !(v->name = bas_strdup(full))) {
+    return 0;
+}
+
+static Var *new_var(Interp *I, Scope *sc, const char *key)
+{
+    Var *v = calloc(1, sizeof *v);
+    unsigned h = hash(key);
+    int n = (int)strlen(key);
+    if (!v || !(v->name = bas_strdup(key))) {
         free(v);
         bas_fail(I, E_MEMORY);
         return 0;
     }
-    v->t = suffix_type(full);
-    if (v->t == VT_STR && !(v->s = bas_strdup(""))) {
-        bas_fail(I, E_MEMORY);
+    if (key[n - 1] == '(') {
+        v->flags = V_ARRAY;
+        v->name[n - 1] = 0;
+        v->t = suffix_type(v->name);
+        v->name[n - 1] = '(';
+    } else {
+        v->t = suffix_type(key);
+    }
+    v->c = &v->own;
+    v->next = sc->vars[h];
+    sc->vars[h] = v;
+    return v;
+}
+
+static Var *resolve(Var *v)
+{
+    while (v && v->alias)
+        v = v->alias;
+    return v;
+}
+
+/* Переменная (array = 1 — массив) по имени из программы. Порядок поиска:
+ * своя область; у STATIC-процедуры — её постоянные; SHARED и CONST
+ * модуля. Нет — создать (create) в своей области */
+static Var *lookup(Interp *I, const char *name, int array, int create)
+{
+    char key[KEY_MAX];
+    Scope *sc = cur_scope(I);
+    Var *v;
+    make_key(I, sc, name, array, key);
+    if ((v = find_var(sc, key)))
+        return resolve(v);
+    if (I->nframe) {
+        Proc *p = &I->procs[top_frame(I)->proc];
+        char gkey[KEY_MAX];
+        if (p->stat && (v = find_var(&p->statics, key)))
+            return resolve(v);
+        make_key(I, &I->global, name, array, gkey);
+        v = find_var(&I->global, gkey);
+        if (v && (v->flags & (V_SHARED | V_CONST)))
+            return resolve(v);
+        if (p->stat)
+            sc = &p->statics;
+    }
+    return create ? new_var(I, sc, key) : 0;
+}
+
+static void free_array(Var *a)
+{
+    long i;
+    if (a->elem && a->t == VT_STR)
+        for (i = 0; i < a->cnt; i++)
+            free(a->elem[i].s);
+    free(a->elem);
+    a->elem = 0;
+    a->cnt = 0;
+    a->nd = 0;
+}
+
+static int dim_array(Interp *I, Var *a, int nd, const long *lb, const long *ub)
+{
+    long cnt = 1;
+    int i;
+    for (i = 0; i < nd; i++) {
+        if (ub[i] < lb[i])
+            return bas_fail(I, E_SUBSCRIPT);
+        if (ub[i] - lb[i] + 1 > ELEM_MAX || cnt * (ub[i] - lb[i] + 1) > ELEM_MAX)
+            return bas_fail(I, E_MEMORY);
+        cnt *= ub[i] - lb[i] + 1;
+    }
+    a->elem = calloc((size_t)cnt, sizeof *a->elem);
+    if (!a->elem)
+        return bas_fail(I, E_MEMORY);
+    a->nd = nd;
+    a->cnt = cnt;
+    for (i = 0; i < nd; i++) {
+        a->lb[i] = lb[i];
+        a->ub[i] = ub[i];
+    }
+    return 1;
+}
+
+/* Элемент a(idx...); массив без DIM — как в QBasic, (base TO 10) */
+static Cell *array_cell(Interp *I, Var *a, int nidx, const long *idx)
+{
+    long off = 0;
+    int i;
+    if (a->nd == 0) {
+        long lb[DIM_MAX], ub[DIM_MAX];
+        for (i = 0; i < nidx; i++) {
+            lb[i] = I->base;
+            ub[i] = 10;
+        }
+        if (!dim_array(I, a, nidx, lb, ub))
+            return 0;
+    }
+    if (nidx != a->nd) {
+        bas_fail(I, E_SUBSCRIPT);
         return 0;
     }
-    v->next = I->vars[h];
-    I->vars[h] = v;
-    return v;
+    for (i = 0; i < nidx; i++) {
+        if (idx[i] < a->lb[i] || idx[i] > a->ub[i]) {
+            bas_fail(I, E_SUBSCRIPT);
+            return 0;
+        }
+        off = off * (a->ub[i] - a->lb[i] + 1) + (idx[i] - a->lb[i]);
+    }
+    return &a->elem[off];
+}
+
+static void free_var(Var *v)
+{
+    if (!v->alias) {
+        if (v->flags & V_ARRAY)
+            free_array(v);
+        else if (!(v->flags & V_REF))
+            free(v->own.s);
+    }
+    free(v->name);
+    free(v);
+}
+
+static void free_scope(Scope *sc)
+{
+    int i;
+    for (i = 0; i < HASH; i++) {
+        while (sc->vars[i]) {
+            Var *v = sc->vars[i];
+            sc->vars[i] = v->next;
+            free_var(v);
+        }
+    }
+    while (sc->decls) {
+        Decl *d = sc->decls;
+        sc->decls = d->next;
+        free(d->name);
+        free(d);
+    }
 }
 
 int bas_to_long(Interp *I, double d, long *out)
@@ -296,40 +578,31 @@ static int to_type(Interp *I, double d, int t, double *out)
     }
 }
 
-/* Присвоить: v забирает строку значения val */
-static int assign(Interp *I, Var *v, Value *val)
+/* Присвоить ячейке типа t: она забирает строку значения val */
+static int assign(Interp *I, Cell *c, int t, Value *val)
 {
-    if ((v->t == VT_STR) != (val->t == VT_STR)) {
+    if ((t == VT_STR) != (val->t == VT_STR)) {
         val_free(val);
         return bas_fail(I, E_TYPE);
     }
-    if (v->t == VT_STR) {
-        free(v->s);
-        v->s = val->s;
+    if (t == VT_STR) {
+        free(c->s);
+        c->s = val->s;
         val->s = 0;
         return 1;
     }
-    return to_type(I, val->n, v->t, &v->n);
+    return to_type(I, val->n, t, &c->n);
 }
 
-static void free_vars(Interp *I)
+/* Значение ячейки (строка — копия) */
+static int cell_value(Interp *I, const Cell *c, int t, Value *v)
 {
-    int i;
-    for (i = 0; i < HASH; i++) {
-        while (I->vars[i]) {
-            Var *v = I->vars[i];
-            I->vars[i] = v->next;
-            free(v->name);
-            free(v->s);
-            free(v);
-        }
-    }
-    while (I->decls) {
-        Decl *d = I->decls;
-        I->decls = d->next;
-        free(d->name);
-        free(d);
-    }
+    v->t = t;
+    v->n = c->n;
+    v->s = 0;
+    if (t == VT_STR && !(v->s = bas_strdup(cell_str(c))))
+        return bas_fail(I, E_MEMORY);
+    return 1;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -398,6 +671,98 @@ static int func_call(Interp *I, Value *v)
     return ok ? fix(I, v) : 0;
 }
 
+static int call_func(Interp *I, int pi, Value *v);
+
+/* (i, j, ...) — индексы массива; pc на «(» */
+static int parse_indices(Interp *I, long *idx, int *n)
+{
+    *n = 0;
+    if (!expect(I, '('))
+        return 0;
+    do {
+        double d;
+        if (*n == DIM_MAX)
+            return bas_fail(I, E_SUBSCRIPT);
+        if (!bas_num(I, &d) || !bas_to_long(I, d, &idx[*n]))
+            return 0;
+        (*n)++;
+    } while (bas_accept(I, ','));
+    return expect(I, ')');
+}
+
+/* LBOUND(a [, измерение]), UBOUND(...) */
+static int bounds(Interp *I, int upper, Value *v)
+{
+    Var *a;
+    double d = 1;
+    const char *name;
+    adv(I);
+    adv(I);
+    if (cur(I)->type != T_NAME)
+        return bas_fail(I, E_SYNTAX);
+    name = cur(I)->str;
+    adv(I);
+    if (is_op(cur(I), '(') && is_op(peek(I, 1), ')')) {   /* a() */
+        adv(I);
+        adv(I);
+    }
+    if (bas_accept(I, ',') && !bas_num(I, &d))
+        return 0;
+    if (!expect(I, ')'))
+        return 0;
+    a = lookup(I, name, 1, 0);
+    if (!a || a->nd == 0 || d < 1 || d > a->nd)
+        return bas_fail(I, E_SUBSCRIPT);
+    num_value(v, VT_INT, (double)(upper ? a->ub[(int)d - 1] : a->lb[(int)d - 1]));
+    return fix(I, v);
+}
+
+/* Куда присваивать: переменная, элемент массива или (в FUNCTION) её имя */
+static int lvalue(Interp *I, LVal *lv)
+{
+    Tok *t = cur(I);
+    if (t->type != T_NAME)
+        return bas_fail(I, E_SYNTAX);
+    if (t->idx > 0) {
+        Frame *f = top_frame(I);
+        Proc *p = &I->procs[t->idx - 1];
+        if (!p->func || !f || f->proc != t->idx - 1 || is_op(peek(I, 1), '('))
+            return bas_fail(I, E_DUPDEF);
+        adv(I);
+        lv->c = &f->result;
+        lv->t = p->t;
+        lv->var = 0;
+        return 1;
+    }
+    adv(I);
+    if (is_op(cur(I), '(')) {
+        long idx[DIM_MAX];
+        int n;
+        Var *a;
+        if (!parse_indices(I, idx, &n) || !(a = lookup(I, t->str, 1, 1))
+            || !(lv->c = array_cell(I, a, n, idx)))
+            return 0;
+        lv->t = a->t;
+        lv->var = a;
+        return 1;
+    }
+    if (!(lv->var = lookup(I, t->str, 0, 1)))
+        return 0;
+    lv->c = lv->var->c;
+    lv->t = lv->var->t;
+    return 1;
+}
+
+/* То же для записи: CONST менять нельзя */
+static int lvalue_w(Interp *I, LVal *lv)
+{
+    if (!lvalue(I, lv))
+        return 0;
+    if (lv->var && (lv->var->flags & V_CONST))
+        return bas_fail(I, E_DUPDEF);
+    return 1;
+}
+
 static int primary(Interp *I, Value *v)
 {
     Tok *t = cur(I);
@@ -410,20 +775,35 @@ static int primary(Interp *I, Value *v)
         v->t = VT_STR;
         v->s = bas_strdup(t->str);
         return v->s ? 1 : bas_fail(I, E_MEMORY);
-    case T_NAME: {
-        Var *var = get_var(I, t->str);
+    case T_NAME:
+        if (t->idx > 0) {               /* процедура */
+            Proc *p = &I->procs[t->idx - 1];
+            Frame *f = top_frame(I);
+            if (!p->func)
+                return bas_fail(I, E_SYNTAX);
+            if (f && f->proc == t->idx - 1 && !is_op(peek(I, 1), '(')) {
+                adv(I);                 /* в своей FUNCTION имя без скобок — её значение */
+                return cell_value(I, &f->result, p->t, v);
+            }
+            return call_func(I, t->idx - 1, v);
+        }
+        if ((strcmp(t->str, "LBOUND") == 0 || strcmp(t->str, "UBOUND") == 0)
+            && is_op(peek(I, 1), '('))
+            return bounds(I, t->str[0] == 'U', v);
         adv(I);
-        if (!var)
-            return 0;
-        if (is_op(cur(I), '('))
-            return bas_fail(I, E_UNSUPPORTED);  /* массивы — на следующих шагах */
-        v->t = var->t;
-        v->n = var->n;
-        v->s = 0;
-        if (var->t == VT_STR && !(v->s = bas_strdup(var->s)))
-            return bas_fail(I, E_MEMORY);
-        return 1;
-    }
+        if (is_op(cur(I), '(')) {       /* элемент массива */
+            long idx[DIM_MAX];
+            int n;
+            Var *a;
+            Cell *c;
+            if (!parse_indices(I, idx, &n) || !(a = lookup(I, t->str, 1, 1))
+                || !(c = array_cell(I, a, n, idx)))
+                return 0;
+            return cell_value(I, c, a->t, v);
+        } else {
+            Var *var = lookup(I, t->str, 0, 1);
+            return var ? cell_value(I, var->c, var->t, v) : 0;
+        }
     case T_FUNC:
         return func_call(I, v);
     case T_OP:
@@ -719,8 +1099,10 @@ int bas_str(Interp *I, char **s)
 
 static int find_label(Interp *I, Tok *t, int *line)
 {
-    int i;
+    int i, scope = I->pc.line < I->n ? I->lproc[I->pc.line] : -1;
     for (i = 0; i < I->n; i++) {
+        if (I->lproc[i] != scope)
+            continue;                   /* метки — только своей процедуры */
         if (t->type == T_NUM && I->lines[i].number == (long)t->num && t->num >= 0)
             break;
         if (t->type == T_NAME && I->lines[i].label && strcmp(I->lines[i].label, t->str) == 0)
@@ -933,7 +1315,7 @@ static void print_value(Interp *I, Value *v)
     } else {
         char buf[48];
         buf[0] = v->n >= 0 ? ' ' : 0;
-        bas_fmt_num(v->n, v->t == VT_DBL, buf + (v->n >= 0));
+        bas_fmt_num(v->n, v->t, buf + (v->n >= 0));
         strcat(buf, " ");
         out(I, buf);
     }
@@ -1065,15 +1447,12 @@ int bas_input(Interp *I, const char *line)
     I->state = BAS_RUNNING;
     for (;;) {
         char buf[256];
-        Var *v;
+        LVal lv;
         Value val;
-        if (cur(I)->type != T_NAME)
-            return bas_fail(I, E_SYNTAX);
-        if (!(v = get_var(I, cur(I)->str)))
+        if (!lvalue_w(I, &lv))
             return I->state;
-        adv(I);
         p = input_item(p, buf, sizeof buf, I->input_whole);
-        if (v->t == VT_STR) {
+        if (lv.t == VT_STR) {
             val.t = VT_STR;
             val.s = bas_strdup(buf);
         } else {
@@ -1090,13 +1469,13 @@ int bas_input(Interp *I, const char *line)
                     break;
                 }
             }
-            if ((v->t == VT_INT && (val.n < -32768 || val.n > 32767))
-                || (v->t == VT_LNG && fabs(val.n) > 2147483647.0)) {
+            if ((lv.t == VT_INT && (val.n < -32768 || val.n > 32767))
+                || (lv.t == VT_LNG && fabs(val.n) > 2147483647.0)) {
                 redo = 1;
                 break;
             }
         }
-        if (!assign(I, v, &val))
+        if (!assign(I, lv.c, lv.t, &val))
             return I->state;
         if (!bas_accept(I, ','))
             break;
@@ -1119,18 +1498,29 @@ int bas_input(Interp *I, const char *line)
 
 static int st_assign(Interp *I)
 {
-    Var *v;
+    LVal lv;
     Value val;
-    if (cur(I)->type != T_NAME)
-        return bas_fail(I, E_SYNTAX);
-    if (!(v = get_var(I, cur(I)->str)))
+    if (!lvalue_w(I, &lv) || !expect(I, '=') || !expr(I, &val))
         return 0;
-    adv(I);
-    if (is_op(cur(I), '('))
-        return bas_fail(I, E_UNSUPPORTED);
-    if (!expect(I, '=') || !expr(I, &val))
-        return 0;
-    return assign(I, v, &val);
+    return assign(I, lv.c, lv.t, &val);
+}
+
+/* CONST имя = выражение [, ...] */
+static int st_const(Interp *I)
+{
+    do {
+        Var *v;
+        Value val;
+        if (cur(I)->type != T_NAME || cur(I)->idx > 0 || is_op(peek(I, 1), '('))
+            return bas_fail(I, E_SYNTAX);
+        if (!(v = lookup(I, cur(I)->str, 0, 1)))
+            return 0;
+        adv(I);
+        if (!expect(I, '=') || !expr(I, &val) || !assign(I, v->c, v->t, &val))
+            return 0;
+        v->flags |= V_CONST;
+    } while (bas_accept(I, ','));
+    return 1;
 }
 
 static int st_if(Interp *I)
@@ -1172,26 +1562,36 @@ static int st_if(Interp *I)
     return 1;
 }
 
+static int for_base(Interp *I) { return I->nframe ? top_frame(I)->nfor0 : 0; }
+static int gosub_base(Interp *I) { return I->nframe ? top_frame(I)->ngosub0 : 0; }
+
 static int st_for(Interp *I)
 {
-    Var *v;
+    Var *var;
+    Cell *v;
     Value a;
     double limit, step = 1;
-    int i;
-    if (cur(I)->type != T_NAME || !(v = get_var(I, cur(I)->str)))
+    int i, t;
+    if (cur(I)->type != T_NAME || cur(I)->idx > 0 || is_op(peek(I, 1), '('))
         return bas_fail(I, E_SYNTAX);
-    if (v->t == VT_STR)
+    if (!(var = lookup(I, cur(I)->str, 0, 1)))
+        return 0;
+    if (var->flags & V_CONST)
+        return bas_fail(I, E_DUPDEF);
+    v = var->c;
+    t = var->t;
+    if (t == VT_STR)
         return bas_fail(I, E_TYPE);
     adv(I);
-    if (!expect(I, '=') || !expr(I, &a) || !assign(I, v, &a) || !expect_kw(I, KW_TO)
+    if (!expect(I, '=') || !expr(I, &a) || !assign(I, v, t, &a) || !expect_kw(I, KW_TO)
         || !bas_num(I, &limit))
         return 0;
     if (accept_kw(I, KW_STEP) && !bas_num(I, &step))
         return 0;
     if (!bas_at_end(I))
         return bas_fail(I, E_SYNTAX);
-    for (i = I->nfor - 1; i >= 0; i--)  /* та же переменная — старый цикл прочь */
-        if (I->fors[i].var == v) {
+    for (i = I->nfor - 1; i >= for_base(I); i--)  /* та же переменная — старый цикл прочь */
+        if (I->fors[i].c == v) {
             I->nfor = i;
             break;
         }
@@ -1199,7 +1599,8 @@ static int st_for(Interp *I)
         return skip_to_next(I);
     if (I->nfor == FOR_MAX)
         return bas_fail(I, E_MEMORY);
-    I->fors[I->nfor].var = v;
+    I->fors[I->nfor].c = v;
+    I->fors[I->nfor].t = t;
     I->fors[I->nfor].limit = limit;
     I->fors[I->nfor].step = step;
     I->fors[I->nfor].body = I->pc;
@@ -1209,26 +1610,27 @@ static int st_for(Interp *I)
 
 static int st_next(Interp *I)
 {
+    int base = for_base(I);
     do {
         ForFrame *f;
         int i;
         if (cur(I)->type == T_NAME) {
-            Var *v = get_var(I, cur(I)->str);
+            Var *v = lookup(I, cur(I)->str, 0, 1);
             if (!v)
                 return 0;
             adv(I);
-            for (i = I->nfor - 1; i >= 0 && I->fors[i].var != v; i--)
+            for (i = I->nfor - 1; i >= base && I->fors[i].c != v->c; i--)
                 ;
-            if (i < 0)
+            if (i < base)
                 return bas_fail(I, E_NEXT_FOR);
             I->nfor = i + 1;
-        } else if (I->nfor == 0) {
+        } else if (I->nfor == base) {
             return bas_fail(I, E_NEXT_FOR);
         }
         f = &I->fors[I->nfor - 1];
-        if (!to_type(I, f->var->n + f->step, f->var->t, &f->var->n))
+        if (!to_type(I, f->c->n + f->step, f->t, &f->c->n))
             return 0;
-        if ((f->step >= 0 && f->var->n <= f->limit) || (f->step < 0 && f->var->n >= f->limit)) {
+        if ((f->step >= 0 && f->c->n <= f->limit) || (f->step < 0 && f->c->n >= f->limit)) {
             I->pc = f->body;
             return 1;
         }
@@ -1282,58 +1684,139 @@ static int st_loop(Interp *I)
     return back_to(I, KW_DO, KW_LOOP, E_LOOP);
 }
 
-static int st_dim(Interp *I)
+/* AS тип -> VT_* (pc на имени типа) */
+static int as_type(Interp *I, int *t)
 {
+    static const char *const types[] = { "INTEGER", "LONG", "SINGLE", "DOUBLE", "STRING" };
+    int k;
+    if (cur(I)->type != T_NAME)
+        return bas_fail(I, E_SYNTAX);
+    for (k = 0; k < 5 && strcmp(cur(I)->str, types[k]) != 0; k++)
+        ;
+    if (k == 5)
+        return bas_fail(I, E_SYNTAX);
+    adv(I);
+    *t = k;
+    return 1;
+}
+
+/* DIM / REDIM [SHARED] имя[(границы)] [AS тип], ...
+ * Границы: верхняя или «нижняя TO верхняя» на каждое измерение */
+static int st_dim(Interp *I, int redim)
+{
+    int shared = accept_kw(I, KW_SHARED);
+    if (shared && I->nframe)
+        return bas_fail(I, E_SYNTAX);   /* DIM SHARED — только в модуле */
     do {
         Tok *t = cur(I);
-        if (t->type != T_NAME)
+        long lb[DIM_MAX], ub[DIM_MAX];
+        int nd = 0, array = 0, type;
+        Var *v;
+        if (t->type != T_NAME || t->idx > 0)
             return bas_fail(I, E_SYNTAX);
         adv(I);
-        if (is_op(cur(I), '('))
-            return bas_fail(I, E_UNSUPPORTED);      /* массивы — потом */
-        if (accept_kw(I, KW_AS)) {
-            static const char *const types[] = { "INTEGER", "LONG", "SINGLE", "DOUBLE", "STRING" };
-            Decl *d;
-            int k;
-            if (cur(I)->type != T_NAME || suffix_type(t->str) >= 0)
-                return bas_fail(I, E_SYNTAX);
-            for (k = 0; k < 5 && strcmp(cur(I)->str, types[k]) != 0; k++)
-                ;
-            if (k == 5)
-                return bas_fail(I, E_SYNTAX);
-            adv(I);
-            d = malloc(sizeof *d);
-            if (!d || !(d->name = bas_strdup(t->str))) {
-                free(d);
-                return bas_fail(I, E_MEMORY);
+        if (bas_accept(I, '(')) {
+            array = 1;
+            if (!bas_accept(I, ')')) {  /* a() — объявить без размера */
+                do {
+                    double d;
+                    if (nd == DIM_MAX)
+                        return bas_fail(I, E_SUBSCRIPT);
+                    if (!bas_num(I, &d) || !bas_to_long(I, d, &ub[nd]))
+                        return 0;
+                    lb[nd] = I->base;
+                    if (accept_kw(I, KW_TO)) {
+                        lb[nd] = ub[nd];
+                        if (!bas_num(I, &d) || !bas_to_long(I, d, &ub[nd]))
+                            return 0;
+                    }
+                    nd++;
+                } while (bas_accept(I, ','));
+                if (!expect(I, ')'))
+                    return 0;
             }
-            d->t = k;
-            d->next = I->decls;
-            I->decls = d;
         }
-        if (!get_var(I, t->str))
+        if (accept_kw(I, KW_AS)) {
+            if (suffix_type(t->str) >= 0)
+                return bas_fail(I, E_SYNTAX);
+            if (!as_type(I, &type) || !add_decl(I, cur_scope(I), t->str, type))
+                return 0;
+        }
+        if (!(v = lookup(I, t->str, array, 1)))
             return 0;
+        if (shared)
+            v->flags |= V_SHARED;
+        if (array && nd > 0) {
+            if (v->nd > 0) {
+                if (!redim)
+                    return bas_fail(I, E_DIMMED);
+                if (v->locks)
+                    return bas_fail(I, E_ILLEGAL);
+                free_array(v);
+            }
+            if (!dim_array(I, v, nd, lb, ub))
+                return 0;
+        }
+    } while (bas_accept(I, ','));
+    return 1;
+}
+
+/* ERASE a, b: массив освобождается; при следующем обращении — снова DIM */
+static int st_erase(Interp *I)
+{
+    do {
+        Var *a;
+        if (cur(I)->type != T_NAME)
+            return bas_fail(I, E_SYNTAX);
+        a = lookup(I, cur(I)->str, 1, 0);
+        adv(I);
+        if (!a)
+            return bas_fail(I, E_ILLEGAL);
+        if (a->locks)
+            return bas_fail(I, E_ILLEGAL);
+        free_array(a);
+    } while (bas_accept(I, ','));
+    return 1;
+}
+
+/* DEFINT A-Z, I-N ... */
+static int st_deftype(Interp *I, int t)
+{
+    do {
+        int from, to;
+        Tok *k = cur(I);
+        if (k->type != T_NAME || strlen(k->str) != 1)
+            return bas_fail(I, E_SYNTAX);
+        from = to = k->str[0] - 'A';
+        adv(I);
+        if (bas_accept(I, '-')) {
+            k = cur(I);
+            if (k->type != T_NAME || strlen(k->str) != 1)
+                return bas_fail(I, E_SYNTAX);
+            to = k->str[0] - 'A';
+            adv(I);
+        }
+        if (from < 0 || to > 25 || from > to)
+            return bas_fail(I, E_SYNTAX);
+        while (from <= to)
+            I->deftype[from++] = t;
     } while (bas_accept(I, ','));
     return 1;
 }
 
 static int st_swap(Interp *I)
 {
-    Var *a, *b;
-    Var tmp;
-    if (cur(I)->type != T_NAME || !(a = get_var(I, cur(I)->str)))
-        return bas_fail(I, E_SYNTAX);
-    adv(I);
-    if (!expect(I, ',') || cur(I)->type != T_NAME || !(b = get_var(I, cur(I)->str)))
-        return bas_fail(I, E_SYNTAX);
-    adv(I);
-    if (a->t != b->t)
+    LVal a, b;
+    Cell tmp;
+    if (!lvalue_w(I, &a) || !expect(I, ',') || !lvalue_w(I, &b))
+        return 0;
+    if (a.t != b.t)
         return bas_fail(I, E_TYPE);
-    tmp = *a;
-    a->n = b->n;
-    a->s = b->s;
-    b->n = tmp.n;
-    b->s = tmp.s;
+    tmp = *a.c;
+    a.c->n = b.c->n;
+    a.c->s = b.c->s;
+    b.c->n = tmp.n;
+    b.c->s = tmp.s;
     return 1;
 }
 
@@ -1348,17 +1831,451 @@ static int st_goto(Interp *I, int gosub)
     adv(I);
     if (gosub) {
         if (I->ngosub == GOSUB_MAX)
-            return bas_fail(I, E_MEMORY);
+            return bas_fail(I, E_STACK);
         I->gosubs[I->ngosub++] = I->pc;
     }
     jump_line(I, li);
     return 1;
 }
 
+/* ------------------------------------------------------------------------ */
+/* DATA / READ / RESTORE                                                     */
+/* ------------------------------------------------------------------------ */
+
+/* Значения DATA строки li (текст после DATA) — в конец I->data */
+static int add_data(Interp *I, const char *p, int li)
+{
+    for (;;) {
+        char buf[256];
+        int n = 0;
+        DataItem *d;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '"') {                /* в кавычках — как есть */
+            p++;
+            while (*p && *p != '"' && n < 255)
+                buf[n++] = *p++;
+            if (*p == '"')
+                p++;
+            while (*p && *p != ',')
+                p++;
+        } else {
+            while (*p && *p != ',' && n < 255)
+                buf[n++] = *p++;
+            while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+                n--;
+        }
+        buf[n] = 0;
+        d = realloc(I->data, (I->ndata + 1) * sizeof *d);
+        if (!d)
+            return 0;
+        I->data = d;
+        if (!(d[I->ndata].text = bas_strdup(buf)))
+            return 0;
+        d[I->ndata].line = li;
+        I->ndata++;
+        if (*p != ',')
+            return 1;
+        p++;
+    }
+}
+
+static int st_read(Interp *I)
+{
+    do {
+        LVal lv;
+        Value val;
+        DataItem *d;
+        if (!lvalue_w(I, &lv))
+            return 0;
+        if (I->data_pos >= I->ndata)
+            return bas_fail(I, E_OUTDATA);
+        d = &I->data[I->data_pos++];
+        if (lv.t == VT_STR) {
+            val.t = VT_STR;
+            if (!(val.s = bas_strdup(d->text)))
+                return bas_fail(I, E_MEMORY);
+        } else {
+            char *end;
+            const char *p = d->text;
+            int radix = 0;
+            val.t = VT_DBL;
+            val.s = 0;
+            if (p[0] == '&') {          /* &H10, &O17, &B101 */
+                int c = toupper((unsigned char)p[1]);
+                radix = c == 'H' ? 16 : c == 'O' ? 8 : c == 'B' ? 2 : 0;
+            }
+            if (radix)
+                val.n = (double)strtol(p + 2, &end, radix);
+            else
+                val.n = strtod(p, &end);
+            if (*end || (radix && end == p + 2)) {  /* не число: ошибка — в строке DATA */
+                bas_fail(I, E_SYNTAX);
+                I->err_line = I->lines[d->line].src;
+                return 0;
+            }
+        }
+        if (!assign(I, lv.c, lv.t, &val))
+            return 0;
+    } while (bas_accept(I, ','));
+    return 1;
+}
+
+/* RESTORE [метка]: READ снова с первого DATA (с метки) */
+static int st_restore(Interp *I)
+{
+    int li = 0;
+    if (!bas_at_end(I)) {
+        if (!find_label(I, cur(I), &li))
+            return 0;
+        adv(I);
+    }
+    for (I->data_pos = 0; I->data_pos < I->ndata && I->data[I->data_pos].line < li;
+         I->data_pos++)
+        ;
+    return 1;
+}
+
+/* ------------------------------------------------------------------------ */
+/* SUB и FUNCTION                                                            */
+/* ------------------------------------------------------------------------ */
+
+static int param_type(Interp *I, Scope *sc, const Param *pa)
+{
+    if (pa->suffix) {
+        char s[2] = { pa->suffix, 0 };
+        return suffix_type(s);
+    }
+    return pa->t >= 0 ? pa->t : name_type(I, sc, pa->base);
+}
+
+static void free_frame(Frame *f)
+{
+    int i;
+    for (i = 0; i < f->nlocked; i++)
+        f->locked[i]->locks--;
+    free_scope(&f->sc);
+    free(f->result.s);
+    free(f);
+}
+
+static Frame *new_frame(Interp *I, int pi)
+{
+    Proc *p = &I->procs[pi];
+    Frame *f = calloc(1, sizeof *f);
+    int i;
+    if (!f) {
+        bas_fail(I, E_MEMORY);
+        return 0;
+    }
+    f->proc = pi;
+    for (i = 0; i < p->np; i++)         /* x AS тип -> x без суффикса этого типа */
+        if (p->p[i].t >= 0 && !add_decl(I, &f->sc, p->p[i].base, p->p[i].t)) {
+            free_frame(f);
+            return 0;
+        }
+    return f;
+}
+
+/* Переменная-параметр в области вызова */
+static Var *param_var(Interp *I, Frame *f, const Param *pa)
+{
+    char key[KEY_MAX], name[KEY_MAX];
+    snprintf(name, sizeof name, "%s%c", pa->base, pa->suffix ? pa->suffix : 0);
+    make_key(I, &f->sc, name, pa->array, key);
+    return new_var(I, &f->sc, key);
+}
+
+/* Аргумент — просто переменная или элемент массива (до , или ) / конца)?
+ * Тогда он передаётся по ссылке */
+static int is_ref_arg(Interp *I, int parens)
+{
+    Tok *t = cur(I);
+    int k = 1, depth = 0;
+    Tok *e;
+    if (t->type != T_NAME || t->idx > 0)
+        return 0;
+    if (strcmp(t->str, "LBOUND") == 0 || strcmp(t->str, "UBOUND") == 0)
+        return 0;
+    if (is_op(peek(I, 1), '(')) {       /* a(...): до парной «)» */
+        for (k = 1;; k++) {
+            e = peek(I, k);
+            if (e->type == T_END)
+                return 0;
+            if (is_op(e, '('))
+                depth++;
+            else if (is_op(e, ')') && --depth == 0)
+                break;
+        }
+        k++;
+    }
+    e = peek(I, k);
+    return is_op(e, ',') || (parens ? is_op(e, ')')
+                                    : e->type == T_END || e->type == T_COLON || is_kw(e, KW_ELSE));
+}
+
+/* Аргументы вызова — в параметры кадра f (ещё не в стеке: имена
+ * аргументов ищутся в области вызывающего). parens: список в скобках,
+ * pc за «(» */
+static int bind_args(Interp *I, Frame *f, int parens)
+{
+    Proc *p = &I->procs[f->proc];
+    int i = 0;
+    if (parens ? bas_accept(I, ')') : bas_at_end(I))
+        return p->np == 0 ? 1 : bas_fail(I, E_ARGS);
+    for (;;) {
+        Param *pa;
+        Var *lv;
+        int t;
+        if (i >= p->np)
+            return bas_fail(I, E_ARGS);
+        pa = &p->p[i];
+        t = param_type(I, &f->sc, pa);
+        if (pa->array) {                /* массив: a() */
+            Var *a;
+            if (cur(I)->type != T_NAME || !is_op(peek(I, 1), '(') || !is_op(peek(I, 2), ')'))
+                return bas_fail(I, E_PARAM);
+            if (!(a = lookup(I, cur(I)->str, 1, 1)))
+                return 0;
+            adv(I);
+            adv(I);
+            adv(I);
+            if (a->t != t)
+                return bas_fail(I, E_PARAM);
+            if (!(lv = param_var(I, f, pa)))
+                return 0;
+            lv->alias = a;
+        } else if (is_ref_arg(I, parens)) {     /* по ссылке */
+            LVal r;
+            Pos save = I->pc;
+            if (!lvalue(I, &r))
+                return 0;
+            if (r.var && (r.var->flags & V_CONST)) {
+                I->pc = save;           /* константа — копией */
+                goto by_value;
+            }
+            if (r.t != t)
+                return bas_fail(I, E_PARAM);
+            if (!(lv = param_var(I, f, pa)))
+                return 0;
+            lv->flags |= V_REF;
+            lv->c = r.c;
+            if (r.var && (r.var->flags & V_ARRAY)) {    /* элемент: массив не трогать */
+                r.var->locks++;
+                f->locked[f->nlocked++] = r.var;
+            }
+        } else {
+            Value val;
+        by_value:
+            if (!expr(I, &val))
+                return 0;
+            if (!(lv = param_var(I, f, pa)) || !assign(I, lv->c, lv->t, &val))
+                return 0;
+        }
+        i++;
+        if (bas_accept(I, ','))
+            continue;
+        if (parens && !expect(I, ')'))
+            return 0;
+        break;
+    }
+    return i == p->np ? 1 : bas_fail(I, E_ARGS);
+}
+
+static int push_frame(Interp *I, Frame *f)
+{
+    if (I->nframe == FRAME_MAX) {
+        free_frame(f);
+        return bas_fail(I, E_STACK);
+    }
+    if (I->nframe == I->capframe) {
+        int cap = I->capframe ? I->capframe * 2 : 16;
+        Frame **p = realloc(I->frames, cap * sizeof *p);
+        if (!p) {
+            free_frame(f);
+            return bas_fail(I, E_MEMORY);
+        }
+        I->frames = p;
+        I->capframe = cap;
+    }
+    f->nfor0 = I->nfor;
+    f->ngosub0 = I->ngosub;
+    I->frames[I->nframe++] = f;
+    jump_line(I, I->procs[f->proc].line + 1);   /* тело — со следующей строки */
+    return 1;
+}
+
+/* END SUB / END FUNCTION / EXIT ...: назад к вызову */
+static int proc_return(Interp *I, int func)
+{
+    Frame *f = top_frame(I);
+    Proc *p;
+    if (!f || I->procs[f->proc].func != func)
+        return bas_fail(I, E_BLOCK);
+    p = &I->procs[f->proc];
+    if (func) {
+        val_free(&I->fret);
+        if (!cell_value(I, &f->result, p->t, &I->fret))
+            return 0;
+    }
+    I->pc = f->ret;
+    I->nfor = f->nfor0;
+    I->ngosub = f->ngosub0;
+    I->nframe--;
+    free_frame(f);
+    return 1;
+}
+
+/* CALL имя[(аргументы)] или имя [аргументы] (explicit = 0) */
+static int st_call(Interp *I, int explicit)
+{
+    Tok *t = cur(I);
+    Frame *f;
+    int ok;
+    if (t->type != T_NAME)
+        return bas_fail(I, E_SYNTAX);
+    if (t->idx == 0 || I->procs[t->idx - 1].func)
+        return bas_fail(I, E_SUBDEF);
+    if (!(f = new_frame(I, t->idx - 1)))
+        return 0;
+    adv(I);
+    if (explicit) {
+        ok = bas_accept(I, '(') ? bind_args(I, f, 1) : bind_args(I, f, 0);
+    } else {
+        /* Box(1, 2) — тоже список в скобках; Box (x) — одно выражение */
+        int parens = 0;
+        if (is_op(cur(I), '(') && I->procs[f->proc].np > 1) {
+            int k, depth = 0;
+            for (k = 0;; k++) {
+                Tok *e = peek(I, k);
+                if (e->type == T_END)
+                    break;
+                if (is_op(e, '('))
+                    depth++;
+                else if (is_op(e, ')') && --depth == 0) {
+                    e = peek(I, k + 1);
+                    parens = e->type == T_END || e->type == T_COLON || is_kw(e, KW_ELSE);
+                    break;
+                }
+            }
+        }
+        if (parens)
+            adv(I);
+        ok = bind_args(I, f, parens);
+    }
+    if (ok && !bas_at_end(I))
+        ok = bas_fail(I, E_SYNTAX);
+    if (!ok) {
+        free_frame(f);
+        return 0;
+    }
+    f->ret = I->pc;
+    return push_frame(I, f);
+}
+
+static void step(Interp *I);
+
+/* Выполнять, пока кадр base не снят (FUNCTION из выражения) */
+static int run_nested(Interp *I, int base)
+{
+    int steps = 0;
+    while (I->nframe > base) {
+        switch (I->state) {
+        case BAS_RUNNING:
+            step(I);
+            if (++steps == IDLE_STEPS) {
+                steps = 0;
+                if (I->scr->idle)
+                    I->scr->idle(I->scr, 0);
+            }
+            break;
+        case BAS_INPUT:
+        case BAS_SLEEP:
+            if (!I->scr->idle)
+                return bas_fail(I, E_UNSUPPORTED);
+            I->scr->idle(I->scr, 1);
+            break;
+        default:
+            return 0;                   /* ошибка или остановлена */
+        }
+    }
+    return I->state == BAS_RUNNING;
+}
+
+/* FUNCTION из выражения: pc на имени */
+static int call_func(Interp *I, int pi, Value *v)
+{
+    Frame *f;
+    int ok, then = I->inline_then;
+    if (I->nest >= NEST_MAX)
+        return bas_fail(I, E_STACK);
+    if (!(f = new_frame(I, pi)))
+        return 0;
+    adv(I);
+    ok = bas_accept(I, '(') ? bind_args(I, f, 1)
+                            : (I->procs[pi].np == 0 ? 1 : bas_fail(I, E_ARGS));
+    if (!ok) {
+        free_frame(f);
+        return 0;
+    }
+    f->ret = I->pc;
+    f->nested = 1;
+    if (!push_frame(I, f))
+        return 0;
+    I->nest++;
+    ok = run_nested(I, I->nframe - 1);
+    I->nest--;
+    I->inline_then = then;
+    if (!ok)
+        return 0;
+    *v = I->fret;
+    I->fret.s = 0;
+    return fix(I, v);
+}
+
+/* SHARED a, b() [AS тип] (в процедуре): имена — переменные модуля.
+ * STATIC a ...: переменные процедуры, которые живут между вызовами */
+static int st_shared(Interp *I, int stat)
+{
+    Frame *f = top_frame(I);
+    if (!f)
+        return bas_fail(I, E_SYNTAX);
+    do {
+        Tok *t = cur(I);
+        char key[KEY_MAX];
+        int array = 0, type;
+        Scope *home = stat ? &I->procs[f->proc].statics : &I->global;
+        Var *target, *local;
+        if (t->type != T_NAME || t->idx > 0)
+            return bas_fail(I, E_SYNTAX);
+        adv(I);
+        if (is_op(cur(I), '(') && is_op(peek(I, 1), ')')) {
+            adv(I);
+            adv(I);
+            array = 1;
+        }
+        if (accept_kw(I, KW_AS)) {
+            if (suffix_type(t->str) >= 0 || !as_type(I, &type)
+                || !add_decl(I, &f->sc, t->str, type) || !add_decl(I, home, t->str, type))
+                return 0;
+        }
+        make_key(I, stat ? &f->sc : &I->global, t->str, array, key);
+        if (find_var(&f->sc, key))
+            continue;                   /* уже есть (STATIC при повторном входе) */
+        if (!(target = find_var(home, key)) && !(target = new_var(I, home, key)))
+            return 0;
+        make_key(I, &f->sc, t->str, array, key);
+        if (!(local = new_var(I, &f->sc, key)))
+            return 0;
+        local->alias = target;
+    } while (bas_accept(I, ','));
+    return 1;
+}
+
 static int st_exit(Interp *I)
 {
     if (accept_kw(I, KW_FOR)) {
-        if (I->nfor == 0)
+        if (I->nfor == for_base(I))
             return bas_fail(I, E_NEXT_FOR);
         I->nfor--;
         return skip_to_next(I);
@@ -1369,7 +2286,11 @@ static int st_exit(Interp *I)
         skip_statement(I);
         return 1;
     }
-    return bas_fail(I, E_UNSUPPORTED);  /* EXIT SUB / FUNCTION — потом */
+    if (accept_kw(I, KW_SUB))
+        return proc_return(I, 0);
+    if (accept_kw(I, KW_FUNCTION))
+        return proc_return(I, 1);
+    return bas_fail(I, E_SYNTAX);
 }
 
 /* Один оператор с pc */
@@ -1380,8 +2301,15 @@ static int statement(Interp *I)
         adv(I);
         return bas_stmts[t->idx].fn(I);
     }
-    if (t->type == T_NAME)
+    if (t->type == T_NAME) {
+        if (t->idx > 0 && !I->procs[t->idx - 1].func)
+            return st_call(I, 0);       /* Box 1, 2 — вызов SUB без CALL */
         return st_assign(I);
+    }
+    if (t->type == T_DATA) {
+        adv(I);                         /* DATA при выполнении — ничего */
+        return 1;
+    }
     if (t->type != T_KW)
         return bas_fail(I, E_SYNTAX);
     adv(I);
@@ -1403,8 +2331,12 @@ static int statement(Interp *I)
     case KW_END:
         if (accept_kw(I, KW_IF))
             return 1;
+        if (accept_kw(I, KW_SUB))
+            return proc_return(I, 0);
+        if (accept_kw(I, KW_FUNCTION))
+            return proc_return(I, 1);
         if (!bas_at_end(I))
-            return bas_fail(I, E_UNSUPPORTED);  /* END SUB и т. п. — потом */
+            return bas_fail(I, E_SYNTAX);
         I->state = BAS_DONE;
         return 1;
     case KW_SYSTEM:
@@ -1422,14 +2354,42 @@ static int statement(Interp *I)
     case KW_GOTO: return st_goto(I, 0);
     case KW_GOSUB: return st_goto(I, 1);
     case KW_RETURN:
-        if (I->ngosub == 0)
+        if (I->ngosub == gosub_base(I))
             return bas_fail(I, E_RETURN_GOSUB);
         I->pc = I->gosubs[--I->ngosub];
         return 1;
     case KW_EXIT: return st_exit(I);
-    case KW_CONST: return st_assign(I);
-    case KW_DIM: return st_dim(I);
+    case KW_CONST: return st_const(I);
+    case KW_DIM: return st_dim(I, 0);
+    case KW_REDIM: return st_dim(I, 1);
+    case KW_ERASE: return st_erase(I);
     case KW_SWAP: return st_swap(I);
+    case KW_CALL: return st_call(I, 1);
+    case KW_SUB:
+    case KW_FUNCTION:                   /* модуль дошёл до процедуры: обойти */
+        jump_line(I, I->procs[I->lproc[I->pc.line]].end + 1);
+        return 1;
+    case KW_DECLARE:
+        skip_statement(I);              /* процедуры и так известны */
+        return 1;
+    case KW_SHARED: return st_shared(I, 0);
+    case KW_STATIC: return st_shared(I, 1);
+    case KW_READ: return st_read(I);
+    case KW_RESTORE: return st_restore(I);
+    case KW_OPTION: {
+        double d;
+        if (!expect_kw(I, KW_BASE) || !bas_num(I, &d))
+            return 0;
+        if (d != 0 && d != 1)
+            return bas_fail(I, E_ILLEGAL);
+        I->base = (int)d;
+        return 1;
+    }
+    case KW_DEFINT: return st_deftype(I, VT_INT);
+    case KW_DEFLNG: return st_deftype(I, VT_LNG);
+    case KW_DEFSNG: return st_deftype(I, VT_SNG);
+    case KW_DEFDBL: return st_deftype(I, VT_DBL);
+    case KW_DEFSTR: return st_deftype(I, VT_STR);
     }
     return bas_fail(I, E_SYNTAX);
 }
@@ -1450,13 +2410,39 @@ Interp *bas_new(BasScreen *scr)
 static void unload(Interp *I)
 {
     int i;
+    while (I->nframe > 0)
+        free_frame(I->frames[--I->nframe]);
+    free(I->frames);
+    I->frames = 0;
+    I->capframe = 0;
+    for (i = 0; i < I->nproc; i++) {
+        int k;
+        free(I->procs[i].name);
+        for (k = 0; k < I->procs[i].np; k++)
+            free(I->procs[i].p[k].base);
+        free_scope(&I->procs[i].statics);
+    }
+    free(I->procs);
+    I->procs = 0;
+    I->nproc = 0;
+    for (i = 0; i < I->ndata; i++)
+        free(I->data[i].text);
+    free(I->data);
+    I->data = 0;
+    I->ndata = I->data_pos = 0;
     for (i = 0; i < I->n; i++)
         lex_free(&I->lines[i]);
     free(I->lines);
+    free(I->lproc);
     I->lines = 0;
+    I->lproc = 0;
     I->n = 0;
-    free_vars(I);
-    I->nfor = I->ngosub = 0;
+    free_scope(&I->global);
+    val_free(&I->fret);
+    I->nfor = I->ngosub = I->nest = 0;
+    I->base = 0;
+    for (i = 0; i < 26; i++)
+        I->deftype[i] = VT_SNG;
 }
 
 void bas_free(Interp *I)
@@ -1467,84 +2453,224 @@ void bas_free(Interp *I)
     free(I);
 }
 
+static int load_fail(Interp *I, int code, int li)
+{
+    I->state = BAS_ERROR;
+    I->err = code;
+    I->err_line = li;
+    return I->state;
+}
+
+/* Заголовок SUB/FUNCTION в строке li -> procs[np] */
+static int parse_header(Interp *I, int li, Proc *p)
+{
+    Line *l = &I->lines[li];
+    int k = 2, n;
+    memset(p, 0, sizeof *p);
+    p->func = is_kw(&l->t[0], KW_FUNCTION);
+    p->line = li;
+    if (l->t[1].type != T_NAME)
+        return 0;
+    n = (int)strlen(l->t[1].str);
+    p->name = bas_strdup(l->t[1].str);
+    if (!p->name)
+        return 0;
+    p->t = VT_SNG;
+    if (suffix_type(p->name) >= 0) {
+        p->t = suffix_type(p->name);
+        p->name[n - 1] = 0;
+    } else {
+        int c = p->name[0] - 'A';
+        p->t = c >= 0 && c < 26 ? I->deftype[c] : VT_SNG;
+    }
+    if (is_op(&l->t[k], '(')) {
+        k++;
+        if (!is_op(&l->t[k], ')')) {
+            for (;;) {
+                Param *pa;
+                if (p->np == PARAM_MAX || l->t[k].type != T_NAME)
+                    return 0;
+                pa = &p->p[p->np++];
+                pa->base = bas_strdup(l->t[k].str);
+                if (!pa->base)
+                    return 0;
+                pa->t = -1;
+                n = (int)strlen(pa->base);
+                if (suffix_type(pa->base) >= 0) {
+                    pa->suffix = pa->base[n - 1];
+                    pa->base[n - 1] = 0;
+                }
+                k++;
+                if (is_op(&l->t[k], '(') && is_op(&l->t[k + 1], ')')) {
+                    pa->array = 1;
+                    k += 2;
+                }
+                if (is_kw(&l->t[k], KW_AS)) {
+                    static const char *const types[] = { "INTEGER", "LONG", "SINGLE", "DOUBLE", "STRING" };
+                    int ty;
+                    k++;
+                    if (l->t[k].type != T_NAME || pa->suffix)
+                        return 0;
+                    for (ty = 0; ty < 5 && strcmp(l->t[k].str, types[ty]) != 0; ty++)
+                        ;
+                    if (ty == 5)
+                        return 0;
+                    pa->t = ty;
+                    k++;
+                }
+                if (is_op(&l->t[k], ','))
+                    k++;
+                else
+                    break;
+            }
+        }
+        if (!is_op(&l->t[k], ')'))
+            return 0;
+        k++;
+    }
+    if (is_kw(&l->t[k], KW_STATIC)) {
+        p->stat = 1;
+        k++;
+    }
+    return l->t[k].type == T_END || l->t[k].type == T_COLON;
+}
+
+static int find_proc(Interp *I, const char *name)
+{
+    char base[KEY_MAX];
+    int i, n = (int)strlen(name);
+    snprintf(base, sizeof base, "%s", name);
+    if (n > 0 && suffix_type(base) >= 0)
+        base[n - 1] = 0;
+    for (i = 0; i < I->nproc; i++)
+        if (strcmp(I->procs[i].name, base) == 0)
+            return i;
+    return -1;
+}
+
 int bas_load(Interp *I, char **text, int n)
 {
-    int i, j, col;
+    int i, j, col, cur_proc = -1;
     unload(I);
     I->err = E_OK;
     I->state = BAS_RUNNING;
     I->pc.line = I->pc.tok = 0;
     I->lines = calloc(n ? n : 1, sizeof *I->lines);
-    if (!I->lines) {
-        I->state = BAS_ERROR;
-        I->err = E_MEMORY;
-        return I->state;
-    }
-    for (i = 0; i < n; i++, I->n++) {
-        if (lex_line(text[i], i, &I->lines[i], &col)) {
-            I->state = BAS_ERROR;
-            I->err = E_SYNTAX;
-            I->err_line = i;
-            return I->state;
-        }
-    }
+    I->lproc = calloc(n ? n : 1, sizeof *I->lproc);
+    if (!I->lines || !I->lproc)
+        return load_fail(I, E_MEMORY, 0);
+    for (i = 0; i < n; i++, I->n++)
+        if (lex_line(text[i], i, &I->lines[i], &col))
+            return load_fail(I, E_SYNTAX, i);
     for (i = 0; i < I->n; i++) {        /* метки — без повторов */
         for (j = 0; j < i; j++) {
             if ((I->lines[i].number >= 0 && I->lines[i].number == I->lines[j].number)
                 || (I->lines[i].label && I->lines[j].label
-                    && strcmp(I->lines[i].label, I->lines[j].label) == 0)) {
-                I->state = BAS_ERROR;
-                I->err = E_DUPLABEL;
-                I->err_line = i;
-                return I->state;
-            }
+                    && strcmp(I->lines[i].label, I->lines[j].label) == 0))
+                return load_fail(I, E_DUPLABEL, i);
         }
     }
+    /* Процедуры: SUB/FUNCTION ... END SUB/FUNCTION; DATA */
+    for (i = 0; i < I->n; i++) {
+        Line *l = &I->lines[i];
+        for (j = 0; j < l->nt; j++)
+            if (l->t[j].type == T_DATA && (j == 0 || l->t[j - 1].type == T_COLON)
+                && !add_data(I, l->t[j].str, i))
+                return load_fail(I, E_MEMORY, i);
+        if (l->t[0].type == T_KW && l->t[0].idx >= KW_DEFDBL && l->t[0].idx <= KW_DEFSTR) {
+            /* DEFtype действует по тексту: типы имён процедур — уже с ним */
+            static const int types[] = { VT_DBL, VT_INT, VT_LNG, VT_SNG, VT_STR };
+            I->pc.line = i;
+            I->pc.tok = 1;
+            if (!st_deftype(I, types[l->t[0].idx - KW_DEFDBL]))
+                return I->state;
+        }
+        if (is_kw(&l->t[0], KW_SUB) || is_kw(&l->t[0], KW_FUNCTION)) {
+            Proc *p;
+            if (cur_proc >= 0)
+                return load_fail(I, E_BLOCK, i);        /* процедура в процедуре */
+            p = realloc(I->procs, (I->nproc + 1) * sizeof *p);
+            if (!p)
+                return load_fail(I, E_MEMORY, i);
+            I->procs = p;
+            if (!parse_header(I, i, &p[I->nproc])) {
+                I->nproc++;
+                return load_fail(I, E_SYNTAX, i);
+            }
+            I->nproc++;
+            for (j = 0; j < I->nproc - 1; j++)
+                if (strcmp(p[j].name, p[I->nproc - 1].name) == 0)
+                    return load_fail(I, E_DUPDEF, i);
+            cur_proc = I->nproc - 1;
+        }
+        I->lproc[i] = cur_proc;
+        if (l->nt >= 2 && is_kw(&l->t[0], KW_END)
+            && (is_kw(&l->t[1], KW_SUB) || is_kw(&l->t[1], KW_FUNCTION))) {
+            if (cur_proc < 0 || is_kw(&l->t[1], KW_FUNCTION) != I->procs[cur_proc].func)
+                return load_fail(I, E_BLOCK, i);
+            I->procs[cur_proc].end = i;
+            cur_proc = -1;
+        }
+    }
+    if (cur_proc >= 0)
+        return load_fail(I, E_NOEND, I->procs[cur_proc].line);
+    for (i = 0; i < 26; i++)            /* при выполнении DEFtype — заново */
+        I->deftype[i] = VT_SNG;
+    I->pc.line = I->pc.tok = 0;
+    /* Имена процедур в лексемах: idx = номер + 1 */
+    for (i = 0; i < I->n; i++)
+        for (j = 0; j < I->lines[i].nt; j++)
+            if (I->lines[i].t[j].type == T_NAME)
+                I->lines[i].t[j].idx = (short)(find_proc(I, I->lines[i].t[j].str) + 1);
     if (I->n == 0)
         I->state = BAS_DONE;
     return I->state;
 }
 
+/* Один шаг: оператор (или переход через «:» / конец строки) */
+static void step(Interp *I)
+{
+    Tok *t;
+    Pos before;
+    int frames;
+    if (I->pc.line >= I->n) {
+        I->state = BAS_DONE;
+        return;
+    }
+    t = cur(I);
+    if (t->type == T_END) {
+        if (I->pc.line + 1 >= I->n)
+            I->state = BAS_DONE;
+        else
+            jump_line(I, I->pc.line + 1);
+        return;
+    }
+    if (t->type == T_COLON) {
+        adv(I);
+        return;
+    }
+    I->inline_then = 0;
+    before = I->pc;
+    frames = I->nframe;
+    if (!statement(I) || I->state != BAS_RUNNING)
+        return;
+    if (I->inline_then)
+        return;                         /* IF ... THEN оператор */
+    if (I->pc.line != before.line || I->pc.tok <= before.tok || I->nframe != frames)
+        return;                         /* переход или вызов: там начало оператора */
+    t = cur(I);
+    if (t->type == T_COLON)
+        adv(I);
+    else if (is_kw(t, KW_ELSE))         /* истинная ветвь строчного IF кончилась */
+        jump_line(I, I->pc.line + 1);
+    else if (t->type != T_END)
+        bas_fail(I, E_SYNTAX);
+}
+
 int bas_run(Interp *I, int max_steps)
 {
-    while (max_steps-- > 0 && I->state == BAS_RUNNING) {
-        Tok *t;
-        Pos before;
-        if (I->pc.line >= I->n) {
-            I->state = BAS_DONE;
-            break;
-        }
-        t = cur(I);
-        if (t->type == T_END) {
-            if (I->pc.line + 1 >= I->n) {
-                I->state = BAS_DONE;
-                break;
-            }
-            jump_line(I, I->pc.line + 1);
-            continue;
-        }
-        if (t->type == T_COLON) {
-            adv(I);
-            continue;
-        }
-        I->inline_then = 0;
-        before = I->pc;
-        if (!statement(I))
-            break;
-        if (I->state != BAS_RUNNING)
-            break;
-        if (I->inline_then)
-            continue;                   /* IF ... THEN оператор */
-        if (I->pc.line != before.line || I->pc.tok <= before.tok)
-            continue;                   /* переход: там начало оператора */
-        t = cur(I);
-        if (t->type == T_COLON)
-            adv(I);
-        else if (is_kw(t, KW_ELSE))     /* истинная ветвь строчного IF кончилась */
-            jump_line(I, I->pc.line + 1);
-        else if (t->type != T_END)
-            bas_fail(I, E_SYNTAX);
-    }
+    while (max_steps-- > 0 && I->state == BAS_RUNNING)
+        step(I);
     return I->state;
 }
 

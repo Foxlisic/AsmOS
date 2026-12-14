@@ -1,4 +1,4 @@
-/* AsmOS Basic — interp.h: интерпретатор (шаг 35).
+/* AsmOS Basic — interp.h: интерпретатор (шаги 35–36).
  *
  * Пошаговый: bas_run(I, n) выполняет не больше n операторов и возвращается
  * — IDE тем временем обрабатывает события окна. Вывод и клавиатура — через
@@ -25,6 +25,13 @@ struct BasScreen {
     int (*col)(BasScreen *);            /* текущий столбец, с 1 */
     int (*row)(BasScreen *);
     int (*inkey)(BasScreen *);          /* нажатая клавиша или 0 (не ждать) */
+    /* FUNCTION, вызванная из выражения, выполняется сразу, внутри bas_run
+     * (шаг 36). Пока она работает, интерпретатор зовёт idle: block = 0 —
+     * раз в 500 операторов, обработать события (Ctrl+Break -> bas_stop);
+     * block = 1 — программа ждёт (BAS_INPUT, BAS_SLEEP): дождаться
+     * события и передать его (bas_input, bas_wake, bas_stop). NULL — INPUT
+     * и SLEEP внутри такой FUNCTION — ошибка */
+    void (*idle)(BasScreen *, int block);
     int width, height;                  /* знаков */
     void *data;
 };
@@ -40,7 +47,9 @@ enum {                                  /* состояние после bas_run
 enum {                                  /* ошибки (как в QBasic) */
     E_OK, E_SYNTAX, E_DIV0, E_OVERFLOW, E_TYPE, E_NEXT_FOR, E_RETURN_GOSUB,
     E_LABEL, E_ILLEGAL, E_MEMORY, E_ARGS, E_BLOCK, E_WEND, E_LOOP, E_ENDIF,
-    E_UNSUPPORTED, E_STRLEN, E_DUPLABEL, E_STOP, E_COUNT
+    E_UNSUPPORTED, E_STRLEN, E_DUPLABEL, E_STOP,
+    E_SUBSCRIPT, E_DIMMED, E_OUTDATA, E_STACK, E_PARAM, E_SUBDEF, E_DUPDEF,
+    E_NOEND, E_COUNT
 };
 
 typedef struct Interp Interp;

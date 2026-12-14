@@ -191,7 +191,7 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 | `uitest` | проверка библиотеки USER для самопроверки ядра |
 | `chello` | первая программа на Си (шаг 29, `c/progs/chello.c`): pid, `argv`, `printf` с плавающей точкой; код — число аргументов |
 | `tcc` | компилятор Си (шаг 30, `c/tcc`): `run tcc -o /hello.exe /SRC/hello.c`; с шага 31 — `-shared` (DLL) и `-run` |
-| `basic` | IDE Бейсика (шаги 33–35, `c/basic`): редактор `.BAS` с подсветкой синтаксиса, выделением, буфером обмена, отменой, поиском и заменой; открыть/сохранить; F5 — выполнить программу (окно вывода); `run basic /BAS/GUESS.BAS`; «Basic» в меню «Пуск» |
+| `basic` | IDE Бейсика (шаги 33–36, `c/basic`): редактор `.BAS` с подсветкой синтаксиса, выделением, буфером обмена, отменой, поиском и заменой; открыть/сохранить; F5 — выполнить программу (окно вывода); F2 — список процедур; `run basic /BAS/SORT.BAS`; «Basic» в меню «Пуск» |
 | `basrun` | Интерпретатор Бейсика без окна (шаг 35): `basrun файл.bas`; `basrun -t a.bas …` — сверить вывод с `a.out` (ввод из `a.in`), код возврата — число несовпавших; `-g` — записать образцы |
 | `ctest` | самопроверка libc изнутри AsmOS (82 проверки): строки, `printf`, числа из строк, 64-битное деление, `malloc`, `qsort`, `setjmp`, файлы, время, `system`; ждёт аргументы `one "two three" \"q`; код — номер неудавшейся проверки |
 
@@ -255,10 +255,17 @@ Ctrl+X/C/V, отмена Ctrl+Z / возврат Ctrl+Y, поиск Ctrl+F / F3,
 «Экран программы» (SCREEN 0: 320 × 200, 40 × 12 знаков 8 × 16, 16 цветов). Язык —
 подмножество QBasic: INTEGER/LONG/SINGLE/DOUBLE и строки, PRINT, INPUT, LINE INPUT,
 IF строкой и блоком, FOR, WHILE, DO/LOOP, GOTO, GOSUB, CLS, COLOR, LOCATE, 37 функций;
-массивов и SUB пока нет. Ctrl+Break останавливает программу, ошибка выделяет строку.
+Ctrl+Break останавливает программу, ошибка выделяет строку.
 `basrun` — тот же интерпретатор в консоли и для тестов (`basrun -t`, программы —
 `/SRC/BASIC/TESTS`). Новая функция или оператор — строка в таблице `builtins.c`.
 Подробно — [35_interpreter.md](35_interpreter.md).
+
+**Массивы, DATA и процедуры (шаг 36).** `DIM a(1 TO 10, 5)`, REDIM, ERASE, LBOUND/UBOUND,
+OPTION BASE; DATA/READ/RESTORE; SUB и FUNCTION (CALL или без него, параметры по ссылке и
+по значению, `a()` — массив, локальные переменные, SHARED, STATIC, рекурсия), DEFINT
+и прочие DEFtype. Процедуры пишутся в том же тексте; IDE рисует черту перед каждой,
+F2 — список процедур, Shift+F2 / Ctrl+F2 — следующая и предыдущая. Примеры — `SORT.BAS`,
+`PRIMES.BAS`, `HANOI.BAS`. Подробно — [36_procedures.md](36_procedures.md).
 
 ### 3.3. Коды завершения
 
@@ -545,7 +552,7 @@ h; w или h ≤ 0 — снять. Это состояние окна, а не 
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном (486, 64 МиБ памяти — с шага 28, как у платы DE0-CV)
-make test       # самопроверка ядра в QEMU без окна (542 теста)
+make test       # самопроверка ядра в QEMU без окна (547 тестов)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)

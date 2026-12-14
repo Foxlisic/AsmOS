@@ -1,4 +1,4 @@
-/* AsmOS Basic — dialog.c: окна-диалоги IDE (шаг 34) */
+/* AsmOS Basic — dialog.c: окна-диалоги IDE (шаги 34, 36) */
 #include <stdio.h>
 #include <string.h>
 #include <asmosui.h>
@@ -174,4 +174,35 @@ void dlg_replace(FindOpts *o, DlgAction act)
         ui_set_text(status, msg ? msg : "");
     }
     close_dialog(d);
+}
+
+/* Выбор из списка (шаг 36): Enter или двойной щелчок — выбрать */
+int dlg_list(const char *title, const char *const *items, int n, int sel)
+{
+    int dw = 320, dh = 260, d, list, ok, cancel, r = -1, i;
+    struct wevent e;
+    d = open_dialog(title, dw, dh);
+    if (d < 0)
+        return -1;
+    list = ui_new(UI_LIST, d, 12, 12, dw - 24, dh - 60, 0, 0);
+    for (i = 0; i < n; i++)
+        ui_list_add(list, items[i]);
+    if (sel >= 0 && sel < n)
+        ui_set(list, sel);
+    ok = ui_new(UI_BUTTON, d, dw - 172, dh - 36, 75, 23, "Перейти", 0);
+    cancel = ui_new(UI_BUTTON, d, dw - 87, dh - 36, 75, 23, "Отмена", 0);
+    ui_set_default(ok);
+    ui_focus(list);
+    ui_paint(d);
+    for (;;) {
+        int k = next_event(d, &e);
+        if (k == WE_CLOSE || (k == WE_COMMAND && e.x == cancel))
+            break;
+        if (k == WE_COMMAND && (e.x == ok || e.x == list)) {
+            r = ui_get(list);
+            break;
+        }
+    }
+    close_dialog(d);
+    return r;
 }

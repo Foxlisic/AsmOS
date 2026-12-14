@@ -1,6 +1,6 @@
 ; ============================================================================
 ;  AsmOS
-;  kernel/basictest.inc.asm — самопроверка шагов 33–35: IDE Бейсика (make test)
+;  kernel/basictest.inc.asm — самопроверка шагов 33–36: IDE Бейсика (make test)
 ;
 ;  selftest_basic — исходники IDE (/SRC/BASIC) собирает TCC внутри AsmOS,
 ;  с -Wall -Werror: код без предупреждений и у TCC; edtest (шаг 34) —
@@ -13,6 +13,9 @@
 ;  Шаг 35: basrun -t (интерпретатор без окна) по программам /SRC/BASIC/TESTS —
 ;  собранный gcc и собранный TCC; st_basic_run — F5 в IDE, INPUT в окне
 ;  вывода.
+;  Шаг 36: в тестовых программах — массивы, DATA, SUB, FUNCTION, ошибки;
+;  st_basic_procs — черта перед процедурами, F2 (список), правка и отмена
+;  заголовка, F5 программы с массивом, DATA и SUB.
 ; ============================================================================
 
 ; Окно IDE: (16, 8), рабочая область 600 × 400 — на экране с (20, 30).
@@ -20,7 +23,7 @@
 ; x = 20 + 2.
 ST_BAS_X        equ 22
 ST_BAS_Y        equ 49
-%define BASRUN_TESTS "-t /SRC/BASIC/TESTS/print.bas /SRC/BASIC/TESTS/expr.bas /SRC/BASIC/TESTS/flow.bas /SRC/BASIC/TESTS/types.bas /SRC/BASIC/TESTS/input.bas /SRC/BASIC/TESTS/errors.bas"
+%define BASRUN_TESTS "-t /SRC/BASIC/TESTS/print.bas /SRC/BASIC/TESTS/expr.bas /SRC/BASIC/TESTS/flow.bas /SRC/BASIC/TESTS/types.bas /SRC/BASIC/TESTS/input.bas /SRC/BASIC/TESTS/errors.bas /SRC/BASIC/TESTS/arrays.bas /SRC/BASIC/TESTS/data.bas /SRC/BASIC/TESTS/subs.bas /SRC/BASIC/TESTS/funcs.bas /SRC/BASIC/TESTS/scope.bas /SRC/BASIC/TESTS/procerr.bas"
 
 selftest_basic:
         KPRINTF `Self-test: Basic IDE (sources built by TCC inside AsmOS)\n`
@@ -279,6 +282,7 @@ st_basic_wm:
         ST_CHECK "Basic IDE: closed by ×, exit code 0, no windows left"
         ST_FSW_RM "/BAS/T33.BAS"
         call    st_basic_run
+        call    st_basic_procs
         ST_FSW_RM "/SRC/BASIC/BASIC.EXE"
         popad
         ret
@@ -432,6 +436,230 @@ st_basic_run:
         ST_CHECK "Basic run: IDE exit code 0"
         ST_FSW_RM "/BAS/T35.BAS"
         popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  st_basic_procs — шаг 36: IDE с /BAS/SORT.BAS (строки с 0: 14 — комментарий
+;  «' Bubble sort», 15 — SUB SortNames, 23 — SUB ShowAll; всего 29, в окне
+;  22). Черта (бирюзовая, верхний ряд точек строки) — над комментарием перед
+;  процедурой. F2, ↓, Enter — к SUB SortNames (первая видимая — 7: черты
+;  над строками окна 7 и 16). «X» в начале — не заголовок: черта над
+;  комментарием (строка окна 7) пропала — её перерисовал check_separators;
+;  Ctrl+Z — снова есть. F5: «Before:»
+;  жёлтым, после сортировки «Ada Algol». Закрыть окно вывода и IDE
+;  (правок нет — без вопроса), код 0.
+; ----------------------------------------------------------------------------
+ST_SEP_X        equ 200                 ; где смотреть черту (от рабочей области)
+K36_F2          equ 0x3C
+
+st_basic_procs:
+        pushad
+        mov     esi, st_bas_prog
+        mov     ebx, st_bas_sort
+        xor     eax, eax
+        xor     edx, edx
+        xor     ecx, ecx
+        call    proc_spawn_args
+        mov     [st_bas_pid], eax
+        mov     eax, 800
+        call    st_pump
+        call    st_bas_origin
+        jc      .sep_bad
+        mov     eax, 14                 ; черта над «' Bubble sort»
+        call    st_bas_sep
+        cmp     al, COLOR_CYAN
+        jne     .sep_bad
+        mov     eax, 15                 ; над самим SUB (за комментарием) — нет
+        call    st_bas_sep
+        cmp     al, COLOR_BLUE
+        jne     .sep_bad
+        mov     eax, 13                 ; над пустой строкой — нет
+        call    st_bas_sep
+        cmp     al, COLOR_BLUE
+.sep_bad:
+        ST_CHECK "Basic procs: separator above the comment of SUB SortNames only"
+        mov     eax, K36_F2 << 8        ; F2: (модуль), SUB SortNames, SUB ShowAll
+        call    wm_key
+        mov     eax, 600
+        call    st_pump
+        call    st_wm_count             ; диалог «Процедуры» открыт
+        cmp     eax, 2
+        jne     .nav_bad
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     ecx, 50                 ; до 5 с: диалог закрыт, IDE перерисована
+.nav_wait:
+        push    ecx
+        mov     eax, 100
+        call    st_pump
+        mov     eax, 23 - 7             ; SUB ShowAll — строка 16 окна
+        call    st_bas_sep
+        pop     ecx
+        cmp     al, COLOR_CYAN
+        loopne  .nav_wait
+        jne     .nav_bad
+        mov     eax, 14 - 7             ; комментарий — строка 7 окна
+        call    st_bas_sep
+        cmp     al, COLOR_CYAN
+.nav_bad:
+        ST_CHECK "Basic procs: F2, Down, Enter jumps to SUB SortNames"
+        mov     esi, st_bas_bigx        ; «XSUB SortNames» — не заголовок
+        call    st_type
+        mov     eax, 400
+        call    st_pump
+        mov     eax, 14 - 7             ; черта над комментарием пропала
+        call    st_bas_sep
+        cmp     al, COLOR_BLUE
+        jne     .edit_bad
+        mov     eax, (KMOD_CTRL << 16) | (0x2C << 8) | 26   ; Ctrl+Z
+        call    wm_key
+        mov     eax, 400
+        call    st_pump
+        mov     eax, 14 - 7
+        call    st_bas_sep
+        cmp     al, COLOR_CYAN
+.edit_bad:
+        ST_CHECK "Basic procs: separator follows the edit and its undo"
+        mov     eax, 0x3F << 8          ; F5
+        call    wm_key
+        mov     eax, ST_OUT_X
+        mov     edx, ST_OUT_Y
+        mov     esi, st_bas_before
+        mov     bx, (14 << 8) | 0
+        call    st_wait_mono
+        jne     .run_bad
+        mov     eax, ST_OUT_X
+        mov     edx, ST_OUT_Y + 4 * 16
+        mov     esi, st_bas_sorted
+        mov     bx, (7 << 8) | 0
+        call    st_wait_mono
+.run_bad:
+        ST_CHECK "Basic procs: F5 runs SORT.BAS (DATA, array, SUB)"
+        ; закрыть окно вывода, потом IDE
+        mov     eax, 400
+        mov     edx, 220
+        call    st_bas_click_close
+        jc      .close_bad
+        mov     edx, 2
+.find_y:
+        push    edx
+        mov     eax, 400
+        call    st_find_close
+        pop     edx
+        jnc     .found_y
+        inc     edx
+        cmp     edx, 80
+        jb      .find_y
+        jmp     .close_bad
+.found_y:
+        mov     eax, 400
+        call    st_bas_click_close
+        jc      .close_bad
+        mov     ecx, 50
+.exit_wait:
+        push    ecx
+        mov     eax, 100
+        call    st_pump
+        mov     eax, [st_bas_pid]
+        call    proc_find
+        pop     ecx
+        jc      .close_bad
+        cmp     dword [ebx + proc.state], P_ZOMBIE
+        loopne  .exit_wait
+        jne     .close_bad
+        mov     eax, [st_bas_pid]
+        call    proc_wait
+        test    eax, eax
+        jmp     .closed
+.close_bad:
+        mov     eax, [st_bas_pid]       ; не вышла — убить и забрать
+        call    proc_kill
+        mov     eax, [st_bas_pid]
+        call    proc_wait
+        or      esp, esp
+.closed:
+        ST_CHECK "Basic procs: IDE closed without a question, exit code 0"
+        popad
+        ret
+
+; st_bas_origin: [st_bas_pid] -> [st_bas_ox], [st_bas_oy] — начало рабочей
+; области первого окна процесса (WM ставит окна лесенкой). CF = 1 — нет
+st_bas_origin:
+        pushad
+        mov     eax, [st_bas_pid]
+        call    proc_find
+        jc      .fail
+        xor     ecx, ecx
+.next:
+        mov     esi, [wm_windows + ecx * 4]
+        test    esi, esi
+        jz      .skip
+        cmp     [esi + win.owner], ebx
+        jne     .skip
+        mov     eax, [esi + win.x]
+        add     eax, WM_BORDER
+        mov     [st_bas_ox], eax
+        mov     eax, [esi + win.y]
+        add     eax, WM_BORDER + WM_TITLE
+        mov     [st_bas_oy], eax
+        popad
+        clc
+        ret
+.skip:
+        inc     ecx
+        cmp     ecx, WM_MAX_WINDOWS
+        jb      .next
+.fail:
+        popad
+        stc
+        ret
+
+; st_bas_sep: EAX = строка окна IDE -> AL = цвет верхнего ряда её точек
+; (x = ST_SEP_X)
+st_bas_sep:
+        push    edx
+        push    ecx
+        push    eax
+        call    wm_flush
+        pop     eax
+        shl     eax, 4                  ; × FONT_H
+        lea     edx, [eax + 19]         ; + полоса меню
+        add     edx, [st_bas_oy]
+        mov     eax, [st_bas_ox]
+        add     eax, ST_SEP_X
+        call    gfx_get_pixel
+        pop     ecx
+        pop     edx
+        ret
+
+; st_bas_click_close: EAX, EDX — где искать «×» (строка EDX) -> щелчок по
+; ней. CF = 1 — не нашлась
+st_bas_click_close:
+        pushad
+        push    edx
+        call    st_find_close
+        pop     edx
+        jc      .no
+        sub     eax, 4                  ; середина кнопки, не край
+        mov     word [st_wm_ev + mouse_event.x], ax
+        mov     word [st_wm_ev + mouse_event.y], dx
+        mov     byte [st_wm_ev + mouse_event.buttons], MP_LEFT
+        mov     byte [st_wm_ev + mouse_event.changed], MP_LEFT
+        mov     esi, st_wm_ev
+        call    wm_mouse
+        mov     byte [st_wm_ev + mouse_event.buttons], 0
+        mov     esi, st_wm_ev
+        call    wm_mouse
+        mov     eax, 400
+        call    st_pump
+        popad
+        clc
+        ret
+.no:
+        popad
+        stc
         ret
 
 ; st_wait_mono: как st_cmp_mono, но ждёт совпадения до 5 с (программа
@@ -593,6 +821,10 @@ st_bas_x_eq     db 'x =', 0
 st_bas_find     db 'HI', 0
 st_bas_yo       db 'yo', 0
 st_bas_args35   db '/BAS/T35.BAS', 0
+st_bas_sort     db '/BAS/SORT.BAS', 0
+st_bas_bigx     db 'X', 0
+st_bas_before   db 'Before:', 0
+st_bas_sorted   db 'Ada Algol Basic', 0
 st_bas_file35   db '/BAS/T35.BAS', 0
 st_bas_run1     db 'input a', 0
 st_bas_run2     db 'print a * 2', 0
@@ -606,6 +838,8 @@ st_bas_done     db 'Программа завершена', 0
         section .bss
         alignb  4
 st_bas_pid      resd 1
+st_bas_ox       resd 1                  ; st_bas_origin
+st_bas_oy       resd 1
 st_bas_mx       resd 1
 
         section .text

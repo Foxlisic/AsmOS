@@ -69,14 +69,16 @@ static int num_type(Value *a)            /* тип результата: как 
     return a->t > VT_SNG ? a->t : VT_SNG;
 }
 
-void bas_fmt_num(double v, int dbl, char *buf)
+void bas_fmt_num(double v, int type, char *buf)
 {
     char t[48], *p;
+    int dbl = type == VT_DBL;
     if (v == 0) {
         strcpy(buf, "0");
         return;
     }
-    if (v == floor(v) && fabs(v) < (dbl ? 1e16 : 1e7)) {
+    if (type == VT_INT || type == VT_LNG
+        || (v == floor(v) && fabs(v) < (dbl ? 1e16 : 1e7))) {
         snprintf(buf, 40, "%.0f", v);
         return;
     }
@@ -285,7 +287,7 @@ static int f_str(Interp *I, Value *a, int n, Value *r)
     if (!need_num(I, a))
         return 0;
     buf[0] = a->n >= 0 ? ' ' : 0;
-    bas_fmt_num(a->n, a->t == VT_DBL, buf + (a->n >= 0));
+    bas_fmt_num(a->n, a->t, buf + (a->n >= 0));
     return ret_str(I, r, buf);
 }
 

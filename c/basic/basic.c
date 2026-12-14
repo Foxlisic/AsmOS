@@ -1,4 +1,4 @@
-/* AsmOS Basic — basic.c: IDE (шаги 33–34: редактор).
+/* AsmOS Basic — basic.c: IDE (шаги 33–34: редактор, 35–36: запуск).
  *
  * Окно с полосой меню, полем текста программы (моноширинный шрифт 8 × 16,
  * подсветка синтаксиса, синий фон — как в QBasic), полосой прокрутки и
@@ -7,6 +7,9 @@
  * обмена, отмена и возврат, поиск и замена, переход к строке. Окно можно
  * растягивать, разворачивать и сворачивать. F5 — выполнить программу
  * (шаг 35): интерпретатор (interp.c) выводит в своё окно (outwin.c).
+ * Шаг 36: процедуры SUB и FUNCTION — в том же тексте; перед каждой —
+ * черта, F2 — список процедур, Shift+F2 / Ctrl+F2 — следующая и
+ * предыдущая, в строке состояния — в какой процедуре курсор.
  *
  *   > run basic                (или «Basic» в меню «Пуск»)
  *   > run basic /BAS/DEMO.BAS
@@ -18,6 +21,7 @@
  *
  * Клавиши — doc/34_editor.md. Уходя со строки, ключевые слова становятся
  * заглавными (как в QBasic). */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +40,8 @@
 #define BG          C_BLUE
 #define SEL_BG      C_LGRAY             /* выделенное: серый фон, синие буквы */
 #define SEL_FG      C_BLUE
+#define SEP_COLOR   C_CYAN              /* черта перед процедурой */
+#define PROCS_MAX   100                 /* строк в списке процедур (F2) */
 #define PATH_MAX_   256
 #define T_CARET     0                   /* таймеры окна */
 #define T_DRAG      1                   /* прокрутка, пока тянут мышью за край */
@@ -53,6 +59,7 @@
 #define K_X 0x2D
 #define K_Y 0x15
 #define K_Z 0x2C
+#define K_F2 0x3C
 #define K_F3 0x3D
 #define K_F5 0x3F
 #define K_BREAK 0x46                    /* Ctrl+Break (E0 46) и Scroll Lock */
@@ -62,7 +69,8 @@
 enum {
     CMD_NEW = 1, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, CMD_EXIT = 9,
     CMD_UNDO = 10, CMD_REDO, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_DELETE, CMD_SELALL,
-    CMD_FIND = 20, CMD_FIND_NEXT, CMD_REPLACE, CMD_GOTO,
+    CMD_FIND = 20, CMD_FIND_NEXT, CMD_REPLACE, CMD_GOTO, CMD_PROCS, CMD_NEXT_PROC,
+    CMD_PREV_PROC,
     CMD_ABOUT = 30,
     CMD_RUN = 40, CMD_STOP
 };
@@ -74,7 +82,8 @@ static const char menu_text[] =
         "Копировать  Ctrl+C=13|Вставить  Ctrl+V=14|Удалить  Del=15|-|"
         "Выделить всё  Ctrl+A=16\0"
     "Поиск|Найти...  Ctrl+F=20|Найти далее  F3=21|Заменить...  Ctrl+H=22|-|"
-        "Перейти к строке...  Ctrl+G=23\0"
+        "Перейти к строке...  Ctrl+G=23|-|Процедуры...  F2=24|"
+        "Следующая процедура  Shift+F2=25|Предыдущая процедура  Ctrl+F2=26\0"
     "Запуск|Старт  F5=40|Стоп  Ctrl+Break=41\0"
     "Справка|О программе=30\0";
 
@@ -139,18 +148,107 @@ static void draw_caret(int py)
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/* Процедуры в тексте (шаг 36)                                               */
+/* ------------------------------------------------------------------------ */
+
+/* Слово w в s (без учёта регистра), за ним — не буква и не цифра? */
+static int word_at(const char *s, const char *w)
+{
+    while (*w)
+        if (toupper((unsigned char)*s++) != *w++)
+            return 0;
+    return !isalnum((unsigned char)*s) && *s != '_' && *s != '$' && *s != '%';
+}
+
+static const char *skip_sp(const char *s)
+{
+    while (*s == ' ' || *s == '\t')
+        s++;
+    return s;
+}
+
+/* Строка y — заголовок процедуры? 1 — SUB, 2 — FUNCTION; имя — в name */
+static int proc_kind(int y, char *name, int size)
+{
+    const char *s = skip_sp(ed.line[y]);
+    int kind = 0, n = 0;
+    if (word_at(s, "SUB"))
+        kind = 1, s += 3;
+    else if (word_at(s, "FUNCTION"))
+        kind = 2, s += 8;
+    else
+        return 0;
+    s = skip_sp(s);
+    if (!isalpha((unsigned char)*s))
+        return 0;
+    if (name) {
+        while ((isalnum((unsigned char)*s) || strchr("_.$%&!#", *s)) && n < size - 1)
+            name[n++] = *s++;
+        name[n] = 0;
+    }
+    return kind;
+}
+
+/* END SUB / END FUNCTION? */
+static int proc_end(int y)
+{
+    const char *s = skip_sp(ed.line[y]);
+    if (!word_at(s, "END"))
+        return 0;
+    s = skip_sp(s + 3);
+    return word_at(s, "SUB") || word_at(s, "FUNCTION");
+}
+
+static int comment_line(int y)
+{
+    const char *s = skip_sp(ed.line[y]);
+    return *s == '\'' || word_at(s, "REM");
+}
+
+/* Черта над строкой y: перед заголовком процедуры, а если над ним
+ * комментарии — перед ними (это описание процедуры) */
+static int sep_above(int y)
+{
+    int k = y;
+    if (y <= 0 || y >= ed.n || comment_line(y - 1))
+        return 0;
+    while (k < ed.n && comment_line(k))
+        k++;
+    return k < ed.n && proc_kind(k, 0, 0);
+}
+
+/* Процедура, в которой строка y: номер строки заголовка или -1 (модуль) */
+static int proc_of_line(int y)
+{
+    int k;
+    for (k = y; k >= 0; k--) {
+        if (proc_kind(k, 0, 0))
+            return k;
+        if (proc_end(k) && k < y)
+            return -1;
+    }
+    return -1;
+}
+
+/* Строка y — 1 бит: черта сверху. Что нарисовано (для check_separators) */
+static unsigned char sep_drawn[256];
+
 /* Строка текста y (за концом текста — пустая) на своём месте поля */
 static void draw_line(int y)
 {
-    int row = y - ed.top, py, len, i, end, sa = 0, sb = 0, eol_sel = 0;
+    int row = y - ed.top, py, len, i, end, sa = 0, sb = 0, eol_sel = 0, sep;
     int y1, x1, y2, x2;
     char seg[256];
     if (row < 0 || row >= rows || minimized)
         return;
     py = UI_MENU_H + row * FONT_H;
     wd_fill(win, 0, py, text_w, FONT_H, BG);
-    if (y >= ed.n)
+    if (y >= ed.n) {
+        if (row < (int)sizeof sep_drawn)
+            sep_drawn[row] = 0;
         return;
+    }
     {
         const char *s = ed.line[y];
         len = (int)strlen(s);
@@ -186,8 +284,25 @@ static void draw_line(int y)
         if (eol_sel && len >= ed.left && len < ed.left + cols)
             wd_fill(win, MARGIN + (len - ed.left) * FONT_W, py, FONT_W, FONT_H, SEL_BG);
     }
+    sep = sep_above(y);
+    if (sep)                            /* верхний ряд точек знака всегда пуст */
+        wd_fill(win, 0, py, text_w, 1, SEP_COLOR);
+    if (row < (int)sizeof sep_drawn)
+        sep_drawn[row] = (unsigned char)sep;
     if (y == ed.cy && caret_on && focused)
         draw_caret(py);
+}
+
+/* Правка могла добавить или убрать заголовок процедуры — черта у другой
+ * строки: перерисовать строки, у которых она поменялась */
+static void check_separators(void)
+{
+    int row;
+    if (minimized)
+        return;
+    for (row = 0; row < rows && row < (int)sizeof sep_drawn; row++)
+        if (sep_above(ed.top + row) != sep_drawn[row])
+            draw_line(ed.top + row);
 }
 
 static void draw_text(void)
@@ -214,7 +329,7 @@ static const char *base_name(const char *p)
 static void draw_status(void)
 {
     int sy = H - STATUS_H, w;
-    char left[PATH_MAX_ + 16], right[64];
+    char left[PATH_MAX_ + 16], right[112];
     if (minimized)
         return;
     wd_fill(win, 0, sy, W, STATUS_H, UI_FACE);
@@ -224,8 +339,16 @@ static void draw_status(void)
     else
         snprintf(left, sizeof left, "%s%s", path[0] ? base_name(path) : "Без имени",
                  ed_modified(&ed) ? " *" : "");
-    snprintf(right, sizeof right, "Стр %d  Поз %d  %s", ed.cy + 1, ed.cx + 1,
-             ed.insert ? "ВСТ" : "ЗАМ");
+    {
+        char name[40], where[48] = "";
+        int hdr = proc_of_line(ed.cy);
+        if (hdr >= 0) {
+            int kind = proc_kind(hdr, name, sizeof name);
+            snprintf(where, sizeof where, "%s %s   ", kind == 1 ? "SUB" : "FUNCTION", name);
+        }
+        snprintf(right, sizeof right, "%sСтр %d  Поз %d  %s", where, ed.cy + 1, ed.cx + 1,
+                 ed.insert ? "ВСТ" : "ЗАМ");
+    }
     w = wd_ptext_w(win, right);
     wd_ptext(win, 6, sy + 4, left, C_BLACK, WD_TRANSPARENT);
     wd_ptext(win, W - 8 - w, sy + 4, right, C_BLACK, WD_TRANSPARENT);
@@ -441,9 +564,64 @@ static void cmd_goto(void)
     show_all();
 }
 
+static void fix_case(int y);
+
+/* Курсор — на строку y, она — первой в окне (шаг 36) */
+static void jump_to_line(int y)
+{
+    fix_case(ed.cy);
+    ed_goto(&ed, y, 0, 0);
+    ed.top = y < ed.n - rows ? y : ed.n - rows;
+    if (ed.top < 0)
+        ed.top = 0;
+    show_all();
+}
+
+/* F2: список процедур, «(модуль)» — начало программы */
+static void cmd_procs(void)
+{
+    static char names[PROCS_MAX][40];
+    static const char *items[PROCS_MAX];
+    int lines[PROCS_MAX], n = 1, y, sel = 0, here = proc_of_line(ed.cy), r;
+    snprintf(names[0], sizeof names[0], "%s", "(модуль)");
+    lines[0] = 0;
+    for (y = 0; y < ed.n && n < PROCS_MAX; y++) {
+        char name[32];
+        int kind = proc_kind(y, name, sizeof name);
+        if (!kind)
+            continue;
+        snprintf(names[n], sizeof names[n], "%s %s", kind == 1 ? "SUB" : "FUNCTION", name);
+        if (y == here)
+            sel = n;
+        lines[n++] = y;
+    }
+    for (y = 0; y < n; y++)
+        items[y] = names[y];
+    r = dlg_list("Процедуры", items, n, sel);
+    redraw_all();
+    if (r >= 0)
+        jump_to_line(lines[r]);
+}
+
+/* Shift+F2 / Ctrl+F2: заголовок следующей / предыдущей процедуры */
+static void cmd_proc_step(int dir)
+{
+    int y = ed.cy + dir;
+    for (; y >= 0 && y < ed.n; y += dir)
+        if (proc_kind(y, 0, 0)) {
+            jump_to_line(y);
+            return;
+        }
+    if (dir < 0 && ed.cy > 0) {         /* выше процедур нет — к началу модуля */
+        jump_to_line(0);
+        return;
+    }
+    say("%s", dir > 0 ? "Дальше процедур нет" : "Выше процедур нет");
+}
+
 static void cmd_about(void)
 {
-    dlg_ask("AsmOS Basic", "(шаг 35: редактор и интерпретатор)", 0);
+    dlg_ask("AsmOS Basic", "(шаг 36: процедуры, массивы, DATA)", 0);
     redraw_all();
 }
 
@@ -457,7 +635,6 @@ static int running(void)
     return st == BAS_RUNNING || st == BAS_INPUT || st == BAS_SLEEP;
 }
 
-static void fix_case(int y);
 
 /* Ошибка: сообщение, строка программы — выделена */
 static void show_error(void)
@@ -477,7 +654,11 @@ static void show_error(void)
     redraw_all();
 }
 
-/* После шага интерпретатора: что он теперь делает */
+static int reported;                    /* конец программы уже показан */
+
+/* После шага интерпретатора: что он теперь делает. Конец программы
+ * сообщается один раз: при FUNCTION (шаг 36) его можно увидеть и внутри
+ * ide_idle, и потом в главном цикле */
 static void after_run(int st)
 {
     ow_flush(&ow);
@@ -486,10 +667,14 @@ static void after_run(int st)
         ow_begin_input(&ow);
         break;
     case BAS_DONE:
-        say("%s", "Программа завершена");
+        if (!reported)
+            say("%s", "Программа завершена");
+        reported = 1;
         break;
     case BAS_ERROR:
-        show_error();
+        if (!reported)
+            show_error();
+        reported = 1;
         break;
     }
 }
@@ -497,6 +682,9 @@ static void after_run(int st)
 static void cmd_run(void)
 {
     int st;
+    if (running())
+        return;                         /* уже идёт (F5 изнутри FUNCTION) */
+    reported = 0;
     fix_case(ed.cy);
     if (!bi && !(bi = bas_new(&ow.scr))) {
         say("%s", "Не хватает памяти");
@@ -519,6 +707,7 @@ static void cmd_stop(void)
     ow.inputting = 0;
     ow_flush(&ow);
     say("%s", "Программа остановлена");
+    reported = 1;
 }
 
 /* Ctrl+Break; в окне вывода (ctrl_c = 1) — и Ctrl+C, в редакторе Ctrl+C —
@@ -610,6 +799,9 @@ static void command(int cmd)
         redraw_all();
         return;
     case CMD_GOTO: cmd_goto(); return;
+    case CMD_PROCS: cmd_procs(); return;
+    case CMD_NEXT_PROC: cmd_proc_step(1); return;
+    case CMD_PREV_PROC: cmd_proc_step(-1); return;
     case CMD_ABOUT: cmd_about(); return;
     case CMD_RUN: cmd_run(); return;
     case CMD_STOP: cmd_stop(); return;
@@ -694,6 +886,10 @@ static void on_key(unsigned d)
     }
     if (is_break(d, 0)) {
         command(CMD_STOP);
+        return;
+    }
+    if (key == K_F2) {
+        command(shift ? CMD_NEXT_PROC : ctrl ? CMD_PREV_PROC : CMD_PROCS);
         return;
     }
     if (key == K_F3) {
@@ -864,6 +1060,108 @@ static void scroll_to(int top)
 
 /* ------------------------------------------------------------------------ */
 
+/* Событие любого окна IDE (и окна вывода) */
+static void dispatch(struct wevent *ev)
+{
+    struct wevent e = *ev;
+    if (!ui_event(&e))
+        return;                         /* забрала библиотека */
+    if (ow.win >= 0 && e.win == ow.win) {
+        on_out_event(&e);
+        return;
+    }
+    if (e.type == WE_COMMAND && (e.x == menu || e.x == 0)) {
+        command((int)e.data);           /* полоса меню или контекстное меню */
+        return;
+    }
+    if (e.win != win)
+        return;
+    switch (e.type) {
+    case WE_KEY:
+        on_key(e.data);
+        break;
+    case WE_MOUSE_DOWN:
+        on_mouse_down(&e);
+        break;
+    case WE_MOUSE_MOVE:
+        on_mouse_move(&e);
+        break;
+    case WE_MOUSE_UP:
+        on_mouse_up();
+        break;
+    case WE_LOST:
+        on_mouse_up();
+        break;
+    case WE_WHEEL:
+        scroll_to(ed.top + 3 * WEV_WHEEL(&e));
+        break;
+    case WE_CHANGED:
+        if (e.x == sbar)
+            scroll_to((int)e.data);
+        break;
+    case WE_TIMER:
+        if (e.data == T_CARET && focused) {
+            caret_on = !caret_on;
+            draw_line(ed.cy);
+        } else if (e.data == T_DRAG && dragging) {
+            int y = drag_y < UI_MENU_H ? UI_MENU_H - 1 : UI_MENU_H + rows * FONT_H;
+            drag_to(drag_x, y);     /* на строку за краем: прокрутка */
+        }
+        break;
+    case WE_FOCUS:
+    case WE_BLUR:
+        focused = e.type == WE_FOCUS;
+        caret_on = 1;
+        if (!focused)
+            on_mouse_up();
+        draw_line(ed.cy);
+        break;
+    case WE_RESIZE:
+        W = e.x;
+        H = e.y;
+        layout();
+        create_controls();
+        ed_scroll_to_cursor(&ed, rows, cols);
+        redraw_all();
+        break;
+    case WE_STATE:
+        minimized = (e.data & WS_MIN) != 0;
+        redraw_all();
+        break;
+    case WE_CLOSE:
+        cmd_exit();
+        break;
+    }
+    check_separators();
+}
+
+/* Интерпретатор ждёт внутри FUNCTION (шаг 36): block = 0 — разобрать
+ * накопившиеся события, block = 1 — дождаться одного (INPUT, SLEEP) */
+static void ide_idle(BasScreen *s, int block)
+{
+    struct wevent e;
+    int st = bas_state(bi);
+    (void)s;
+    ow_flush(&ow);
+    if (st == BAS_INPUT && !ow.inputting)
+        ow_begin_input(&ow);
+    if (block) {
+        int ms = -1;
+        if (st == BAS_SLEEP && bas_wake_time(bi) >= 0) {
+            long left = bas_wake_time(bi) - (long)clock();
+            ms = left > 0 ? (int)left : 0;
+        }
+        if (win_event(0, &e, ms) > 0)
+            dispatch(&e);
+        else if (st == BAS_SLEEP && bas_wake_time(bi) >= 0
+                 && (long)clock() >= bas_wake_time(bi))
+            bas_wake(bi);
+        return;
+    }
+    while (bas_state(bi) == BAS_RUNNING && win_event(0, &e, 0) > 0)
+        dispatch(&e);
+}
+
 int main(int argc, char **argv)
 {
     struct wevent e;
@@ -883,6 +1181,7 @@ int main(int argc, char **argv)
     win_timer(win, T_CARET, 500);       /* мигание курсора */
     redraw_all();
     ow_init(&ow);
+    ow.scr.idle = ide_idle;
     for (;;) {
         int st = bi ? bas_state(bi) : BAS_DONE, ms = -1;
         if (st == BAS_RUNNING)
@@ -904,73 +1203,6 @@ int main(int argc, char **argv)
             }
             continue;
         }
-        if (!ui_event(&e))
-            continue;                   /* забрала библиотека */
-        if (ow.win >= 0 && e.win == ow.win) {
-            on_out_event(&e);
-            continue;
-        }
-        if (e.type == WE_COMMAND && (e.x == menu || e.x == 0)) {
-            command((int)e.data);       /* полоса меню или контекстное меню */
-            continue;
-        }
-        if (e.win != win)
-            continue;
-        switch (e.type) {
-        case WE_KEY:
-            on_key(e.data);
-            break;
-        case WE_MOUSE_DOWN:
-            on_mouse_down(&e);
-            break;
-        case WE_MOUSE_MOVE:
-            on_mouse_move(&e);
-            break;
-        case WE_MOUSE_UP:
-            on_mouse_up();
-            break;
-        case WE_LOST:
-            on_mouse_up();
-            break;
-        case WE_WHEEL:
-            scroll_to(ed.top + 3 * WEV_WHEEL(&e));
-            break;
-        case WE_CHANGED:
-            if (e.x == sbar)
-                scroll_to((int)e.data);
-            break;
-        case WE_TIMER:
-            if (e.data == T_CARET && focused) {
-                caret_on = !caret_on;
-                draw_line(ed.cy);
-            } else if (e.data == T_DRAG && dragging) {
-                int y = drag_y < UI_MENU_H ? UI_MENU_H - 1 : UI_MENU_H + rows * FONT_H;
-                drag_to(drag_x, y);     /* на строку за краем: прокрутка */
-            }
-            break;
-        case WE_FOCUS:
-        case WE_BLUR:
-            focused = e.type == WE_FOCUS;
-            caret_on = 1;
-            if (!focused)
-                on_mouse_up();
-            draw_line(ed.cy);
-            break;
-        case WE_RESIZE:
-            W = e.x;
-            H = e.y;
-            layout();
-            create_controls();
-            ed_scroll_to_cursor(&ed, rows, cols);
-            redraw_all();
-            break;
-        case WE_STATE:
-            minimized = (e.data & WS_MIN) != 0;
-            redraw_all();
-            break;
-        case WE_CLOSE:
-            cmd_exit();
-            break;
-        }
+        dispatch(&e);
     }
 }

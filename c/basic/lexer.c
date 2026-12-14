@@ -8,10 +8,13 @@
 #include "builtins.h"
 
 static const char *const kw_names[KW_COUNT] = {
-    "AND", "AS", "CONST", "DIM", "DO", "ELSE", "ELSEIF", "END",
-    "EXIT", "FOR", "GOSUB", "GOTO", "IF", "INPUT", "LET", "LINE",
-    "LOOP", "MOD", "NEXT", "NOT", "OR", "PRINT", "RETURN", "STEP",
-    "STOP", "SWAP", "SYSTEM", "THEN", "TO", "UNTIL", "WEND", "WHILE",
+    "AND", "AS", "BASE", "CALL", "CONST", "DATA", "DECLARE",
+    "DEFDBL", "DEFINT", "DEFLNG", "DEFSNG", "DEFSTR", "DIM", "DO",
+    "ELSE", "ELSEIF", "END", "ERASE", "EXIT", "FOR", "FUNCTION",
+    "GOSUB", "GOTO", "IF", "INPUT", "LET", "LINE", "LOOP", "MOD",
+    "NEXT", "NOT", "OPTION", "OR", "PRINT", "READ", "REDIM",
+    "RESTORE", "RETURN", "SHARED", "STATIC", "STEP", "STOP", "SUB",
+    "SWAP", "SYSTEM", "THEN", "TO", "UNTIL", "WEND", "WHILE",
     "XOR"
 };
 
@@ -174,13 +177,27 @@ int lex_line(const char *s, int src, Line *l, int *err_col)
             if (strcmp(w, "REM") == 0)
                 break;
             /* «метка:» в начале строки */
-            if (l->nt == 0 && *p == ':' && !is_suffix(w[n - 1]) && find_kw(w) < 0
+            if (l->nt == 0 && !l->label && *p == ':' && !is_suffix(w[n - 1]) && find_kw(w) < 0
                 && bi_find_stmt(w) < 0) {
                 l->label = dupn(w, n);
                 p++;
                 continue;
             }
-            if ((kw = find_kw(w)) >= 0) {
+            if ((kw = find_kw(w)) == KW_DATA) {
+                /* DATA: всё до «:» вне кавычек — одной лексемой, как есть */
+                const char *q;
+                int quote = 0;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                q = p;
+                while (*p && (quote || *p != ':')) {
+                    if (*p == '"')
+                        quote = !quote;
+                    p++;
+                }
+                t.type = T_DATA;
+                t.str = dupn(q, (int)(p - q));
+            } else if (kw >= 0) {
                 t.type = T_KW;
                 t.idx = (short)kw;
             } else if ((idx = bi_find_func(w)) >= 0) {

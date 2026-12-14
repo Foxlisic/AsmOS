@@ -13,7 +13,7 @@
 
 /* Ключевые слова — по алфавиту (двоичный поиск), заглавными */
 static const char *const keywords[] = {
-    "ABS", "ACCESS", "AND", "ANY", "APPEND", "AS", "ASC", "ATN", "BEEP",
+    "ABS", "ACCESS", "AND", "ANY", "APPEND", "AS", "ASC", "ATN", "BASE", "BEEP",
     "BINARY", "BLOAD", "BSAVE", "CALL", "CASE", "CDBL", "CHAIN", "CHDIR",
     "CHR$", "CINT", "CIRCLE", "CLEAR", "CLNG", "CLOSE", "CLS", "COLOR",
     "COMMAND$", "COMMON", "CONST", "COS", "CSNG", "CSRLIN", "CVD", "CVI",

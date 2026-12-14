@@ -27,4 +27,8 @@ enum { DLG_FIND_NEXT, DLG_REPLACE, DLG_REPLACE_ALL };
 typedef const char *(*DlgAction)(int action, FindOpts *o);
 void dlg_replace(FindOpts *o, DlgAction act);
 
+/* Выбор строки из списка (шаг 36): номер или -1 (отмена); sel — какая
+ * выбрана сначала. Строки — до 39 байт, всего не больше ~100 */
+int dlg_list(const char *title, const char *const *items, int n, int sel);
+
 #endif

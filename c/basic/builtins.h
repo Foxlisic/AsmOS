@@ -24,8 +24,9 @@ extern const BasStmt bas_stmts[];
 int bi_find_func(const char *name);     /* номер или -1 */
 int bi_find_stmt(const char *name);
 
-/* Число в текст, как PRINT/STR$: «1», «-2.5», «.3333333», «1E+20»;
- * dbl — 16 значащих цифр, иначе 7 */
-void bas_fmt_num(double v, int dbl, char *buf);
+/* Число типа type (VT_*) в текст, как PRINT/STR$: «1», «-2.5», «.3333333»,
+ * «1E+20»; INTEGER и LONG — всегда все цифры, DOUBLE — 16 значащих, SINGLE
+ * — 7 */
+void bas_fmt_num(double v, int type, char *buf);
 
 #endif
