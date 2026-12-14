@@ -48,7 +48,10 @@ SYS_DATETIME    equ 22      ; EBX -> datetime (часы CMOS)
 SYS_WIN_POPUP   equ 23      ; EBX = id хозяина, ECX = x | y << 16 (в его рабочей
                             ; области), EDX = ширина | высота << 16, ESI =
                             ; высота якоря -> id всплывающего окна (шаг 25)
-SYS_COUNT       equ 24
+SYS_WIN_TIMER   equ 24      ; EBX = id окна, ECX = таймер 0..7, EDX = мс
+                            ; (0 — остановить) -> 0 (шаг 26); окну — WE_TIMER
+SYS_COUNT       equ 25
+WIN_TIMERS      equ 8       ; таймеров у окна; 7 — у библиотеки USER
 
 SPAWN_DETACHED  equ -1      ; SYS_SPAWN: потомка уберёт ядро, вывод — на консоль
 WAIT_NOHANG     equ 1       ; SYS_WAIT: ещё работает — -E_AGAIN, не ждать
@@ -188,6 +191,8 @@ WE_STATE        equ 12      ; свёрнуто / развёрнуто: data = WS
 WE_LOST         equ 13      ; очередь переполнялась: data = потеряно событий
 WE_POPUP_END    equ 14      ; щелчок мимо всплывающего окна (шаг 25): хозяину,
                             ; data = id всплывающего — закройте его
+WE_TIMER        equ 15      ; таймер окна сработал (шаг 26): data = номер
+                            ; таймера; не прочитано — новое не встаёт
 
 ; Поля data у событий мыши (WE_MOUSE_*, WE_WHEEL) — по байту:
 ;   [wev + WEV_BUTTONS]  кнопки: 1 левая, 2 правая, 4 средняя

@@ -105,6 +105,8 @@ combo_is_open:
         push    eax
         cmp     dword [ui_pop], 0
         je      .no
+        cmp     dword [ui_pop_kind], POP_COMBO
+        jne     .no
         call    elem_id
         cmp     [ui_pop_elem], eax
         jmp     .done
@@ -144,6 +146,7 @@ combo_open:
         test    eax, eax
         js      .done
         mov     [ui_pop], eax
+        mov     dword [ui_pop_kind], POP_COMBO
         call    elem_id
         mov     [ui_pop_elem], eax
         mov     dword [ui_pop_cap], 0
@@ -163,6 +166,7 @@ combo_open:
 
 ; combo_close: закрыть открытое всплывающее окно (если есть); его список —
 ; перерисовать
+pop_close:                              ; (любое: строк или меню — шаг 26)
 combo_close:
         pushad
         mov     ebx, [ui_pop]

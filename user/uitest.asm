@@ -20,9 +20,45 @@
 ;  мышью и клавишами. Код возврата: 0 — всё верно, иначе номер проверки
 ;  (100 + n — n-е ожидаемое событие не то). Только на диске
 ;  (/BIN/UITEST.EXE).
+;
+;  Шаг 26, потом: второе окно (330, 250) 220 × 100 — полоса меню
+;  (0, 0) 220 × 19, поле (10, 40) 100 × 21, полоса прокрутки (190, 25)
+;  16 × 70 (0..20): меню мышью и клавишами, контекстное меню, автоповтор,
+;  мигание курсора. Затем три диалога файла. Коды 200+ — эти проверки.
 ; ============================================================================
 %include "lib.inc.asm"
 %include "win.inc.asm"
+
+; WANT тип, элемент, чем, значение, код — следующее событие должно быть
+; таким (элемент и прочее — у WE_COMMAND / WE_CHANGED), иначе выход с кодом
+%macro WANT 5
+        call    next_event
+        cmp     dword [wev + wevent.type], %1
+        jne     %%bad
+        movzx   eax, word [wev + wevent.elem]
+        cmp     eax, %2
+        jne     %%bad
+        movzx   eax, word [wev + wevent.how]
+        cmp     eax, %3
+        jne     %%bad
+        mov     eax, [wev + wevent.data]
+        cmp     eax, %4
+        je      %%ok
+  %%bad:                                ; код × 1000 + тип пришедшего
+        mov     ebx, %5 * 1000
+        add     ebx, [wev + wevent.type]
+        SYSCALL SYS_EXIT
+  %%ok:
+%endmacro
+
+; WANT_T тип, код — следующее событие — этого типа
+%macro WANT_T 2
+        call    next_event
+        cmp     dword [wev + wevent.type], %1
+        je      %%ok
+        EXIT    %2
+  %%ok:
+%endmacro
 
 %macro CHECK 2
         cmp     eax, %2
@@ -312,7 +348,124 @@ start:
         GET     1, 56, -E_INVAL
         call    win_destroy
         CHECK   57, 0
+
+        ; --- Шаг 26: меню, контекстное меню, автоповтор, курсор ---
+        mov     eax, 330
+        mov     edx, 250
+        mov     ecx, 220
+        mov     esi, 100
+        mov     edi, title2
+        call    win_create
+        test    eax, eax
+        jg      .win2_ok
+        EXIT    200
+.win2_ok:
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, 220
+        mov     esi, 100
+        mov     bl, UI_FACE
+        call    wd_fill
+        UI_NEW  UI_MENU, 0, 0, 220, 19, menus, 0
+        mov     [bar], eax
+        UI_NEW  UI_EDIT, 10, 40, 100, 21, 0, 0
+        UI_NEW  UI_SCROLL, 190, 25, 16, 70, 0, 0
+        mov     [sc2], eax
+        mov     edx, 20
+        mov     ecx, 5
+        call    [ui_set_range]
+        CHECK   201, 0
+        WANT    WE_COMMAND, [bar], UI_BY_MOUSE, 1, 202 ; Файл → Открыть...
+        WANT    WE_COMMAND, [bar], UI_BY_KEY, 9, 203   ; F10 → ← ↓ ↓ ↓ Выход
+        call    next_event              ; правая кнопка — контекстное меню
+        cmp     dword [wev + wevent.type], WE_MOUSE_DOWN
+        jne     .ctx_bad
+        test    byte [wev + WEV_BUTTONS], 2
+        jnz     .ctx
+.ctx_bad:
+        EXIT    204
+.ctx:
+        movsx   eax, word [wev + wevent.x]
+        movsx   edx, word [wev + wevent.y]
+        mov     ebx, [win_id]
+        mov     esi, ctx_menu
+        call    [ui_menu_popup]
+        CHECK   205, 0
+        WANT_T  WE_MOUSE_UP, 206
+        WANT    WE_COMMAND, 0, UI_BY_MOUSE, 12, 207    ; «Два»
+        ; автоповтор: стрелку держат — значение растёт само
+        WANT    WE_CHANGED, [sc2], UI_BY_MOUSE, 1, 208
+.repeat:
+        call    next_event
+        cmp     dword [wev + wevent.type], WE_CHANGED
+        jne     .repeat_done
+        mov     eax, [wev + wevent.data]
+        mov     [rep_max], eax
+        jmp     .repeat
+.repeat_done:
+        cmp     dword [wev + wevent.type], WE_CLOSE ; (курсор — без событий)
+        je      .closed2
+        EXIT    209
+.closed2:
+        cmp     dword [rep_max], 5      ; за секунду — не меньше 5 шагов
+        jge     .repeat_ok
+        EXIT    210
+.repeat_ok:
+        mov     ebx, [win_id]
+        call    [ui_destroy_win]
+        call    win_destroy
+
+        ; --- Шаг 26: диалоги файла ---
+        mov     byte [path], 0          ; 1: «hello.txt», Enter
+        mov     esi, s_open_t
+        mov     edi, path
+        mov     ecx, 64
+        mov     edx, UI_FILE_OPEN
+        call    [ui_file_dialog]
+        CHECK   211, 1
+        mov     esi, s_want1
+        call    path_is
+        CHECK   212, 0
+        mov     esi, s_start2           ; 2: «/BIN/x», Esc — отмена
+        mov     edi, path
+        mov     ecx, 16
+        rep     movsb
+        mov     esi, s_save_t
+        mov     edi, path
+        mov     ecx, 64
+        mov     edx, UI_FILE_SAVE
+        call    [ui_file_dialog]
+        CHECK   213, 0
+        mov     byte [path], 0          ; 3: «BIN», Enter — в папку;
+        mov     esi, s_open_t           ; «UITEST.EXE», Enter
+        mov     edi, path
+        mov     ecx, 64
+        mov     edx, UI_FILE_OPEN
+        call    [ui_file_dialog]
+        CHECK   214, 1
+        mov     esi, s_want3
+        call    path_is
+        CHECK   215, 0
         EXIT    0
+
+; path_is: ESI -> ожидаемая строка -> EAX = 0 — path такой же
+path_is:
+        mov     edi, path
+.next:
+        mov     al, [esi]
+        cmp     al, [edi]
+        jne     .diff
+        test    al, al
+        jz      .same
+        inc     esi
+        inc     edi
+        jmp     .next
+.same:
+        xor     eax, eax
+        ret
+.diff:
+        mov     eax, 1
+        ret
 
 ; next_event: следующее событие для программы (то, что пропустила
 ; библиотека), без движения мыши, входа / выхода и фокуса окна.
@@ -384,6 +537,16 @@ expect:
         dd      0
 
 title           db 'uitest', 0
+title2          db 'uitest 2', 0
+menus           db 'Файл|Открыть...=1|-|Выход=9', 0
+                db 'Правка|Копировать=5|Вставить=6', 0, 0
+ctx_menu        db 'Один=11|-|Два=12', 0
+s_open_t        db 'Открыть файл', 0
+s_save_t        db 'Сохранить файл', 0
+s_want1         db '/hello.txt', 0
+s_start2        db '/BIN/x', 0
+                times 9 db 0
+s_want3         db '/BIN/UITEST.EXE', 0
 s_ok            db 'OK', 0
 s_cancel        db 'Cancel', 0
 s_hello         db 'Привет', 0
@@ -413,6 +576,10 @@ s_a_ya40        db 'A'
 
         section .bss
 n_ev            resd 1
+bar             resd 1
+sc2             resd 1
+rep_max         resd 1
+path            resb 64
 buf             resb 40
 
         PE_END

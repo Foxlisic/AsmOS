@@ -84,6 +84,8 @@ draw_elem:
         je      .scroll
         cmp     eax, UI_COMBO
         je      .combo
+        cmp     eax, UI_MENU
+        je      .menu
         call    draw_label
         jmp     .done
 .scroll:
@@ -92,6 +94,9 @@ draw_elem:
         jmp     .done
 .combo:
         call    draw_combo
+        jmp     .done
+.menu:
+        call    draw_menubar
         jmp     .done
 .button:
         call    draw_button

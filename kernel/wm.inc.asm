@@ -127,6 +127,10 @@ struc win
 .clip_y1    resd 1
 .clip_on    resd 1
 .popup_of   resd 1                      ; всплывающее: id окна-хозяина (шаг 25)
+.t_period   resd WIN_TIMERS             ; таймеры (шаг 26): период в тиках
+.t_due      resd WIN_TIMERS             ; (0 — выключен) и тик срабатывания
+.qseq       resd WM_QUEUE               ; порядковый номер каждого события в
+                                        ; очереди (шаг 26: порядок между окнами)
 .title      resb WM_TITLE_LEN
 .queue      resb WM_QUEUE * wevent_size
 endstruc
@@ -462,6 +466,115 @@ wm_popup_end:
         cmp     ecx, WM_MAX_WINDOWS
         jb      .next
         popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_set_timer — таймер окна (шаг 26)
+;  Вход: ESI -> win, ECX = номер таймера (0..WIN_TIMERS − 1), EDX = период
+;        в мс (0 — выключить)
+;  Выход: CF = 1 — EAX = E_INVAL (номер)
+;  Первый раз сработает через период. Период — в тиках по 10 мс, не меньше
+;  одного.
+; ----------------------------------------------------------------------------
+wm_set_timer:
+        cmp     ecx, WIN_TIMERS
+        jae     .inval
+        push    eax
+        push    edx
+        mov     eax, edx
+        test    eax, eax
+        jle     .off
+        add     eax, TIMER_MS - 1       ; мс -> тики (вверх)
+        xor     edx, edx
+        push    ecx
+        mov     ecx, TIMER_MS
+        div     ecx
+        pop     ecx
+        mov     [esi + win.t_period + ecx * 4], eax
+        add     eax, [timer_ticks]
+        mov     [esi + win.t_due + ecx * 4], eax
+        jmp     .done
+.off:
+        mov     dword [esi + win.t_period + ecx * 4], 0
+.done:
+        pop     edx
+        pop     eax
+        clc
+        ret
+.inval:
+        mov     eax, E_INVAL
+        stc
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_timers_tick — сработавшим таймерам окон — WE_TIMER (шаг 26)
+;  Зовёт wm_run в простое (и самопроверка). Сработавший — следующий раз
+;  через период от «сейчас»: пропущенные срабатывания не копятся. Если в
+;  очереди окна ещё лежит непрочитанный WE_TIMER этого же таймера, нового
+;  не ставим: медленная программа не утонет в событиях таймера.
+; ----------------------------------------------------------------------------
+wm_timers_tick:
+        pushad
+        xor     ebp, ebp                ; EBP = слот
+.window:
+        mov     esi, [wm_windows + ebp * 4]
+        test    esi, esi
+        jz      .next_window
+        xor     ecx, ecx                ; ECX = таймер
+.timer:
+        mov     eax, [esi + win.t_period + ecx * 4]
+        test    eax, eax
+        jz      .next_timer
+        mov     edx, [timer_ticks]
+        cmp     edx, [esi + win.t_due + ecx * 4]
+        js      .next_timer             ; (со знаком: переход через 2^32)
+..@wm_timers_tick.fire:
+        add     eax, edx
+        mov     [esi + win.t_due + ecx * 4], eax
+        call    wm_timer_queued         ; уже ждёт в очереди?
+        je      .next_timer
+        push    ecx
+        mov     ebx, ecx                ; data = номер таймера
+        mov     eax, WE_TIMER
+        xor     ecx, ecx
+        xor     edx, edx
+        call    wm_post
+        pop     ecx
+.next_timer:
+        inc     ecx
+        cmp     ecx, WIN_TIMERS
+        jb      .timer
+.next_window:
+        inc     ebp
+        cmp     ebp, WM_MAX_WINDOWS
+        jb      .window
+        popad
+        ret
+
+; wm_timer_queued: ESI -> win, ECX = таймер -> ZF = 1 — непрочитанный
+; WE_TIMER этого таймера уже в очереди
+wm_timer_queued:
+        push    eax
+        push    edx
+        mov     eax, [esi + win.q_tail]
+.next:
+        cmp     eax, [esi + win.q_head]
+        je      .none
+        mov     edx, eax
+        shl     edx, 4
+        cmp     dword [esi + win.queue + edx + wevent.type], WE_TIMER
+        jne     .skip
+        cmp     [esi + win.queue + edx + wevent.data], ecx
+        je      .done                   ; ZF = 1
+.skip:
+        inc     eax
+        and     eax, WM_QUEUE - 1
+        jmp     .next
+.none:
+        or      esp, esp                ; ZF = 0
+.done:
+        pop     edx
+        pop     eax
         ret
 
 ; ----------------------------------------------------------------------------
@@ -975,6 +1088,10 @@ wm_post:
 ; .put: EAX, ECX, EDX, EBX — событие в голову очереди ESI. Портит EDI, EBP
 .put:
         mov     edi, [esi + win.q_head]
+..@wm_post.seq:
+        mov     ebp, [wm_seq]           ; номер по порядку среди всех событий
+        inc     dword [wm_seq]          ; (шаг 26)
+        mov     [esi + win.qseq + edi * 4], ebp
         lea     ebp, [edi + 1]
         and     ebp, WM_QUEUE - 1
         mov     [esi + win.q_head], ebp
@@ -2958,6 +3075,7 @@ wm_run:
 .idle:
         sti
         call    wm_clock_tick
+        call    wm_timers_tick          ; таймеры окон (шаг 26)
 ..@wm_run.flush:
         call    wm_flush                ; события разобраны — на экран
         cli
@@ -2995,6 +3113,7 @@ wm_focus        resd 1                  ; слот или -1
 wm_drag         resd 1                  ; DRAG_*
 wm_drag_slot    resd 1
 wm_new_popup_of resd 1                  ; wm_create: хозяин нового всплывающего
+wm_seq          resd 1                  ; следующий номер события (шаг 26)
 wm_drag_dx      resd 1
 wm_drag_dy      resd 1
 wm_rx           resd 1                  ; контур изменения размера

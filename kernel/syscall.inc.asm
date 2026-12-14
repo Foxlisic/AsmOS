@@ -999,6 +999,20 @@ sys_win_popup:
         pop     ebp
         ret
 
+; SYS_WIN_TIMER (шаг 26): EBX = id окна, ECX = таймер, EDX = мс (0 — стоп)
+sys_win_timer:
+        push    ecx
+        mov     eax, ebx
+        mov     ebx, [cur_proc]
+        call    wm_get                  ; ESI -> окно
+        pop     ecx
+        jc      .done
+        call    wm_set_timer
+        jc      .done
+        xor     eax, eax
+.done:
+        ret
+
 ; SYS_WIN_DESTROY: EBX = id
 sys_win_destroy:
         mov     eax, ebx
@@ -1182,21 +1196,48 @@ sys_win_take:
         jnc     .ok
         jmp     .empty
 .any:
+        ; Любое своё окно: событие, случившееся раньше всех (шаг 26) — у
+        ; кого первое в очереди старше (wm_seq − номер больше). Иначе щелчок
+        ; во всплывающем окне и клавиша после него в главном могли бы
+        ; прийти наоборот
         cmp     byte [wm_active], 0
         je      .nowm
+        push    ebp
+        push    edx
+        xor     ebp, ebp                ; EBP -> окно с самым старым
+        xor     edx, edx                ; EDX = его возраст
         xor     ecx, ecx
+..@sys_win_take.oldest:
 .next:
         mov     esi, [wm_windows + ecx * 4]
         test    esi, esi
         jz      .skip
         cmp     [esi + win.owner], ebx
         jne     .skip
-        call    wm_take
-        jnc     .ok
+        mov     eax, [esi + win.q_tail]
+        cmp     eax, [esi + win.q_head]
+        je      .skip                   ; пусто
+        mov     eax, [esi + win.qseq + eax * 4]
+        neg     eax
+        add     eax, [wm_seq]           ; возраст = wm_seq − номер
+        test    ebp, ebp
+        jz      .take_this
+        cmp     eax, edx
+        jbe     .skip
+.take_this:
+        mov     ebp, esi
+        mov     edx, eax
 .skip:
         inc     ecx
         cmp     ecx, WM_MAX_WINDOWS
         jb      .next
+        mov     esi, ebp
+        pop     edx
+        pop     ebp
+        test    esi, esi
+        jz      .empty
+        call    wm_take
+        jnc     .ok
 .empty:
         mov     eax, E_NOEVENT_INTERNAL
 .fail:
@@ -1244,6 +1285,7 @@ sys_table:
         dd      sys_dir_read            ; 21 SYS_DIR_READ
         dd      sys_datetime            ; 22 SYS_DATETIME
         dd      sys_win_popup           ; 23 SYS_WIN_POPUP (шаг 25)
+        dd      sys_win_timer           ; 24 SYS_WIN_TIMER (шаг 26)
 %if ($ - sys_table) / 4 != SYS_COUNT
   %error "sys_table does not match SYS_COUNT"
 %endif

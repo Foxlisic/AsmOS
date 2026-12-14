@@ -537,6 +537,28 @@ selftest_wm:
         or      esp, esp                ; ZF = 0: провал
 .key_bad:
         ST_CHECK "keyboard: WE_KEY to the focused window, F12 asks to leave"
+        ; Таймер окна (шаг 26): 50 мс, 300 мс никто не читает — в очереди
+        ; один WE_TIMER, не шесть; выключили — больше нет
+        call    st_wm_drain_ab
+        mov     esi, [st_wm_b]
+        mov     ecx, 1
+        mov     edx, 50
+        call    wm_set_timer
+        mov     eax, 300
+        call    st_pump
+        call    st_count_timer          ; EAX = сколько WE_TIMER 1
+        cmp     eax, 1
+        jne     .wtimer_bad
+        mov     esi, [st_wm_b]
+        mov     ecx, 1
+        xor     edx, edx
+        call    wm_set_timer
+        mov     eax, 150
+        call    st_pump
+        call    st_count_timer
+        test    eax, eax
+.wtimer_bad:
+        ST_CHECK "window timer: WE_TIMER coalesced while unread, stops when set to 0"
 
         ; --- События шага 20 ---
         ; Указатель: рабочая область A (видна из-под B) -> B -> рабочий стол
@@ -999,6 +1021,7 @@ selftest_wm:
         ST_WMOUSE 300, 260, 0, MP_LEFT
         ST_WMOUSE 394, 112, MP_LEFT, MP_LEFT    ; × окна
         ST_WMOUSE 394, 112, 0, MP_LEFT
+        call    st_ui_step26
         mov     eax, [st_pid1]
         call    proc_wait
         mov     [st_ui_code], eax
@@ -1288,6 +1311,185 @@ st_wm_expect:
         popad
         ret
 
+; ----------------------------------------------------------------------------
+;  st_ui_step26 — шаг 26, uitest дальше: второе окно (330, 250) 220 × 100,
+;  рабочая область с (334, 272): полоса меню, поле (10, 40), полоса
+;  прокрутки (190, 25) 16 × 70. Потом три диалога файла (140, 90),
+;  рабочая область с (144, 112)
+; ----------------------------------------------------------------------------
+st_ui_step26:
+        pushad
+        mov     eax, 400
+        call    timer_sleep
+        ; Меню мышью: «Файл» (заголовок с x = 2) — окно меню под ним с
+        ; (336, 291); «Открыть...» — первый пункт (y 3..21)
+        ST_WMOUSE 344, 281, MP_LEFT, MP_LEFT
+        ST_WMOUSE 344, 281, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   337, 292, 15, .menu_bad         ; рамка окна меню (белая)
+        ST_PX   336, 273, 8, .menu_bad          ; «Файл» вдавлен (рамка в точку)
+        ST_WMOUSE 360, 303, MP_LEFT, MP_LEFT
+        ST_WMOUSE 360, 303, 0, MP_LEFT
+        ; Щелчок по «Файл» — открыть, ещё щелчок — закрыть
+        mov     eax, 200
+        call    timer_sleep
+        ST_WMOUSE 344, 281, MP_LEFT, MP_LEFT
+        ST_WMOUSE 344, 281, 0, MP_LEFT
+        mov     eax, 200
+        call    timer_sleep
+        ST_WMOUSE 344, 281, MP_LEFT, MP_LEFT
+        ST_WMOUSE 344, 281, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   337, 292, UI_FACE, .menu_bad    ; закрыто (там окно)
+        ; Клавишами: F10, → «Правка», ← «Файл», ↓ — открыть, ↓ «Открыть...»,
+        ; ↓ — мимо черты к «Выход», Enter
+        mov     eax, (KEY_F1 + 9) << 8
+        call    wm_key
+        mov     eax, KEY_RIGHT << 8
+        call    wm_key
+        mov     eax, KEY_LEFT << 8
+        call    wm_key
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        ; Контекстное: правая кнопка в (150, 60) — меню там же; «Два» —
+        ; третий пункт (y 29..47)
+        ST_WMOUSE 484, 332, MP_RIGHT, MP_RIGHT
+        mov     eax, 300
+        call    timer_sleep
+        ST_WMOUSE 484, 332, 0, MP_RIGHT
+        ST_WMOUSE 500, 370, MP_LEFT, MP_LEFT
+        ST_WMOUSE 500, 370, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   485, 333, UI_FACE, .menu_bad ; меню закрыто (там окно)
+.menu_bad:
+        ST_CHECK "USER library: menu bar (mouse, F10 and arrows), context menu"
+        ; Автоповтор: стрелку вниз (532, 359) держат секунду
+        ST_WMOUSE 532, 359, MP_LEFT, MP_LEFT
+        mov     eax, 1000
+        call    st_pump
+        ST_WMOUSE 532, 359, 0, MP_LEFT
+        ; Курсор поля: щелчок — виден; через 0,7 с — погашен; ещё 0,5 —
+        ; снова виден. Курсор пустого поля: x = 348, y = 316..328
+        ST_WMOUSE 384, 322, MP_LEFT, MP_LEFT
+        ST_WMOUSE 384, 322, 0, MP_LEFT
+        mov     eax, 100
+        call    st_pump
+        call    wm_flush
+        ST_PX   348, 322, 0, .blink_bad
+        mov     eax, 600
+        call    st_pump
+        call    wm_flush
+        ST_PX   348, 322, 15, .blink_bad
+        mov     eax, 500
+        call    st_pump
+        call    wm_flush
+        ST_PX   348, 322, 0, .blink_bad
+.blink_bad:
+        ST_CHECK "USER library: window timers — caret blinks"
+        ST_WMOUSE 544, 263, MP_LEFT, MP_LEFT    ; × второго окна
+        ST_WMOUSE 544, 263, 0, MP_LEFT
+        ; Диалоги файла
+        mov     eax, 400
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   300, 100, WM_ACTIVE, .dialog_bad ; диалог — окно в фокусе
+        mov     esi, st_ui_hello
+        call    st_type
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     eax, 400                ; второй: Esc
+        call    timer_sleep
+        mov     eax, (KEY_ESC << 8) | 27
+        call    wm_key
+        mov     eax, 400                ; третий: «BIN», Enter — в папку
+        call    timer_sleep
+        mov     esi, st_ui_bin
+        call    st_type
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     eax, 400
+        call    timer_sleep
+        call    wm_flush
+        mov     eax, 154                ; надпись папки: «/BIN»
+        mov     edx, 122
+        mov     esi, st_ui_bin_path
+        mov     bx, 0x0007
+        mov     ecx, -1
+        call    st_cmp_text
+        jne     .dialog_bad
+        mov     esi, st_ui_uitest
+        call    st_type
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        cmp     eax, eax
+.dialog_bad:
+        ST_CHECK "USER library: file dialog (file name, cancel, into a folder)"
+        popad
+        ret
+
+; st_count_timer: -> EAX = сколько WE_TIMER (таймер 1) было в очереди B;
+; очередь — пуста
+st_count_timer:
+        push    esi
+        xor     eax, eax
+.next:
+        mov     esi, [st_wm_b]
+        call    st_wm_take
+        jc      .done
+        cmp     dword [st_wev + wevent.type], WE_TIMER
+        jne     .next
+        cmp     dword [st_wev + wevent.data], 1
+        jne     .next
+        inc     eax
+        jmp     .next
+.done:
+        pop     esi
+        ret
+
+; st_type: ESI -> строка — символы в оконную систему (код клавиши 0)
+st_type:
+        push    eax
+        push    esi
+.next:
+        movzx   eax, byte [esi]
+        test    eax, eax
+        jz      .done
+        call    wm_key
+        inc     esi
+        jmp     .next
+.done:
+        pop     esi
+        pop     eax
+        ret
+
+; st_pump: EAX = мс — ждать, раз в 10 мс зовя wm_timers_tick (вместо wm_run)
+st_pump:
+        pushad
+        xor     edx, edx
+        mov     ecx, 10
+        div     ecx
+        mov     ecx, eax
+        inc     ecx
+.tick:
+        mov     eax, 10
+        call    timer_sleep
+        call    wm_timers_tick
+        loop    .tick
+        popad
+        ret
+
 ;st_cmp_text: EAX, EDX — место на экране, ESI -> строка, BH = цвет текста,
 ; BL = фон, ECX = x курсора (−1 — нет) -> ZF = 1 — 32 × 11 точек экрана
 ; совпали с той же строкой, нарисованной cv_ptext на холсте st_cv (шаг 24)
@@ -1373,6 +1575,10 @@ st_ui_xh        db 'Xh', 0
 st_ui_xh_x      db 'X', 0
 st_ui_one       db 'Один', 0
 st_ui_two       db 'Два', 0
+st_ui_hello     db 'hello.txt', 0
+st_ui_bin       db 'BIN', 0
+st_ui_bin_path  db '/BIN', 0
+st_ui_uitest    db 'UITEST.EXE', 0
 st_wm_term      db 'term', 0
 ; Ожидаемые очереди (шаг 20): тип, маска data, значение
 st_ev_focus_a:  ST_EV WE_FOCUS, 0, 0

@@ -65,6 +65,7 @@ struc uiw
 .focus      resd 1      ; номер элемента в фокусе (0 — нет)
 .active     resd 1      ; 1 — окно в фокусе (было WE_FOCUS)
 .default    resd 1      ; кнопка по умолчанию (0 — нет)
+.timer      resd 1      ; период таймера UI_TIMER, который сейчас задан
 endstruc
 
 ; Строка списка
@@ -75,6 +76,13 @@ struc uii
 endstruc
 
 UI_MAX_WIN      equ 8   ; окон с элементами в процессе
+
+POP_COMBO       equ 1   ; ui_pop_kind: окно строк выпадающего списка
+POP_MENU        equ 2   ;              окно меню (шаг 26)
+
+BLINK_MS        equ 500 ; курсор поля мигает (шаг 26)
+REPEAT_DELAY    equ 400 ; автоповтор стрелок полосы: первая пауза
+REPEAT_MS       equ 50  ;                            и шаг
 
 ; Полоса прокрутки (ulib/scroll.inc.asm): место, значения, части
 struc sb
@@ -126,6 +134,8 @@ ulib_table:
         dd      lib_list_clear          ; UI_FN_LIST_CLEAR
         dd      lib_list_text           ; UI_FN_LIST_TEXT
         dd      lib_set_range           ; UI_FN_SET_RANGE     (шаг 25)
+        dd      lib_menu_popup          ; UI_FN_MENU_POPUP    (шаг 26)
+        dd      lib_file_dialog         ; UI_FN_FILE_DIALOG
 %if ($ - ulib_table) / 4 != UI_FN_COUNT
 %error "таблица функций не совпадает с UI_FN_COUNT"
 %endif
@@ -196,8 +206,13 @@ lib_create:
         call    copy_text               ; поле: длина, курсор — в конце
         pop     esi
 ..@lib_create.value:
+        mov     eax, [ebp + uidesc.text] ; полоса меню: описание — по указателю
+        mov     edx, [edi + uie.type]   ; (не копия; шаг 26)
+        cmp     edx, UI_MENU
+        jne     .not_menu
+        mov     [edi + uie.menu], eax
+.not_menu:
         mov     eax, [ebp + uidesc.value]
-        mov     edx, [edi + uie.type]
         cmp     edx, UI_LIST
         je      .list                   ; список пуст — ничего не выбрано
         cmp     edx, UI_COMBO
@@ -536,6 +551,8 @@ lib_set_default:
 %include "edit.inc.asm"
 %include "scroll.inc.asm"
 %include "combo.inc.asm"
+%include "menu.inc.asm"
+%include "filedlg.inc.asm"
 
 ; ============================================================================
 ;  ui_event — событие окна: сначала библиотеке
@@ -564,10 +581,18 @@ lib_event:
         mov     dword [ui_just_closed], 0
         cmp     eax, WE_POPUP_END
         je      ev_popup_end
+        cmp     eax, WE_TIMER           ; таймер библиотеки (шаг 26)
+        jne     .not_timer
+        cmp     dword [ebp + wevent.data], UI_TIMER
+        je      ev_timer
+.not_timer:
         cmp     dword [ui_pop], 0
         je      .dispatch
         cmp     ebx, [ui_pop]
-        je      popup_event             ; событие окна строк
+        jne     .dispatch
+        cmp     dword [ui_pop_kind], POP_MENU
+        je      menu_popup_event        ; событие окна меню
+        jmp     popup_event             ; событие окна строк
 .dispatch:
 ..@lib_event.dispatch:
         cmp     eax, WE_MOUSE_DOWN
@@ -587,9 +612,106 @@ lib_event:
         cmp     eax, WE_LOST
         je      ev_lost
 ev_pass:                                ; событие — программе
+        call    ui_timer_sync
         RET_EAX 1
 ev_take:                                ; событие забрала библиотека
+        call    ui_timer_sync
         RET_EAX 0
+
+; ui_timer_sync: EBP -> событие — таймер библиотеки окна события (шаг 26):
+; держат стрелку или дорожку полосы — автоповтор (сначала REPEAT_DELAY,
+; потом REPEAT_MS); фокус у поля в активном окне — мигание (BLINK_MS);
+; иначе выключен. Задан другой (или курсор перезапущен) — SYS_WIN_TIMER
+ui_timer_sync:
+        pushad
+        mov     ebx, [ebp + wevent.win]
+        call    win_find                ; ESI -> uiw
+        jc      .done
+        xor     edx, edx                ; EDX = нужный период
+..@ui_timer_sync.repeat:
+        call    capture_elem            ; EDI -> захваченный в этом окне
+        jc      .blink
+        mov     eax, [ui_cap_part]
+        test    eax, eax
+        jz      .blink
+        cmp     eax, SB_THUMB
+        je      .blink
+        mov     edx, REPEAT_DELAY
+        cmp     dword [ui_rep_fast], 0
+        je      .set
+        mov     edx, REPEAT_MS
+        jmp     .set
+.blink:
+        cmp     dword [esi + uiw.active], 0
+        je      .set
+        mov     eax, [esi + uiw.focus]
+        call    elem_ptr
+        jc      .set
+        cmp     dword [edi + uie.type], UI_EDIT
+        jne     .set
+        mov     edx, BLINK_MS
+.set:
+        cmp     dword [ui_timer_force], 0
+        jne     .call
+        cmp     edx, [esi + uiw.timer]
+        je      .done
+.call:
+        mov     dword [ui_timer_force], 0
+        mov     [esi + uiw.timer], edx
+        mov     ecx, UI_TIMER
+        SYSCALL SYS_WIN_TIMER
+.done:
+        popad
+        ret
+
+; caret_reset: курсор поля — виден, мигание — сначала
+caret_reset:
+        mov     dword [ui_caret_off], 0
+        mov     dword [ui_timer_force], 1
+        ret
+
+; WE_TIMER библиотеки (шаг 26): держат стрелку или дорожку полосы —
+; шаг (автоповтор; дорожка — пока ползунок не дошёл до указателя); иначе
+; курсор поля в фокусе — мигнуть
+ev_timer:
+        call    capture_elem
+        jc      .blink
+        mov     eax, [ui_cap_part]
+        test    eax, eax
+        jz      .blink
+        cmp     eax, SB_THUMB
+        je      ev_take
+..@ev_timer.repeat:
+        cmp     dword [ui_cap_hot], 0   ; указатель ушёл со стрелки — ждать
+        je      ev_take
+        mov     dword [ui_rep_fast], 1
+        call    sb_load
+        call    sb_step                 ; EAX = 1 — сдвинулось
+        push    eax
+        call    sb_load                 ; ползунок дошёл до указателя —
+        mov     eax, [ui_cap_x]         ; дорожка больше не та часть
+        mov     edx, [ui_cap_y]
+        call    sb_inside
+        jc      .same_part
+        call    sb_part
+        cmp     eax, [ui_cap_part]
+        je      .same_part
+        mov     dword [ui_cap_hot], 0
+.same_part:
+        pop     eax
+        mov     dword [ebp + wevent.type], WE_MOUSE_MOVE ; (для rewrite)
+        jmp     scroll_changed
+.blink:
+        xor     dword [ui_caret_off], 1
+        call    win_find
+        jc      ev_take
+        mov     eax, [esi + uiw.focus]
+        call    elem_ptr
+        jc      ev_take
+        cmp     dword [edi + uie.type], UI_EDIT
+        jne     ev_take
+        call    draw_elem
+        jmp     ev_take
 
 ; WE_POPUP_END (шаг 25): щёлкнули мимо окна строк — закрыть. Если щелчок
 ; пришёлся на сам выпадающий список, ev_down его не откроет снова
@@ -597,6 +719,15 @@ ev_popup_end:
         mov     eax, [ebp + wevent.data]
         cmp     eax, [ui_pop]
         jne     ev_take                 ; (уже закрыто)
+        cmp     dword [ui_pop_kind], POP_MENU
+        jne     .combo
+        mov     eax, [ui_menu_title]    ; меню: какое закрыли — щелчок по
+        mov     [ui_closed_title], eax  ; тому же заголовку не откроет снова
+        mov     eax, [ui_pop_elem]
+        mov     [ui_just_closed], eax
+        call    menu_end
+        jmp     ev_take
+.combo:
         mov     eax, [ui_pop_elem]
         mov     [ui_just_closed], eax
         call    combo_close
@@ -634,6 +765,18 @@ ev_lost:
 
 ; WE_MOUSE_DOWN
 ev_down:
+        movsx   eax, word [ebp + wevent.x] ; (для автоповтора)
+        mov     [ui_cap_x], eax
+        movsx   eax, word [ebp + wevent.y]
+        mov     [ui_cap_y], eax
+        mov     dword [ui_rep_fast], 0
+        mov     dword [ui_timer_force], 1
+        cmp     dword [ui_menu_bar], 0  ; полоса включена клавишами, меню не
+        je      .capture                ; открыто — щелчок её выключает
+        cmp     dword [ui_pop], 0
+        jne     .capture
+        call    menu_end
+.capture:
 ..@ev_down.capture:
         cmp     dword [ui_capture], 0   ; уже держат элемент — другие кнопки
         jne     ev_take                 ; мыши ему не мешают
@@ -647,6 +790,10 @@ ev_down:
         push    eax
         call    elem_id
         mov     [ui_capture], eax       ; захват: движения и отпускание — нам
+        push    eax
+        call    focusable
+        pop     eax
+        jc      .focused                ; (полоса прокрутки, меню — без фокуса)
         call    win_find                ; ESI -> uiw (EBX = окно)
         jc      .focused
         call    set_focus               ; фокус — нажатому
@@ -661,6 +808,8 @@ ev_down:
         je      .scroll
         cmp     ecx, UI_COMBO
         je      .combo
+        cmp     ecx, UI_MENU
+        je      menu_down
         mov     dword [edi + uie.flags], UIE_PRESSED | UIE_HOT
         call    draw_elem
         jmp     ev_take
@@ -707,6 +856,14 @@ scroll_changed:
 
 ; WE_MOUSE_MOVE: держим элемент — вдавлен, пока указатель над ним
 ev_move:
+        movsx   eax, word [ebp + wevent.x] ; (для автоповтора)
+        mov     [ui_cap_x], eax
+        movsx   eax, word [ebp + wevent.y]
+        mov     [ui_cap_y], eax
+        cmp     dword [ui_pop], 0       ; меню открыто — следовать по
+        je      .capture                ; заголовкам полосы
+        call    menu_hover
+.capture:
         call    capture_elem            ; EDI -> элемент этого окна
         jc      ev_pass
         cmp     dword [ui_cap_part], 0
@@ -778,6 +935,40 @@ ev_wheel:
 
 ; WE_KEY
 ev_key:
+        mov     ecx, [ebp + wevent.data]
+..@ev_key.menu:
+        cmp     ch, KEY_F1 + 9          ; F10 — полоса меню
+        je      .f10
+        cmp     ch, KEY_LALT            ; Alt, нажатый и отпущенный один, —
+        jne     .not_alt                ; тоже
+        test    ecx, KEV_RELEASED
+        jz      .alt_down
+        cmp     dword [ui_alt_alone], 0
+        je      .menu_keys
+        mov     dword [ui_alt_alone], 0
+        jmp     .toggle
+.alt_down:
+        mov     dword [ui_alt_alone], 1
+        jmp     .menu_keys
+.not_alt:
+        test    ecx, KEV_RELEASED
+        jnz     .menu_keys
+        mov     dword [ui_alt_alone], 0 ; Alt+клавиша — не «один Alt»
+        jmp     .menu_keys
+.f10:
+        test    ecx, KEV_RELEASED
+        jnz     ev_take
+.toggle:
+        call    menu_toggle             ; CF = 1 — у окна полосы нет
+        jnc     ev_take
+.menu_keys:
+        cmp     dword [ui_menu_bar], 0  ; полоса включена или меню открыто —
+        jne     menu_key                ; клавиши им
+        cmp     dword [ui_pop], 0
+        je      .elements
+        cmp     dword [ui_pop_kind], POP_MENU
+        je      menu_key
+.elements:
         call    win_find                ; ESI -> uiw
         jc      ev_pass
 ..@ev_key.popup:
@@ -1137,6 +1328,8 @@ focusable:
         jc      .no
         cmp     dword [edi + uie.type], UI_SCROLL
         je      .no
+        cmp     dword [edi + uie.type], UI_MENU
+        je      .no
         clc
         ret
 .no:
@@ -1279,6 +1472,7 @@ next_focus:
 ; set_focus: ESI -> uiw, EAX = номер — фокус ему; прежний, новый и кнопку
 ; по умолчанию (её рамка зависит от фокуса) перерисовать
 set_focus:
+        call    caret_reset             ; новому полю — курсор сразу виден
         push    eax
         push    edx
         mov     edx, [esi + uiw.focus]
@@ -1314,6 +1508,10 @@ free_elem:
         jne     .no_popup
         call    combo_close
 .no_popup:
+        cmp     [ui_menu_bar], eax      ; полоса меню (шаг 26) — выключить
+        jne     .no_menu
+        call    menu_end
+.no_menu:
         call    list_free_items         ; строки (у списка и выпадающего)
 
         mov     ebx, [edi + uie.win]
@@ -1559,6 +1757,43 @@ ui_pop_hot      resd 1                  ; подсвеченная строка
 ui_pop_cap      resd 1                  ; держат полосу окна строк
 ui_just_closed  resd 1                  ; закрыли окно строк щелчком мимо
 ui_prev_closed  resd 1                  ; ... (для следующего события)
+ui_pop_kind     resd 1                  ; POP_COMBO / POP_MENU (шаг 26)
+ui_closed_title resd 1                  ; меню: какое закрыли щелчком
+ui_menu_bar     resd 1                  ; полоса меню включена / меню открыто
+ui_menu_title   resd 1                  ; её заголовок
+ui_menu_str     resd 1                  ; -> пункты открытого меню
+ui_menu_owner   resd 1                  ; окно, которому меню
+ui_menu_hot     resd 1                  ; подсвеченный пункт (−1 — нет)
+ui_menu_w       resd 1                  ; размер окна меню
+ui_menu_h       resd 1
+ui_alt_alone    resd 1                  ; Alt нажат, других клавиш не было
+ui_caret_off    resd 1                  ; курсор поля погашен (мигание)
+ui_timer_force  resd 1                  ; задать таймер заново
+ui_rep_fast     resd 1                  ; автоповтор уже идёт: шаг быстрый
+ui_cap_x        resd 1                  ; последнее место указателя
+ui_cap_y        resd 1
+; диалог файла (ulib/filedlg.inc.asm)
+fd_buf          resd 1
+fd_size         resd 1
+fd_mode         resd 1
+fd_title        resd 1
+fd_name_ptr     resd 1
+fd_win          resd 1
+fd_label        resd 1
+fd_list         resd 1
+fd_edit         resd 1
+fd_ok           resd 1
+fd_cancel       resd 1
+fd_n            resd 1
+fd_result       resd 1
+fd_index        resd FD_ROWS            ; строка списка -> номер в каталоге
+fd_desc         resb uidesc_size
+fd_ev           resb wevent_size
+fd_dirent       resb dirent_size
+fd_dir          resb FD_PATH
+fd_path         resb FD_PATH
+fd_name         resb UI_TEXT_MAX
+fd_tmp          resb UI_ITEM_MAX
 ui_wd           resb wdraw_size
 ui_tmp          resb UI_TEXT_MAX        ; начало текста поля (ширина до курсора)
 ui_img          resb ROUND * ROUND      ; картинка переключателя

@@ -150,6 +150,7 @@ Always `test eax, eax / js error` after calls that can fail.
 | 21 | `SYS_DIR_READ` | EBX = dir fd, ECX = index (0,1,2…), EDX → `dirent` | 1 = entry, 0 = end |
 | 22 | `SYS_DATETIME` | EBX → `datetime` | 0 |
 | 23 | `SYS_WIN_POPUP` | EBX = owner window id, ECX = x \| y << 16 (owner client coords), EDX = w \| h << 16, ESI = anchor height | popup window id (no frame, on top, never takes focus, not on the taskbar; placed above the anchor if it does not fit below) |
+| 24 | `SYS_WIN_TIMER` | EBX = window id, ECX = timer 0..7, EDX = period ms (0 = stop) | 0; window gets `WE_TIMER` (data = timer); not re-queued while one is unread. Timer 7 belongs to the USER library |
 
 Details:
 
@@ -252,6 +253,7 @@ reference (Russian): `doc/events.md` — every type, field layout, ordering, exa
 | `WE_STATE` 12 | minimized / maximized / restored | data = `WS_MIN` 1 \| `WS_MAX` 2 (0 = normal) |
 | `WE_LOST` 13 | queue (31 events) overflowed; queued before the next event | data = number of lost events: reset drag/press state |
 | `WE_POPUP_END` 14 | to the OWNER of a popup window: a mouse button was pressed outside the popup — close it | data = popup window id (USER library handles it itself) |
+| `WE_TIMER` 15 | window timer fired (`SYS_WIN_TIMER`) | data = timer number 0..6 (7 is consumed by the USER library) |
 
 Mouse `data` bytes: `[wev + WEV_BUTTONS]` buttons held now (1 left, 2 right, 4 middle;
 on `WE_MOUSE_UP` the released button is already gone), `[wev + WEV_CLICKS]` click number
@@ -436,6 +438,8 @@ The library is already in every process; nothing to include beyond `lib.inc.asm`
 | `call [ui_list_add]` / `[ui_list_clear]` | EAX = list id (/ ESI → UTF-8, ≤ 39 bytes) | row index / 0; ≤ 128 rows per process |
 | `call [ui_list_text]` | EAX = list, EDX = row, EDI → buffer, ECX = size | length / `-E_INVAL` |
 | `call [ui_set_range]` | EAX = scrollbar id, EDX = max value, ECX = page (≥ 1) | 0 / `-E_INVAL`; default 100 / 10 |
+| `call [ui_menu_popup]` | EBX = window, EAX, EDX = client x, y, ESI → items `'Copy=1\|-\|Paste=2'` | 0; choice arrives as `WE_COMMAND` with `.x` = 0, data = command |
+| `call [ui_file_dialog]` | ESI → title, EDI → path buffer (initial path in, chosen path out), ECX = size, EDX = `UI_FILE_OPEN` / `UI_FILE_SAVE` | 1 = chosen, 0 = cancelled. MODAL: returns when done; other windows' events are dropped meanwhile |
 
 Element types: `UI_BUTTON` 1, `UI_LABEL` 2, `UI_CHECKBOX` 3, `UI_EDIT` 4 (single line,
 ≤ 63 bytes, ASCII typing; `WE_CHANGED` data = length on every edit), `UI_LIST` 5
@@ -446,7 +450,13 @@ text length. Step 25: `UI_SCROLL` 7 (vertical if h > w; value 0..max; `WE_CHANGE
 every move; not focusable), `UI_COMBO` 8 (dropdown list; rows via `ui_list_add`;
 `WE_CHANGED` data = selected row; opens a popup window — its events come to your loop
 too and the library consumes them, so ALWAYS pass every event to `ui_event`). Lists
-show a scrollbar by themselves when there are more rows than fit.
+show a scrollbar by themselves when there are more rows than fit. Step 26: `UI_MENU` 9 —
+menu bar (put it at 0,0, height 19); `.text` → menus, each a zero-terminated string,
+list ends with an empty string: `db 'File|Open...=1|-|Exit=9', 0, 'Help|About=20', 0, 0`
+(NOT copied — keep it alive); choice → `WE_COMMAND`, `.x` = bar id, data = command. F10
+or a lone Alt opens the bar. Edit carets blink and scrollbar arrows auto-repeat by
+themselves (library timer 7). Events of all your windows arrive in the order they
+happened.
 
 All preserve registers except EAX. `WE_COMMAND` 32 / `WE_CHANGED` 33: `.x` (`wevent.elem`)
 = element id, `.y` (`wevent.how`) = `UI_BY_MOUSE` 0 / `UI_BY_KEY` 1. The library consumes
@@ -485,7 +495,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 418 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 422 tests,
    must print `SELFTEST PASSED`).
 
 ## 7. Autonomous testing (QEMU, no display)

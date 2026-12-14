@@ -85,9 +85,11 @@ edit_key:
         mov     eax, [edi + uie.count]
 .moved:
         mov     [edi + uie.caret], eax
+        call    caret_reset             ; курсор двинули — виден
         call    draw_elem
         jmp     ev_take
 .changed:
+        call    caret_reset
         call    draw_elem
         mov     eax, WE_CHANGED
         mov     ecx, UI_BY_KEY
@@ -287,6 +289,8 @@ draw_edit:
         call    d_text
         cmp     dword [ui_dfocus], 0
         je      .done
+        cmp     dword [ui_caret_off], 0 ; мигание (шаг 26): сейчас погашен
+        jne     .done
 ..@draw_edit.caret:
         add     eax, [ui_dtext]         ; курсор — черта
         mov     ecx, eax

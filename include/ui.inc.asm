@@ -23,9 +23,10 @@
 
 ; --- Образ библиотеки --------------------------------------------------------
 ULIB_MAGIC      equ 'ULIB'
-ULIB_VERSION    equ 3   ; 1 — шаг 23; 2 — шаг 24: поле, список, переключатели,
+ULIB_VERSION    equ 4   ; 1 — шаг 23; 2 — шаг 24: поле, список, переключатели,
                         ; недоступные элементы, кнопка по умолчанию; 3 — шаг
-                        ; 25: полоса прокрутки, выпадающий список
+                        ; 25: полоса прокрутки, выпадающий список; 4 — шаг 26:
+                        ; мигающий курсор, автоповтор, меню, диалог файла
 
 struc ulib_header
 .magic      resd 1      ; 'ULIB'
@@ -55,7 +56,11 @@ UI_FN_LIST_CLEAR equ 13 ; EAX = номер списка -> строк нет
 UI_FN_LIST_TEXT equ 14  ; EAX = список, EDX = строка, EDI -> буфер, ECX = размер
 ; --- шаг 25 ---
 UI_FN_SET_RANGE equ 15  ; EAX = полоса, EDX = наибольшее значение, ECX = страница
-UI_FN_COUNT     equ 16
+; --- шаг 26 ---
+UI_FN_MENU_POPUP equ 16 ; EBX = окно, EAX = x, EDX = y, ESI -> строки меню
+UI_FN_FILE_DIALOG equ 17 ; ESI -> заголовок, EDI -> путь, ECX = размер,
+                        ; EDX = UI_FILE_OPEN / UI_FILE_SAVE -> EAX = 1 / 0
+UI_FN_COUNT     equ 18
 
 ; Адреса ячеек таблицы: call [ui_create]
 ui_create       equ ULIB_BASE + ulib_header.table + UI_FN_CREATE * 4
@@ -74,6 +79,8 @@ ui_list_add     equ ULIB_BASE + ulib_header.table + UI_FN_LIST_ADD * 4
 ui_list_clear   equ ULIB_BASE + ulib_header.table + UI_FN_LIST_CLEAR * 4
 ui_list_text    equ ULIB_BASE + ulib_header.table + UI_FN_LIST_TEXT * 4
 ui_set_range    equ ULIB_BASE + ulib_header.table + UI_FN_SET_RANGE * 4
+ui_menu_popup   equ ULIB_BASE + ulib_header.table + UI_FN_MENU_POPUP * 4
+ui_file_dialog  equ ULIB_BASE + ulib_header.table + UI_FN_FILE_DIALOG * 4
 
 ; --- Элементы ----------------------------------------------------------------
 UI_BUTTON       equ 1   ; кнопка: WE_COMMAND
@@ -90,7 +97,20 @@ UI_SCROLL       equ 7   ; полоса прокрутки (шаг 25): высо�
                         ; WE_CHANGED при каждом сдвиге
 UI_COMBO        equ 8   ; выпадающий список (шаг 25): строки — ui_list_add;
                         ; WE_CHANGED — выбрана строка; значение — её номер
-UI_TYPES        equ 9
+UI_MENU         equ 9   ; полоса меню (шаг 26): uidesc.text -> описание меню
+                        ; (строка должна жить, пока жив элемент); выбран
+                        ; пункт — WE_COMMAND, data = номер команды
+UI_TYPES        equ 10
+
+; Описание меню: меню подряд, каждое — строка с нулём, в конце пустая:
+;     db 'Файл|Открыть...=1|Сохранить=2|-|Выход=9', 0
+;     db 'Справка|О программе=20', 0, 0
+; до первой | — заголовок; дальше пункты «текст=номер», «-» — черта.
+; Контекстное меню (ui_menu_popup) — одни пункты: 'Копировать=1|Вставить=2'
+
+UI_TIMER        equ 7   ; таймер окна, который занимает библиотека (шаг 26)
+UI_FILE_OPEN    equ 0   ; ui_file_dialog: открыть
+UI_FILE_SAVE    equ 1   ;                 сохранить
 
 UI_MAX          equ 32  ; элементов в процессе
 UI_TEXT_MAX     equ 64  ; байт текста с нулём (UTF-8); у поля ввода — 63 байта

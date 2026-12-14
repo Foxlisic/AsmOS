@@ -1951,6 +1951,7 @@ step  .new       "Свободных мест: 31 − занятые (одно �
 check @room      "Потерь не было (win.lost = 0)?" else=@lost_event "Нужно 2 места: WE_LOST (data = потеряно), затем событие; win.lost = 0"
 check .one       "Есть место?" fail=@lost "Событие потеряно: win.lost++, wm_lost_events++"
 step  .put       "Записать тип, id, x, y, данные; голова + 1"
+step  @seq       "Порядковый номер события (wm_seq) — в win.qseq (шаг 26)"
 step  .wake      "sched_wakeup(&владелец.wm_chan)"
 ret   "возврат"
 end
@@ -2004,6 +2005,7 @@ proc sys_win_event kernel/syscall.inc.asm sys_win_event "SYS_WIN_EVENT"
 call  user_check "Буфер события — для записи"
 step  @deadline  "Срок: мс → тики (0 — без срока, «не ждать» — отдельно)"
 loop  .again     "CLI; событие в окне (или в любом своём)?"
+step  @sys_win_take.oldest "Любое своё окно (шаг 26): из того, где первое событие старше всех, — события всех окон по порядку"
 check @empty     "Пусто?" else=.got "Скопировать в буфер программы, EAX = 1"
 step  @killed_or_late "Убивают — E_INTR; срок вышел — 0"
 step  .sleep     "sched_sleep(&proc.wm_chan, остаток срока)"
@@ -2194,8 +2196,10 @@ end
 
 proc lib_event ulib/user.asm lib_event "ui_event — событие окна: сначала библиотеке"
 | Вход — событие в буфере программы. EAX = 1 — событие программе (может быть заменено на WE_COMMAND / WE_CHANGED), 0 — забрала библиотека.
-step  @popup     "Запомнить «закрыли щелчком» на одно событие; WE_POPUP_END — закрыть окно строк (ev_popup_end)"
+step  @popup     "Запомнить «закрыли щелчком» на одно событие; WE_POPUP_END — закрыть окно строк или меню (ev_popup_end)"
+call  ev_timer   "WE_TIMER библиотеки (таймер UI_TIMER, шаг 26)"
 call  popup_event "Событие окна строк выпадающего (wevent.win = ui_pop)"
+call  menu_popup_event "Событие окна меню (шаг 26)"
 step  @dispatch  "По типу события; остальные — программе (ev_pass)"
 step  ev_active  "WE_FOCUS / WE_BLUR: окно активно — рамка фокуса видна; элемент в фокусе перерисовать; событие — программе"
 check @ev_down.capture "WE_MOUSE_DOWN левой, захвата нет, под указателем доступный элемент (не надпись)?" else=ev_pass "событие — программе"
@@ -2211,6 +2215,8 @@ call  sb_move    "Ползунок — значение по указателю"
 check @ev_up.over "WE_MOUSE_UP левой при захвате: отпустили над элементом?" else=ev_take "ничего; элемент снова выпуклый"
 call  activate   "Нажать элемент (UI_BY_MOUSE)"
 step  ev_wheel   "WE_WHEEL над списком — прокрутка (list_scroll)"
+step  @ev_key.menu "F10, одиночный Alt — полоса меню (menu_toggle); полоса включена или меню открыто — клавиши им"
+call  menu_key   "Клавиши меню"
 step  @ev_key.popup "Окно строк открыто — клавиши ему (combo_key_open); Tab — закрыть и дальше"
 check ev_key     "WE_KEY: Tab?" else=@ev_key.enter "Дальше — Enter"
 step  @ev_key.tab "Tab — следующий, Shift+Tab — предыдущий (next_focus: tab_stop, по кругу); событие забрано"
@@ -2220,7 +2226,22 @@ call  list_key   "Фокус у списка — стрелки"
 call  combo_key  "Фокус у выпадающего: F4, Alt+↓ — открыть; ↑ ↓ — соседняя строка"
 step  @ev_key.radio "Фокус у переключателя — стрелки по группе (radio_move): фокус и выбор"
 step  @ev_key.press "Пробел — кнопке, флажку, переключателю: нажать (UI_BY_KEY)"
+call  ui_timer_sync "Выход (ev_pass / ev_take): таймер библиотеки окна — какой нужен"
 ret   "EAX = 1 / 0"
+end
+
+proc ui_timer_sync ulib/user.asm ui_timer_sync "ui_timer_sync — таймер библиотеки окна"
+| Шаг 26. Один таймер окна (UI_TIMER = 7) на всё: автоповтор и мигание курсора.
+step  @repeat    "Держат стрелку или дорожку полосы — автоповтор: 400 мс, потом 50"
+step  .blink     "Иначе фокус у поля в активном окне — мигание, 500 мс; иначе выключен"
+step  .set       "Другой, чем задан (или курсор перезапущен), — SYS_WIN_TIMER"
+ret   "возврат"
+end
+
+proc ev_timer ulib/user.asm ev_timer "ev_timer — таймер библиотеки сработал"
+check ev_timer   "Держат стрелку или дорожку полосы?" else=.blink "Курсор поля в фокусе — погасить / зажечь"
+step  @repeat    "Указатель над ней — шаг (sb_step); дорожка: ползунок дошёл до указателя — хватит; дальше — быстрый шаг"
+ret   "полоса: WE_CHANGED; иначе — забрать"
 end
 
 proc activate ulib/user.asm activate "activate — нажать элемент"
@@ -2342,7 +2363,7 @@ halt  .all       "Итоговые значения; ui_destroy_win, win_destroy
 end
 
 proc user_controls user/controls.asm start "controls — пример библиотеки USER"
-step  start      "Окно 360 × 215, серый фон; надпись, поле, «Добавить» (по умолчанию), список, «Очистить», флажок, три переключателя, полоса (размер фигуры), выпадающий (вид), «Закрыть» (UI_NEW)"
+step  start      "Окно 360 × 237, серый фон; полоса меню, надпись, поле, «Добавить» (по умолчанию), список, «Очистить», флажок, три переключателя, полоса (размер фигуры), выпадающий (вид), «Закрыть» (UI_NEW)"
 loop  .loop      "win_wait"
 step  @dispatch  "ui_event — сначала библиотеке; 0 — дальше ждать"
 step  .command   "WE_COMMAND: «Добавить» / Enter — текст поля в список; «Очистить»; двойной щелчок по строке — в поле; «Закрыть» — выход"
@@ -2432,5 +2453,74 @@ end
 proc sb_button ulib/scroll.inc.asm sb_button "sb_button — стрелка полосы"
 step  sb_button  "Серая; держат и указатель над ней (sb_pressed) — WB_PRESSED, значок на точку правее и ниже; иначе WB_RAISED"
 step  .glyph     "Треугольник (d_arrow) по направлению; двигать нечего или недоступна — серый"
+ret   "возврат"
+end
+
+# --- Шаг 26: таймеры окон, меню, диалог файла ---
+proc wm_timers_tick kernel/wm.inc.asm wm_timers_tick "wm_timers_tick — таймеры окон"
+| Шаг 26. Зовёт wm_run в простое. Таймеры задаёт SYS_WIN_TIMER (wm_set_timer): 8 на окно, период — в тиках.
+loop  .window    "Каждое окно, каждый включённый таймер: срок настал?"
+step  @fire      "Следующий срок — через период от «сейчас»"
+check .next_timer "Непрочитанного WE_TIMER этого таймера в очереди нет (wm_timer_queued)?" else=.next_timer "не ставить второй"
+step  .window    "WE_TIMER, data = номер таймера (wm_post)"
+ret   "возврат"
+end
+
+proc draw_menubar ulib/menu.inc.asm draw_menubar "draw_menubar — полоса меню"
+loop  draw_menubar "Заголовки по порядку (menu_title_box: ширина текста + поля)"
+step  @state     "Выбранный: меню открыто — вдавлен (WB_THIN), включён клавишами — выпуклый (thin_raised)"
+ret   "возврат"
+end
+
+proc menu_popup_at ulib/menu.inc.asm menu_popup_at "menu_popup_at — окно меню"
+loop  .measure   "Пункты: высота (18, черта — 8), ширина по самому длинному"
+step  @popup     "SYS_WIN_POPUP: под заголовком (у контекстного — где щёлкнули)"
+call  draw_menu_popup "Нарисовать"
+ret   "возврат"
+end
+
+proc draw_menu_popup ulib/menu.inc.asm draw_menu_popup "draw_menu_popup — окно меню"
+step  draw_menu_popup "Серое, рамка окна (WB_WINDOW)"
+loop  @items     "Пункты: подсвеченный — синяя полоса, текст белый; черта — тёмно-серая и белая"
+ret   "возврат"
+end
+
+proc menu_popup_event ulib/menu.inc.asm menu_popup_event "menu_popup_event — событие окна меню"
+step  .hover     "Движение — подсветка пункта под указателем"
+step  @up        "Отпускание на пункте — menu_choose: WE_COMMAND окну-хозяину (.x — полоса или 0, data — номер команды), меню закрыть"
+ret   "остальное — забрать"
+end
+
+proc menu_key ulib/menu.inc.asm menu_key "menu_key — клавиши меню"
+step  menu_key   "Esc — меню закрыть (полоса остаётся), ещё Esc — выключить"
+step  @open      "Меню открыто: ↑ ↓ — пункты (мимо черт, по кругу), ← → — соседнее меню, Enter — выбрать"
+step  .bar       "Только полоса: ← → — заголовок, ↓ Enter — открыть"
+ret   "забрать (выбор — WE_COMMAND)"
+end
+
+proc lib_file_dialog ulib/filedlg.inc.asm lib_file_dialog "ui_file_dialog — диалог файла"
+| Шаг 26. Свой цикл событий: ui_file_dialog возвращается, когда выбрали или отменили.
+step  @split     "Начальный путь: до последней «/» — папка, после — имя"
+step  @window    "Окно 360 × 250: папка, список, «Имя:», поле, «Открыть» (по умолчанию), «Отмена»"
+call  fd_fill    "Содержимое папки"
+loop  @loop      "SYS_WIN_EVENT: чужие окна — выбросить; своё — ui_event"
+step  .key       "Esc, «Отмена», × — отмена (0)"
+step  @ok        "«Открыть» / Enter: имя из поля (пустое — строка списка) — fd_go"
+step  .double    "Двойной щелчок по строке — fd_go; щелчок по файлу — его имя в поле"
+step  .done      "Путь — в буфер программы; элементы и окно убрать"
+ret   "EAX = 1 — выбрано, 0 — отмена"
+end
+
+proc fd_go ulib/filedlg.inc.asm fd_go "fd_go — имя в диалоге"
+step  @up        "«..» — папка выше"
+step  .path      "Путь = папка + «/» + имя (или имя, если начинается с «/»)"
+check @is_dir    "SYS_OPEN и SYS_DIR_READ(0) — папка?" else=.file "Нет — путь готов"
+step  .entered   "Папка — войти: список заново, поле пусто"
+ret   "CF = 1 — вошли; CF = 0 — готово"
+end
+
+proc fd_fill ulib/filedlg.inc.asm fd_fill "fd_fill — содержимое папки"
+step  fd_fill    "Надпись — путь; список — пуст"
+loop  @pass      "Два прохода по SYS_DIR_READ: папки («[имя]», кроме «.»), потом файлы; номер в каталоге — fd_index"
 ret   "возврат"
 end
