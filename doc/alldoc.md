@@ -183,7 +183,7 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 | `wpaint` | рисовалка: палитра, левая кнопка рисует, колесо — цвет, `C` — очистить |
 | `events` | журнал событий своего окна с разобранными полями; фокус, указатель, состояние (шаг 20) |
 | `wintest` | проверка оконных вызовов для самопроверки ядра |
-| `controls` | пример библиотеки USER: поле, список, кнопки (по умолчанию, недоступная), флажок, переключатели (шаги 23–24) |
+| `controls` | пример библиотеки USER: все элементы — поле, список, выпадающий список, полоса прокрутки, кнопки, флажок, переключатели (шаги 23–25) |
 | `uitest` | проверка библиотеки USER для самопроверки ядра |
 
 ### 3.3. Коды завершения
@@ -234,6 +234,7 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 | 20 | `SYS_PIPE` | — | fd канала (конец для чтения) |
 | 21 | `SYS_DIR_READ` | `EBX` = fd каталога, `ECX` = номер элемента, `EDX` → `dirent` | 1 — есть, 0 — конец |
 | 22 | `SYS_DATETIME` | `EBX` → `datetime` | 0 |
+| 23 | `SYS_WIN_POPUP` | `EBX` = id окна-хозяина, `ECX` = x \| y << 16 (в его рабочей области), `EDX` = ширина \| высота << 16, `ESI` = высота якоря | id всплывающего окна |
 
 ### 4.2. Подробности
 
@@ -331,7 +332,8 @@ endstruc
 ```nasm
 struc wdraw
 .op     resd 1      ; WD_FILL 0, WD_FRAME 1, WD_LINE 2, WD_PIXEL 3, WD_TEXT 4, WD_BLIT 5,
-                    ; WD_PTEXT 6, WD_PTEXT_W 7, WD_BEVEL 8, WD_FOCUS 9, WD_CLIP 10
+                    ; WD_PTEXT 6, WD_PTEXT_W 7, WD_BEVEL 8, WD_FOCUS 9, WD_CLIP 10,
+                    ; WD_DITHER 11
 .x      resd 1
 .y      resd 1
 .w      resd 1      ; ширина (WD_LINE: x второго конца)
@@ -379,6 +381,7 @@ endstruc
 | `WE_MOUSE_ENTER` 10, `WE_MOUSE_LEAVE` 11 | указатель вошёл в рабочую область / ушёл из неё |
 | `WE_STATE` 12 | свёрнуто / развёрнуто / обычное: `data` = `WS_MIN` \| `WS_MAX` |
 | `WE_LOST` 13 | очередь переполнялась: `data` — сколько событий пропало |
+| `WE_POPUP_END` 14 | щелчок мимо всплывающего окна: `data` — его id (шаг 25) |
 
 `data` у событий мыши — по байту: `WEV_BUTTONS` (кнопки), `WEV_CLICKS` или `WEV_WHEEL`,
 `WEV_MODS` (модификаторы `KMOD_*`).
@@ -394,14 +397,18 @@ endstruc
 клавиатуры; с шага 24 — поле ввода (`UI_EDIT`), список (`UI_LIST`), переключатели
 (`UI_RADIO`, группа — `UI_GROUP(n)` в значении), недоступные элементы (`ui_enable`),
 кнопка по умолчанию (`ui_set_default`), строки списка (`ui_list_add`, `ui_list_clear`,
-`ui_list_text`), текст элемента в буфер (`ui_get_text`). Вызовы — через таблицу: `call [ui_create]`; элемент одной строкой —
+`ui_list_text`), текст элемента в буфер (`ui_get_text`); с шага 25 — полоса прокрутки
+(`UI_SCROLL`, пределы — `ui_set_range`) и выпадающий список (`UI_COMBO`, строки — как
+у списка). Выпадающий открывает всплывающее окно ядра (`SYS_WIN_POPUP`): без рамки,
+поверх всех, фокус не берёт; щелчок мимо — хозяину `WE_POPUP_END`. Вызовы — через таблицу: `call [ui_create]`; элемент одной строкой —
 `UI_NEW тип, x, y, w, h, текст, значение` → EAX = номер. Каждое событие окна сначала
 отдайте `call [ui_event]` (ESI → `wev`): 0 — событие забрала библиотека; иначе это
 обычное событие или `WE_COMMAND` (кнопка) / `WE_CHANGED` (флажок) с номером элемента в
 `wevent.elem`. Функции: `ui_create`, `ui_destroy`, `ui_event`, `ui_paint` (после
 `WE_RESIZE`), `ui_get`, `ui_set`, `ui_set_text`, `ui_focus`, `ui_destroy_win` (перед
 `win_destroy`). Подробно — [23_controls.md](23_controls.md),
-[24_controls2.md](24_controls2.md), пример — `user/controls.asm`.
+[24_controls2.md](24_controls2.md), [25_controls3.md](25_controls3.md), пример —
+`user/controls.asm`.
 
 `WD_CLIP` (шаг 24) — отсечение окна: дальше все команды рисуют только внутри x, y, w,
 h; w или h ≤ 0 — снять. Это состояние окна, а не одной команды.
@@ -418,7 +425,7 @@ h; w или h ≤ 0 — снять. Это состояние окна, а не 
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном
-make test       # самопроверка ядра в QEMU без окна (416 тестов)
+make test       # самопроверка ядра в QEMU без окна (418 тестов)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)

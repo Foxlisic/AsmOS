@@ -1,12 +1,12 @@
 ; ============================================================================
 ;  AsmOS — user/controls.asm
-;  Пример библиотеки USER (шаги 23–24): все элементы.
+;  Пример библиотеки USER (шаги 23–25): все элементы.
 ;
 ;     Имя: [поле_____________] [Добавить]   ← кнопка по умолчанию (Enter)
 ;     ┌список───────────────┐ [Очистить]    ← недоступна, пока список пуст
-;     │                     │        ┌──┐
-;     └─────────────────────┘        │  │   квадрат: флажок — виден ли,
-;     Строк: 0                       └──┘   переключатели — цвет
+;     │                     │      ▲ ┌──┐   квадрат: флажок — виден ли,
+;     └─────────────────────┘      ▼ └──┘   переключатели — цвет, полоса —
+;     Строк: 0                 [Квадрат ▼]  размер, выпадающий — вид
 ;     [x] Показать квадрат
 ;     (•) Синий  ( ) Красный  ( ) Зелёный          [Закрыть]
 ;
@@ -19,8 +19,8 @@
 
 W               equ 360                 ; рабочая область
 H               equ 215
-SQ_X            equ 300                 ; квадрат
-SQ_Y            equ 80
+SQ_X            equ 300                 ; квадрат: место под ним
+SQ_Y            equ 76
 SQ_SIZE         equ 40
 
 start:
@@ -53,6 +53,24 @@ start:
         mov     [r_red], eax
         UI_NEW  UI_RADIO, 170, 182, 85, 17, s_green, UI_GROUP(1)
         mov     [r_green], eax
+        UI_NEW  UI_SCROLL, 278, 74, 16, 46, 0, SQ_SIZE - 10
+        mov     [s_size], eax
+        mov     edx, SQ_SIZE - 10       ; размер: 10..40 — значение 0..30
+        mov     ecx, 5
+        call    [ui_set_range]
+        UI_NEW  UI_COMBO, 210, 136, 138, 21, 0, 0
+        mov     [k_kind], eax
+        mov     esi, s_fill
+        call    [ui_list_add]
+        mov     eax, [k_kind]
+        mov     esi, s_frame
+        call    [ui_list_add]
+        mov     eax, [k_kind]
+        mov     esi, s_cross
+        call    [ui_list_add]
+        mov     eax, [k_kind]
+        xor     edx, edx
+        call    [ui_set]
         UI_NEW  UI_BUTTON, W - 87, H - 33, 75, 23, s_close, 0
         mov     [b_close], eax
         test    eax, eax
@@ -181,8 +199,8 @@ rows:
         call    [ui_enable]             ; EDX = строк: 0 — недоступна
         ret
 
-; square: квадрат во вдавленной рамке; флажок — виден ли, переключатели —
-; цвет
+; square: поле во вдавленной рамке, в нём фигура: флажок — видна ли,
+; переключатели — цвет, полоса — размер, выпадающий — вид
 square:
         mov     eax, SQ_X - 2
         mov     edx, SQ_Y - 2
@@ -190,11 +208,56 @@ square:
         mov     esi, SQ_SIZE + 4
         mov     bl, WB_SUNKEN
         call    wd_bevel
+        mov     eax, SQ_X
+        mov     edx, SQ_Y
+        mov     ecx, SQ_SIZE
+        mov     esi, SQ_SIZE
+        mov     bl, 15
+        call    wd_fill                 ; белое поле
         mov     eax, [c_show]
         call    [ui_get]
-        mov     bl, 15                  ; не показывать — белое поле
         test    eax, eax
-        jz      .fill
+        jz      .done
+        call    color                   ; BL = цвет
+        mov     eax, [s_size]
+        call    [ui_get]
+        lea     ecx, [eax + 10]         ; сторона 10..40, посередине поля
+        mov     eax, SQ_SIZE
+        sub     eax, ecx
+        shr     eax, 1
+        mov     edx, eax
+        add     eax, SQ_X
+        add     edx, SQ_Y
+        mov     esi, ecx
+        push    eax
+        mov     eax, [k_kind]
+        call    [ui_get]
+        mov     edi, eax
+        pop     eax
+        cmp     edi, 1
+        je      .frame
+        cmp     edi, 2
+        je      .cross
+        call    wd_fill                 ; закрашенный
+        ret
+.frame:
+        call    wd_frame
+        ret
+.cross:
+        push    ecx
+        push    esi
+        lea     ecx, [eax + ecx - 1]
+        lea     esi, [edx + esi - 1]
+        call    wd_line
+        xchg    edx, esi
+        call    wd_line
+        pop     esi
+        pop     ecx
+.done:
+        ret
+
+; color: -> BL = цвет по переключателям: синий, красный, зелёный
+color:
         mov     bl, 1
         mov     eax, [r_red]
         call    [ui_get]
@@ -205,14 +268,9 @@ square:
         mov     eax, [r_green]
         call    [ui_get]
         test    eax, eax
-        jz      .fill
+        jz      .done
         mov     bl, 2
-.fill:
-        mov     eax, SQ_X
-        mov     edx, SQ_Y
-        mov     ecx, SQ_SIZE
-        mov     esi, SQ_SIZE
-        call    wd_fill
+.done:
         ret
 
         section .data
@@ -227,6 +285,9 @@ s_blue          db 'Синий', 0
 s_red           db 'Красный', 0
 s_green         db 'Зелёный', 0
 s_close         db 'Закрыть', 0
+s_fill          db 'Квадрат', 0
+s_frame         db 'Рамка', 0
+s_cross         db 'Крест', 0
 s_empty         db 0
 
         section .bss
@@ -240,6 +301,8 @@ r_blue          resd 1
 r_red           resd 1
 r_green         resd 1
 b_close         resd 1
+s_size          resd 1
+k_kind          resd 1
 text            resb UI_TEXT_MAX
 
         PE_END

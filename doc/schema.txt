@@ -1757,10 +1757,12 @@ check @hover     "Ничего не тащим — следить за указ�
 call  wm_update_hover "Указатель над другим окном? — WE_MOUSE_LEAVE / WE_MOUSE_ENTER"
 check @drag_mode "Ничего не тащим?" else=.move "Тащим — по режиму"
 check .none      "Нажата кнопка?" else=@menu_hover "Движение: меню открыто — подсветка пункта; иначе, если сдвинулся, — окну под указателем (WE_MOUSE_MOVE)"
-check .press     "Меню «Пуск» закрыто?" else=@menu "wm_menu_click"
+step  .press     "Нажатие"
+call  wm_popup_end "Щелчок мимо всплывающих окон — их хозяевам WE_POPUP_END (шаг 25)"
+check @popup_end "Меню «Пуск» закрыто?" else=@menu "wm_menu_click"
 check .no_menu   "Выше панели задач?" else=@taskbar "wm_taskbar_click"
 call  wm_hit     "Что под указателем"
-step  .windows   "Окно — наверх и в фокус (wm_raise)"
+step  .windows   "Окно — наверх и в фокус (wm_raise); всплывающее — нет: фокус у хозяина"
 step  @part      "Заголовок — DRAG_MOVE, ×/□/_ — DRAG_BUTTON, уголок — DRAG_RESIZE, рабочая область — WE_MOUSE_DOWN (wm_post_mouse) и DRAG_CLIENT"
 step  .move      "DRAG_MOVE: окно за указателем, заголовок не ниже рабочего стола"
 step  .resize    "DRAG_RESIZE: только контур; при отпускании — wm_resize, WE_RESIZE"
@@ -1773,7 +1775,9 @@ end
 
 proc wm_hit kernel/wm.inc.asm wm_hit "wm_hit — что под точкой"
 step  wm_hit     "Точка на панели задач (y ≥ 456) — не окно"
-loop  .next      "Окна сверху вниз (свёрнутые — пропустить): точка во внешнем прямоугольнике?"
+loop  .next      "Окна сверху вниз (свёрнутые — пропустить)"
+step  @popup     "Всплывающее (шаг 25): только рабочая область — HT_CLIENT, мимо — следующее окно"
+step  .framed    "Точка во внешнем прямоугольнике?"
 step  @grip      "Уголок (последние 14 точек по обеим осям) — HT_GRIP"
 step  .not_grip  "Кнопки справа налево: × — HT_CLOSE, □ — HT_MAX, _ — HT_MIN"
 step  .not_button "Рабочая область — HT_CLIENT, полоса заголовка — HT_TITLE, иначе — HT_BORDER"
@@ -1804,7 +1808,8 @@ end
 
 proc wm_draw_window kernel/wm.inc.asm wm_draw_window "wm_draw_window — окно"
 | Шаг 22: вид Windows 98 — серое окно с объёмной рамкой, кнопки заголовка выпуклые.
-step  wm_draw_window "Всё окно — серым (WM_FRAME)"
+check @popup     "Не всплывающее?" else=.framed "Всплывающее (шаг 25): только буфер — cv_blit, без рамки"
+step  .framed    "Всё окно — серым (WM_FRAME)"
 step  @frame     "Рамка CV_BEVEL_WINDOW: серая и белая сверху-слева, чёрная и тёмно-серая снизу-справа"
 call  cv_bevel   "Объёмная рамка"
 step  .title_color "Заголовок: в фокусе — синий, текст белый; иначе тёмно-серый, текст серый"
@@ -1870,13 +1875,34 @@ loop  .plane     "Плоскость: SEQ Map Mask = 1 << p, REP MOVSB стро�
 ret   "Map Mask = 0Fh"
 end
 
+proc wm_create_popup kernel/wm.inc.asm wm_create_popup "wm_create_popup — всплывающее окно"
+| Шаг 25, SYS_WIN_POPUP: выпадающий список библиотеки USER. Без рамки и заголовка, поверх, фокус не берёт, на панели задач его нет.
+check wm_create_popup "Хозяин — не всплывающее?" fail=.inval "E_INVAL"
+step  @place     "Место: рабочая область хозяина + x, y; ниже не помещается — над якорем; в пределах экрана"
+call  wm_create  "Окно с флагом WF_POPUP (wm_new_popup_of — хозяин)"
+ret   "EAX = id"
+end
+
+proc wm_popup_end kernel/wm.inc.asm wm_popup_end "wm_popup_end — щелчок мимо всплывающих"
+loop  .next      "Каждое всплывающее: щелчок вне его рабочей области?"
+step  @post      "Хозяину — WE_POPUP_END, data = id всплывающего (раньше самого щелчка — порядок в очереди верный)"
+ret   "возврат"
+end
+
+proc wm_destroy kernel/wm.inc.asm wm_destroy "wm_destroy — убрать окно"
+loop  @popups    "Сначала — его всплывающие (шаг 25)"
+step  .removed   "Из порядка окон и таблицы; буфер и запись — в кучу; фокус — верхнему"
+ret   "возврат"
+end
+
 proc wm_create kernel/wm.inc.asm wm_create "wm_create — новое окно"
 check wm_create  "Оконная система запущена, размер в пределах?" fail=.inval "E_NOWM / E_INVAL"
 loop  .slot      "Свободный слот (из 16)"
 step  .have_slot "win — kzalloc; буфер cw × ch (белый) — kmalloc; заголовок"
 step  @id        "id = поколение << 8 | слот (старый id того же слота не подойдёт)"
+step  @popup     "Создаёт wm_create_popup — хозяин (win.popup_of), флаг WF_POPUP"
 step  @raise     "Наверх (wm_z); окно — грязное"
-call  wm_set_focus "В фокус: новому WE_FOCUS (первое событие окна), прежнему WE_BLUR"
+call  wm_set_focus "В фокус (всплывающее — нет): новому WE_FOCUS, прежнему WE_BLUR"
 ret   "EAX = id"
 end
 
@@ -2168,21 +2194,30 @@ end
 
 proc lib_event ulib/user.asm lib_event "ui_event — событие окна: сначала библиотеке"
 | Вход — событие в буфере программы. EAX = 1 — событие программе (может быть заменено на WE_COMMAND / WE_CHANGED), 0 — забрала библиотека.
+step  @popup     "Запомнить «закрыли щелчком» на одно событие; WE_POPUP_END — закрыть окно строк (ev_popup_end)"
+call  popup_event "Событие окна строк выпадающего (wevent.win = ui_pop)"
 step  @dispatch  "По типу события; остальные — программе (ev_pass)"
 step  ev_active  "WE_FOCUS / WE_BLUR: окно активно — рамка фокуса видна; элемент в фокусе перерисовать; событие — программе"
 check @ev_down.capture "WE_MOUSE_DOWN левой, захвата нет, под указателем доступный элемент (не надпись)?" else=ev_pass "событие — программе"
 step  ev_down    "Захват, фокус ему. Кнопка, флажок, переключатель — вдавлены"
 call  edit_click "Поле — курсор к месту щелчка"
-call  list_click "Список — выбрать строку; двойной щелчок — WE_COMMAND"
+call  list_click "Список — выбрать строку; двойной щелчок — WE_COMMAND; полоса — прокрутка"
+step  @ev_down.scroll "Полоса прокрутки: стрелка, дорожка, ползунок — WE_CHANGED"
+call  sb_down    "Нажатие на полосу"
+step  @ev_down.combo "Выпадающий: открыт — закрыть; только что закрыт этим щелчком — ничего; иначе — открыть (combo_open)"
 step  ev_move    "WE_MOUSE_MOVE при захвате: UIE_HOT — указатель над элементом"
+step  @ev_move.scroll "Держат часть полосы"
+call  sb_move    "Ползунок — значение по указателю"
 check @ev_up.over "WE_MOUSE_UP левой при захвате: отпустили над элементом?" else=ev_take "ничего; элемент снова выпуклый"
 call  activate   "Нажать элемент (UI_BY_MOUSE)"
 step  ev_wheel   "WE_WHEEL над списком — прокрутка (list_scroll)"
+step  @ev_key.popup "Окно строк открыто — клавиши ему (combo_key_open); Tab — закрыть и дальше"
 check ev_key     "WE_KEY: Tab?" else=@ev_key.enter "Дальше — Enter"
 step  @ev_key.tab "Tab — следующий, Shift+Tab — предыдущий (next_focus: tab_stop, по кругу); событие забрано"
 step  @ev_key.enter "Enter — кнопка в фокусе или по умолчанию (enter_target): нажать"
 call  edit_key   "Фокус у поля — ввод, курсор"
 call  list_key   "Фокус у списка — стрелки"
+call  combo_key  "Фокус у выпадающего: F4, Alt+↓ — открыть; ↑ ↓ — соседняя строка"
 step  @ev_key.radio "Фокус у переключателя — стрелки по группе (radio_move): фокус и выбор"
 step  @ev_key.press "Пробел — кнопке, флажку, переключателю: нажать (UI_BY_KEY)"
 ret   "EAX = 1 / 0"
@@ -2216,6 +2251,8 @@ call  draw_checkbox "Флажок"
 call  draw_radio "Переключатель"
 call  draw_edit  "Поле"
 call  draw_list  "Список"
+call  sb_draw    "Полоса прокрутки"
+call  draw_combo "Выпадающий список"
 step  draw_label "Надпись: текст слева, посередине по высоте"
 ret   "отсечение снять; EAX = результат первой команды"
 end
@@ -2266,7 +2303,8 @@ ret   "возврат"
 end
 
 proc list_click ulib/list.inc.asm list_click "list_click — щелчок по списку"
-step  list_click "Строка под указателем = (y − верх − 2) / 13 + первая видимая; ниже последней — забрать"
+check @sb        "Полосы нет или щелчок не по ней?" else=.rows "sb_down; перерисовать; забрать"
+step  .rows      "Строка под указателем = (y − верх − 2) / 13 + первая видимая; ниже последней — забрать"
 check @double    "Это выбранная строка?" else=.select "Выбрать, показать (list_show), WE_CHANGED"
 step  .take      "Двойной щелчок (WEV_CLICKS = 2) — WE_COMMAND; одинарный — забрать"
 ret   "CF = 0 — событие заменено"
@@ -2283,6 +2321,7 @@ proc draw_list ulib/list.inc.asm draw_list "draw_list — список"
 step  draw_list  "WB_SUNKEN, внутри белое; отсечение — внутри рамки"
 loop  @rows      "Видимые строки с первой (scroll): выбранная — синяя полоса, текст белый"
 step  @focus     "В фокусе — пунктир вокруг выбранной (или первой видимой)"
+step  @sb        "Строк больше, чем видно — полоса прокрутки справа (sb_load, sb_draw)"
 ret   "возврат"
 end
 
@@ -2303,11 +2342,95 @@ halt  .all       "Итоговые значения; ui_destroy_win, win_destroy
 end
 
 proc user_controls user/controls.asm start "controls — пример библиотеки USER"
-step  start      "Окно 360 × 215, серый фон; надпись, поле, «Добавить» (по умолчанию), список, «Очистить», флажок, три переключателя, «Закрыть» (UI_NEW)"
+step  start      "Окно 360 × 215, серый фон; надпись, поле, «Добавить» (по умолчанию), список, «Очистить», флажок, три переключателя, полоса (размер фигуры), выпадающий (вид), «Закрыть» (UI_NEW)"
 loop  .loop      "win_wait"
 step  @dispatch  "ui_event — сначала библиотеке; 0 — дальше ждать"
 step  .command   "WE_COMMAND: «Добавить» / Enter — текст поля в список; «Очистить»; двойной щелчок по строке — в поле; «Закрыть» — выход"
 step  .changed   "WE_CHANGED: квадрат заново (флажок — виден ли, переключатели — цвет)"
 step  .resize    "WE_RESIZE: фон, квадрат, ui_paint"
 halt  .close     "WE_CLOSE: ui_destroy_win, win_destroy, SYS_EXIT(0)"
+end
+
+# --- Шаг 25: полоса прокрутки и выпадающий список (ulib/scroll.inc.asm,
+#     ulib/combo.inc.asm) ---
+proc sb_load ulib/scroll.inc.asm sb_load "sb_load — полоса прокрутки хозяина"
+step  @element   "UI_SCROLL: место элемента; вертикальная, если выше, чем шире; значение, наибольшее, страница"
+step  .list      "Список: справа внутри рамки; значение — первая видимая строка, наибольшее — строк − видно"
+step  .combo     "Выпадающий: в окне строк, внутри чёрной рамки; значение — ui_pop_top"
+call  sb_calc    "Части полосы"
+ret   "ui_sb"
+end
+
+proc sb_calc ulib/scroll.inc.asm sb_calc "sb_calc — части полосы"
+step  sb_calc    "Стрелки — квадраты (не длиннее половины); дорожка — между ними"
+step  @thumb     "Ползунок: длина = дорожка × страница / (наибольшее + страница), не меньше 8; место = доля значения"
+ret   "a, t0, tl, th, tp"
+end
+
+proc sb_down ulib/scroll.inc.asm sb_down "sb_down — нажатие на полосу"
+step  sb_down    "Часть под указателем (sb_part) — захват (ui_cap_part)"
+step  @thumb     "Ползунок: запомнить, где за него взялись"
+step  .step      "Стрелка — ±1, дорожка — ±страница (sb_step, sb_set: в пределах [0, наибольшее])"
+ret   "EAX = 1 — значение изменилось"
+end
+
+proc sb_move ulib/scroll.inc.asm sb_move "sb_move — указатель при захвате полосы"
+step  sb_move    "Стрелка, дорожка: вдавлена, пока указатель над той же частью"
+step  @thumb     "Ползунок: значение = (место − t0) × наибольшее / (tl − th), к ближайшему"
+ret   "EAX = 1 — значение изменилось"
+end
+
+proc sb_draw ulib/scroll.inc.asm sb_draw "sb_draw — нарисовать полосу"
+call  sb_button  "Стрелки: выпуклые (держат — вдавлены), треугольник d_arrow; двигать нечего — серый"
+step  @track     "Дорожка — клетка из белого и серого (WD_DITHER)"
+step  .thumb     "Ползунок — выпуклый"
+ret   "возврат"
+end
+
+proc draw_combo ulib/combo.inc.asm draw_combo "draw_combo — выпадающий список"
+step  draw_combo "WB_SUNKEN, внутри белое"
+step  @button    "Кнопка ▼ справа: открыт — вдавлена"
+step  @text      "Выбранная строка; в фокусе (и закрыт) — синяя, с пунктиром"
+ret   "возврат"
+end
+
+proc combo_open ulib/combo.inc.asm combo_open "combo_open — открыть окно строк"
+step  combo_open "Строк нет — не открывать; другое окно строк — закрыть"
+step  @popup     "SYS_WIN_POPUP: под элементом, его ширины, до 8 строк; подсвечена выбранная"
+call  draw_popup "Нарисовать окно строк"
+ret   "возврат"
+end
+
+proc draw_popup ulib/combo.inc.asm draw_popup "draw_popup — окно строк"
+step  draw_popup "Чёрная рамка, белое поле"
+loop  @rows      "Видимые строки: подсвеченная — синяя"
+step  .rows_done "Строк больше 8 — полоса прокрутки"
+ret   "возврат"
+end
+
+proc popup_event ulib/combo.inc.asm popup_event "popup_event — событие окна строк"
+step  .down      "Нажатие на полосе — прокрутка (sb_down)"
+step  .move      "Движение: держат полосу — sb_move; иначе подсветка строки под указателем"
+step  @pick      "Отпускание на строке — combo_pick: выбрать, закрыть, WE_CHANGED (окно — окно программы)"
+step  .wheel     "Колесо — прокрутка"
+ret   "всё остальное — забрать"
+end
+
+proc combo_key ulib/combo.inc.asm combo_key "combo_key — клавиша выпадающему"
+check @closed    "F4, Alt+↓/↑?" else=.arrows "↑ ↓ — соседняя строка, WE_CHANGED"
+step  combo_key  "Открыть (combo_open)"
+ret   "ev_pass / ev_take"
+end
+
+proc combo_key_open ulib/combo.inc.asm combo_key_open "combo_key_open — клавиша окну строк"
+step  combo_key_open "F4, Alt+↓/↑, Esc — закрыть"
+step  .hot       "↑ ↓ — подсветка; первая видимая — чтобы была видна"
+step  @enter     "Enter — выбрать подсвеченную (combo_pick); остальное — забрать"
+ret   "ev_pass / ev_take"
+end
+
+proc sb_button ulib/scroll.inc.asm sb_button "sb_button — стрелка полосы"
+step  sb_button  "Серая; держат и указатель над ней (sb_pressed) — WB_PRESSED, значок на точку правее и ниже; иначе WB_RAISED"
+step  .glyph     "Треугольник (d_arrow) по направлению; двигать нечего или недоступна — серый"
+ret   "возврат"
 end

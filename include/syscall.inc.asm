@@ -45,7 +45,10 @@ SYS_PIPE        equ 20      ;                                     -> fd кана
 SYS_DIR_READ    equ 21      ; EBX = fd каталога, ECX = номер, EDX -> dirent
                             ;                                     -> 1 есть, 0 конец
 SYS_DATETIME    equ 22      ; EBX -> datetime (часы CMOS)
-SYS_COUNT       equ 23
+SYS_WIN_POPUP   equ 23      ; EBX = id хозяина, ECX = x | y << 16 (в его рабочей
+                            ; области), EDX = ширина | высота << 16, ESI =
+                            ; высота якоря -> id всплывающего окна (шаг 25)
+SYS_COUNT       equ 24
 
 SPAWN_DETACHED  equ -1      ; SYS_SPAWN: потомка уберёт ядро, вывод — на консоль
 WAIT_NOHANG     equ 1       ; SYS_WAIT: ещё работает — -E_AGAIN, не ждать
@@ -144,7 +147,9 @@ WD_BEVEL        equ 8       ; объёмная рамка (шаг 22): color = �
 WD_FOCUS        equ 9       ; рамка фокуса (шаг 23): пунктир, точки через одну
 WD_CLIP         equ 10      ; отсечение окна (шаг 24): дальше всё рисуется
                             ; только внутри x, y, w, h; w или h ≤ 0 — снять
-WD_COUNT        equ 11
+WD_DITHER       equ 11      ; клетка (шаг 25): чётная x + y — color, нечётная —
+                            ; color2 (дорожка полосы прокрутки)
+WD_COUNT        equ 12
 WD_PTEXT_H      equ 11      ; высота строки пропорционального шрифта
 WD_TRANSPARENT  equ 0xFF
 
@@ -181,6 +186,8 @@ WE_MOUSE_ENTER  equ 10      ; указатель вошёл в рабочую о
 WE_MOUSE_LEAVE  equ 11      ; указатель ушёл из рабочей области
 WE_STATE        equ 12      ; свёрнуто / развёрнуто: data = WS_*
 WE_LOST         equ 13      ; очередь переполнялась: data = потеряно событий
+WE_POPUP_END    equ 14      ; щелчок мимо всплывающего окна (шаг 25): хозяину,
+                            ; data = id всплывающего — закройте его
 
 ; Поля data у событий мыши (WE_MOUSE_*, WE_WHEEL) — по байту:
 ;   [wev + WEV_BUTTONS]  кнопки: 1 левая, 2 правая, 4 средняя

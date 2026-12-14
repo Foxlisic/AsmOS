@@ -902,7 +902,7 @@ selftest_wm:
         mov     eax, 300
         call    timer_sleep
         call    wm_flush
-        ST_PX   364, 175, 1, .ui_more_bad       ; строка 0 — синяя
+        ST_PX   320, 175, 1, .ui_more_bad       ; строка 0 — синяя
         ST_PX   119, 259, 0, .ui_more_bad       ; «Первый» — снова с точкой
         ST_PX   119, 279, 15, .ui_more_bad
         mov     eax, 258                ; строка 0: «Один» белым на синем
@@ -913,12 +913,87 @@ selftest_wm:
         call    st_cmp_text
 .ui_more_bad:
         ST_CHECK "USER library: edit field, list (click, keys, double click), radio group"
-        ; Tab от выбранного переключателя: невыбранный и недоступный
-        ; пропускаются — по кругу к OK; пробел
+        ; Tab от выбранного переключателя: невыбранный, недоступный и
+        ; полоса пропускаются — к выпадающему; пробел — программе
         mov     eax, (KEY_TAB << 8) | 9
         call    wm_key
         mov     eax, (KEY_SPACE << 8) | ' '
         call    wm_key
+        ; --- Шаг 25. Полоса (280, 10) 16 × 100, 0..50, страница 10: на
+        ; экране (384, 132); дорожка 148..215, ползунок 11 точек ---
+        ST_WMOUSE 392, 224, MP_LEFT, MP_LEFT    ; стрелка вниз: 5 -> 6
+        ST_WMOUSE 392, 224, 0, MP_LEFT
+        ST_WMOUSE 392, 200, MP_LEFT, MP_LEFT    ; дорожка под ползунком: 16
+        ST_WMOUSE 392, 200, 0, MP_LEFT
+        ST_WMOUSE 392, 170, MP_LEFT, MP_LEFT    ; ползунок (166..176) —
+        ST_WMOUSE 392, 227, MP_LEFT, 0          ; вниз до конца: 50
+        ST_WMOUSE 392, 227, 0, MP_LEFT
+        ST_WWHEEL 392, 180, 0, -3               ; колесо: 47
+        ; Полоса списка (8 строк, видно 5): стрелка вниз — с (356, 219)
+        ST_WMOUSE 364, 227, MP_LEFT, MP_LEFT
+        ST_WMOUSE 364, 227, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   386, 205, UI_FACE, .ui_sb_bad   ; ползунок у 47: 201..211
+        ST_PX   386, 180, 15, .ui_sb_bad        ; дорожка — клетка
+        ST_PX   387, 180, UI_FACE, .ui_sb_bad
+        mov     eax, 258                ; список сдвинут на строку: первая
+        mov     edx, 170                ; видимая — «Два», не выбрана
+        mov     esi, st_ui_two
+        mov     bx, 0x000F
+        mov     ecx, -1
+        call    st_cmp_text
+.ui_sb_bad:
+        ST_CHECK "USER library: scrollbar (arrow, track, thumb drag, wheel), list scrollbar"
+        ; Выпадающий (150, 160) 120 × 21: на экране (254, 282); окно строк —
+        ; под ним с (254, 303), 3 строки
+        ST_WMOUSE 300, 292, MP_LEFT, MP_LEFT    ; открыть
+        ST_WMOUSE 300, 292, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   254, 303, 0, .ui_combo_bad      ; рамка окна строк
+        ST_PX   320, 323, 1, .ui_combo_bad      ; «Бета» (выбрана) — синяя
+        ST_WMOUSE 300, 336, MP_LEFT, MP_LEFT    ; «Гамма»
+        ST_WMOUSE 300, 336, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   350, 335, WM_DESKTOP, .ui_combo_bad ; окно строк закрыто
+        mov     eax, KEY_UP << 8                ; ↑ — «Бета»
+        call    wm_key
+        mov     eax, (KEY_F1 + 3) << 8          ; F4 — открыть, ↓, Enter
+        call    wm_key
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     eax, (KEY_F1 + 3) << 8          ; F4 — открыть; щелчок мимо
+        call    wm_key
+        mov     eax, 200
+        call    timer_sleep
+        ST_WMOUSE 376, 310, MP_LEFT, MP_LEFT    ; справа от окна строк: там
+        ST_WMOUSE 376, 310, 0, MP_LEFT          ; его (невидимая) рамка — но
+                                                ; щелчок — окну программы
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   350, 335, WM_DESKTOP, .ui_combo_bad
+        ST_WMOUSE 300, 292, MP_LEFT, MP_LEFT    ; щелчок — открыть,
+        ST_WMOUSE 300, 292, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   254, 303, 0, .ui_combo_bad
+        ST_WMOUSE 300, 292, MP_LEFT, MP_LEFT    ; ещё щелчок — закрыть
+        ST_WMOUSE 300, 292, 0, MP_LEFT
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   350, 335, WM_DESKTOP, .ui_combo_bad
+.ui_combo_bad:
+        ST_CHECK "USER library: dropdown (popup window, pick, keys, click outside, toggle)"
         ; Щелчок по недоступному флажку — программе; ×
         ST_WMOUSE 300, 260, MP_LEFT, MP_LEFT
         ST_WMOUSE 300, 260, 0, MP_LEFT
@@ -1297,6 +1372,7 @@ st_ui_prog      db '/BIN/UITEST.EXE', 0
 st_ui_xh        db 'Xh', 0
 st_ui_xh_x      db 'X', 0
 st_ui_one       db 'Один', 0
+st_ui_two       db 'Два', 0
 st_wm_term      db 'term', 0
 ; Ожидаемые очереди (шаг 20): тип, маска data, значение
 st_ev_focus_a:  ST_EV WE_FOCUS, 0, 0

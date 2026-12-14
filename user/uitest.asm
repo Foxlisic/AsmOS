@@ -1,7 +1,7 @@
 ; ============================================================================
 ;  AsmOS — user/uitest.asm
 ;  Проверка библиотеки USER изнутри программы (для самопроверки ядра,
-;  шаги 23–24): заголовок библиотеки, ошибки, значения, текст, список,
+;  шаги 23–25): заголовок библиотеки, ошибки, значения, текст, список,
 ;  переключатели; затем окно (100, 100) 300 × 200 с элементами
 ;
 ;     1 кнопка «OK»         (10, 10)   75 × 23
@@ -13,6 +13,8 @@
 ;     7 переключатель «Первый» (10, 130) 100 × 17, группа 1, выбран
 ;     8 переключатель «Второй» (10, 150) 100 × 17, группа 1
 ;     9 флажок «Нельзя»     (150, 130) 120 × 17  — недоступен
+;    10 полоса прокрутки    (280, 10)   16 × 100 — 0..50, страница 10
+;    11 выпадающий: Альфа, Бета, Гамма (150, 160) 120 × 21
 ;
 ;  и ждёт события в порядке таблицы expect: их создаёт самопроверка ядра
 ;  мышью и клавишами. Код возврата: 0 — всё верно, иначе номер проверки
@@ -110,6 +112,10 @@ start:
         CHECK   17, 8
         UI_NEW  UI_CHECKBOX, 150, 130, 120, 17, s_no, 0
         CHECK   18, 9
+        UI_NEW  UI_SCROLL, 280, 10, 16, 100, 0, 5
+        CHECK   60, 10
+        UI_NEW  UI_COMBO, 150, 160, 120, 21, 0, 0
+        CHECK   61, 11
         ; 19..23. значения
         GET     3, 19, 0
         SET     3, 7                    ; не 0 — значит 1
@@ -173,6 +179,42 @@ start:
         mov     esi, s_three
         call    [ui_list_add]
         CHECK   38, 2
+        mov     esi, s_more             ; ещё 5 строк: 8 > 5 видно —
+.more:                                  ; у списка полоса прокрутки
+        mov     eax, 6
+        call    [ui_list_add]
+        add     esi, 8
+        cmp     byte [esi], 0
+        jne     .more
+        ; 62..70. полоса и выпадающий (шаг 25)
+        GET     10, 62, 5
+        mov     eax, 2
+        call    [ui_set_range]
+        CHECK   63, -E_INVAL
+        mov     eax, 10
+        mov     edx, 50
+        mov     ecx, 10
+        call    [ui_set_range]
+        CHECK   64, 0
+        SET     10, 70                  ; больше наибольшего — 50
+        GET     10, 65, 50
+        SET     10, 5
+        mov     eax, 11
+        mov     esi, s_alpha
+        call    [ui_list_add]
+        CHECK   66, 0
+        mov     eax, 11
+        mov     esi, s_beta
+        call    [ui_list_add]
+        mov     eax, 11
+        mov     esi, s_gamma
+        call    [ui_list_add]
+        CHECK   67, 2
+        GET     11, 68, UI_NONE
+        SET     11, 9
+        CHECK   69, -E_INVAL
+        SET     11, 1
+        GET     11, 70, 1
         ; 39..43. переключатели: в группе выбран один
         GET     7, 39, 1
         GET     8, 40, 0
@@ -240,8 +282,13 @@ start:
         inc     dword [n_ev]
         jmp     .next
 .bad:
-        mov     eax, [n_ev]
-        add     eax, 100
+        mov     eax, [n_ev]             ; 100 + n; + тип пришедшего × 1000,
+        add     eax, 100                ; + его .x × 100000 — для поиска
+        imul    ebx, [wev + wevent.type], 1000
+        add     eax, ebx
+        movzx   ebx, word [wev + wevent.x]
+        imul    ebx, 100000
+        add     eax, ebx
         mov     ebx, eax
         SYSCALL SYS_EXIT
 .all:
@@ -250,6 +297,8 @@ start:
         GET     7, 51, 1                ; «Первый» — снова выбран
         GET     8, 52, 0
         GET     6, 53, 0                ; список — первая строка
+        GET     10, 71, 47
+        GET     11, 72, 2
         mov     eax, 5                  ; поле: «Xh»
         mov     edi, buf
         mov     ecx, 40
@@ -316,8 +365,19 @@ expect:
         dd      WE_COMMAND, 6, UI_BY_MOUSE, 0   ; выбрать, потом команда
         dd      WE_CHANGED, 8, UI_BY_MOUSE, 1   ; щелчок по «Второй»
         dd      WE_CHANGED, 7, UI_BY_KEY, 1     ; ↓ — по кругу к «Первый»
-        dd      WE_COMMAND, 1, UI_BY_KEY, 0     ; Tab — мимо «Второй» и
-                                                ; недоступного к OK; пробел
+        dd      WE_KEY, ' ', 0, 0               ; Tab — мимо «Второй»,
+                                                ; недоступного и полосы — к
+                                                ; выпадающему; пробел ему не
+                                                ; нужен — программе
+        dd      WE_CHANGED, 10, UI_BY_MOUSE, 6  ; полоса: стрелка вниз
+        dd      WE_CHANGED, 10, UI_BY_MOUSE, 16 ; дорожка под ползунком
+        dd      WE_CHANGED, 10, UI_BY_MOUSE, 50 ; ползунок — до конца
+        dd      WE_CHANGED, 10, UI_BY_MOUSE, 47 ; колесо: 3 шага вверх
+        dd      WE_CHANGED, 11, UI_BY_MOUSE, 2  ; выпадающий: открыть, «Гамма»
+        dd      WE_CHANGED, 11, UI_BY_KEY, 1    ; ↑
+        dd      WE_CHANGED, 11, UI_BY_KEY, 2    ; F4, ↓, Enter
+        dd      WE_MOUSE_DOWN, 0, 0, 0          ; F4, щелчок мимо окна строк:
+        dd      WE_MOUSE_UP, 0, 0, 0            ; оно закрыто, щелчок — нам
         dd      WE_MOUSE_DOWN, 0, 0, 0          ; щелчок по недоступному —
         dd      WE_MOUSE_UP, 0, 0, 0            ; программе
         dd      WE_CLOSE, 0, 0, 0
@@ -334,6 +394,15 @@ s_no            db 'Нельзя', 0
 s_one           db 'Один', 0
 s_two           db 'Два', 0
 s_three         db 'Три', 0
+s_more          db 'Item4', 0, 0, 0     ; по 8 байт на строку
+                db 'Item5', 0, 0, 0
+                db 'Item6', 0, 0, 0
+                db 'Item7', 0, 0, 0
+                db 'Item8', 0, 0, 0
+                db 0
+s_alpha         db 'Альфа', 0
+s_beta          db 'Бета', 0
+s_gamma         db 'Гамма', 0
 s_ab            db 'ab', 0
 s_empty         db 0
 s_ya40          times 40 db 'Я'

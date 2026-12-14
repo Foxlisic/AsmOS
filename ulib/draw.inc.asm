@@ -80,7 +80,18 @@ draw_elem:
         je      .edit
         cmp     eax, UI_LIST
         je      .list
+        cmp     eax, UI_SCROLL
+        je      .scroll
+        cmp     eax, UI_COMBO
+        je      .combo
         call    draw_label
+        jmp     .done
+.scroll:
+        call    sb_load
+        call    sb_draw
+        jmp     .done
+.combo:
+        call    draw_combo
         jmp     .done
 .button:
         call    draw_button
@@ -375,6 +386,13 @@ d_clip:
 d_blit:
         mov     dword [ui_wd + wdraw.op], WD_BLIT
         mov     [ui_wd + wdraw.ptr], edi
+        jmp     d_rect
+d_dither:                               ; BL — чётные точки, BH — нечётные
+        mov     dword [ui_wd + wdraw.op], WD_DITHER
+        push    eax
+        movzx   eax, bh
+        mov     [ui_wd + wdraw.color2], eax
+        pop     eax
         jmp     d_rect
 d_line:
         mov     dword [ui_wd + wdraw.op], WD_LINE

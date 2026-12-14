@@ -60,6 +60,10 @@ lib_list_clear:
         pushad
         call    list_ptr
         jc      .inval
+        call    combo_is_open           ; выпадающий открыт — закрыть
+        jne     .closed
+        call    combo_close
+.closed:
         call    list_free_items
         mov     dword [edi + uie.count], 0
         mov     dword [edi + uie.value], UI_NONE
@@ -97,6 +101,8 @@ list_ptr:
         call    elem_ptr
         jc      .done
         cmp     dword [edi + uie.type], UI_LIST
+        je      .done
+        cmp     dword [edi + uie.type], UI_COMBO
         je      .done
         stc
 .done:
@@ -141,6 +147,16 @@ list_free_items:
         loop    .next
         pop     esi
         pop     ecx
+        pop     eax
+        ret
+
+; list_has_sb: EDI -> список -> CF = 0 — строк больше, чем видно: справа
+; полоса прокрутки
+list_has_sb:
+        push    eax
+        call    list_rows
+        cmp     eax, [edi + uie.count]
+        cmc
         pop     eax
         ret
 
@@ -214,6 +230,18 @@ list_scroll:
 ; щелчком — WE_COMMAND. CF = 0 — событие заменено (программе), 1 — забрать
 list_click:
         pushad
+..@list_click.sb:
+        call    list_has_sb             ; щелчок по полосе прокрутки?
+        jc      .rows
+        call    sb_load
+        call    sb_inside
+        jc      .rows
+        call    sb_down
+        call    draw_elem
+        popad
+        stc
+        ret
+.rows:
         sub     edx, [edi + uie.y]
         sub     edx, 2
         js      .take
@@ -369,8 +397,7 @@ draw_list:
         jne     .text
         push    ebx                     ; выбранная: синяя полоса, текст белый
         mov     esi, ROW_H              ; (недоступен — тёмно-серая)
-        mov     ecx, [edi + uie.w]
-        sub     ecx, 4
+        call    list_row_w
         mov     bl, 1
         cmp     dword [ui_ddis], 0
         je      .bar
@@ -417,9 +444,24 @@ draw_list:
 .focus_row:
         imul    esi, ROW_H
         add     edx, esi
-        mov     ecx, [edi + uie.w]
-        sub     ecx, 4
+        call    list_row_w
         mov     esi, ROW_H
         call    d_focus
+.done:
+..@draw_list.sb:
+        call    list_has_sb             ; строк больше, чем видно — полоса
+        jc      .no_sb
+        call    sb_load
+        call    sb_draw
+.no_sb:
+        ret
+
+; list_row_w: EDI -> список -> ECX = ширина строки (без полосы прокрутки)
+list_row_w:
+        mov     ecx, [edi + uie.w]
+        sub     ecx, 4
+        call    list_has_sb
+        jc      .done
+        sub     ecx, SB
 .done:
         ret

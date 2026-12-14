@@ -970,6 +970,35 @@ sys_win_create:
         lea     esp, [esp + SYS_PATH_MAX]
         ret
 
+; ----------------------------------------------------------------------------
+;  SYS_WIN_POPUP (шаг 25): EBX = id окна-хозяина (своего), ECX = x | y << 16
+;  (со знаком, в его рабочей области), EDX = ширина | высота << 16,
+;  ESI = высота якоря -> EAX = id всплывающего (kernel/wm.inc.asm,
+;  wm_create_popup)
+; ----------------------------------------------------------------------------
+sys_win_popup:
+        push    ebp
+        mov     ebp, esi                ; высота якоря
+        push    ecx
+        push    edx
+        mov     eax, ebx
+        mov     ebx, [cur_proc]
+        call    wm_get                  ; ESI -> хозяин
+        pop     edx
+        pop     ecx
+        jc      .done
+        movsx   eax, cx                 ; x, y
+        sar     ecx, 16
+        push    ecx
+        movzx   ecx, dx                 ; ширина
+        shr     edx, 16
+        mov     edi, edx                ; высота
+        pop     edx
+        call    wm_create_popup
+.done:
+        pop     ebp
+        ret
+
 ; SYS_WIN_DESTROY: EBX = id
 sys_win_destroy:
         mov     eax, ebx
@@ -1214,6 +1243,7 @@ sys_table:
         dd      sys_pipe                ; 20 SYS_PIPE
         dd      sys_dir_read            ; 21 SYS_DIR_READ
         dd      sys_datetime            ; 22 SYS_DATETIME
+        dd      sys_win_popup           ; 23 SYS_WIN_POPUP (шаг 25)
 %if ($ - sys_table) / 4 != SYS_COUNT
   %error "sys_table does not match SYS_COUNT"
 %endif

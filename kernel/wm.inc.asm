@@ -76,6 +76,8 @@ HT_MAX          equ 7                   ; кнопка «развернуть»
 ; Флаги окна (значения — те же, что WS_* у события WE_STATE)
 WF_MIN          equ WS_MIN              ; свёрнуто: только кнопка на панели
 WF_MAX          equ WS_MAX              ; развёрнуто на весь рабочий стол
+WF_POPUP        equ 4                   ; всплывающее (шаг 25): без рамки и
+                                        ; заголовка, не берёт фокус, не на панели
 
 ; Панель задач и меню «Пуск»
 TB_Y            equ WM_DESK_H
@@ -124,6 +126,7 @@ struc win
 .clip_x1    resd 1                      ; вся рабочая область
 .clip_y1    resd 1
 .clip_on    resd 1
+.popup_of   resd 1                      ; всплывающее: id окна-хозяина (шаг 25)
 .title      resb WM_TITLE_LEN
 .queue      resb WM_QUEUE * wevent_size
 endstruc
@@ -298,13 +301,23 @@ wm_create:
         or      eax, ebp
         mov     [ebx + win.id], eax
         mov     [esp + 28], eax         ; результат
+..@wm_create.popup:
+        mov     eax, [wm_new_popup_of]  ; всплывающее (wm_create_popup)
+        mov     [ebx + win.popup_of], eax
+        test    eax, eax
+        jz      .raise
+        mov     dword [ebx + win.flags], WF_POPUP
+.raise:
 ..@wm_create.raise:
         mov     [wm_windows + ebp * 4], ebx
         mov     ecx, [wm_zcount]        ; наверх
         mov     [wm_z + ecx * 4], ebp
         inc     dword [wm_zcount]
         mov     esi, ebx
+        test    dword [esi + win.flags], WF_POPUP
+        jnz     .no_focus               ; всплывающее фокус не берёт
         call    wm_set_focus
+.no_focus:
         call    wm_dirty_window
         popad
         clc
@@ -326,6 +339,129 @@ wm_create:
         popad
         mov     eax, E_NOWM
         stc
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_create_popup — всплывающее окно (шаг 25): выпадающий список, меню
+;  Вход: ESI -> окно-хозяин, EAX = x, EDX = y (в его рабочей области),
+;        ECX = ширина, EDI = высота, EBP = высота «якоря» (элемента, под
+;        которым окно выпадает), EBX -> proc
+;  Выход: как у wm_create
+;
+;  Без рамки и заголовка: на экране только рабочая область. Наверху, но
+;  фокус не берёт (клавиатура — у хозяина), на панели задач его нет.
+;  Не помещается ниже — встаёт над якорем; не выходит за экран. Щелчок
+;  мимо всплывающего — хозяину WE_POPUP_END (wm_popup_end); хозяина
+;  убрали — всплывающее тоже.
+; ----------------------------------------------------------------------------
+wm_create_popup:
+        pushad
+        test    dword [esi + win.flags], WF_POPUP
+        jnz     .inval                  ; у всплывающего своих нет
+        push    eax
+        push    edx
+        call    wm_client_screen        ; EAX, EDX — рабочая область хозяина
+        pop     ebx                     ; y
+        add     edx, ebx
+        pop     ebx                     ; x
+        add     eax, ebx
+..@wm_create_popup.place:
+        lea     ebx, [edx + edi]        ; ниже не помещается — над якорем
+        cmp     ebx, WM_DESK_H
+        jle     .y_ok
+        sub     edx, ebp
+        sub     edx, edi
+.y_ok:
+        test    edx, edx
+        jns     .y_top
+        xor     edx, edx
+.y_top:
+        lea     ebx, [eax + ecx]        ; правее экрана — сдвинуть влево
+        cmp     ebx, GFX_WIDTH
+        jle     .x_ok
+        mov     eax, GFX_WIDTH
+        sub     eax, ecx
+.x_ok:
+        test    eax, eax
+        jns     .x_left
+        xor     eax, eax
+.x_left:
+        sub     eax, WM_BORDER          ; внешний угол — как у окна с рамкой:
+        sub     edx, WM_BORDER + WM_TITLE ; рабочая область встанет на место
+        mov     ebx, [esi + win.id]
+        mov     [wm_new_popup_of], ebx
+        mov     esi, edi                ; высота
+        mov     edi, str_wm_popup       ; заголовок (его не видно): пустой
+        mov     ebx, [esp + 16]         ; proc (EBX из кадра PUSHAD)
+        call    wm_create
+        mov     dword [wm_new_popup_of], 0
+        mov     [esp + 28], eax
+        popad
+        ret                             ; CF — от wm_create
+.inval:
+        popad
+        mov     eax, E_INVAL
+        stc
+        ret
+
+; wm_client_screen: ESI -> win -> EAX, EDX — левый верхний угол рабочей
+; области на экране
+wm_client_screen:
+        mov     eax, [esi + win.x]
+        add     eax, WM_BORDER
+        mov     edx, [esi + win.y]
+        add     edx, WM_BORDER + WM_TITLE
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_popup_end — нажата кнопка мыши (EAX, EDX — указатель): каждому
+;  всплывающему, мимо которого щёлкнули, — хозяину событие WE_POPUP_END
+;  (data = id всплывающего). Закрывает его программа (библиотека USER).
+;  Событие встаёт в очередь хозяина раньше самого щелчка — порядок верный.
+; ----------------------------------------------------------------------------
+wm_popup_end:
+        pushad
+        mov     edi, eax
+        mov     ebp, edx
+        xor     ecx, ecx
+.next:
+        mov     esi, [wm_windows + ecx * 4]
+        test    esi, esi
+        jz      .skip
+        test    dword [esi + win.flags], WF_POPUP
+        jz      .skip
+        call    wm_client_screen        ; щёлкнули внутри — не мимо
+        cmp     edi, eax
+        jl      .outside
+        cmp     ebp, edx
+        jl      .outside
+        add     eax, [esi + win.cw]
+        cmp     edi, eax
+        jge     .outside
+        add     edx, [esi + win.ch]
+        cmp     ebp, edx
+        jl      .skip
+.outside:
+..@wm_popup_end.post:
+        push    ecx
+        mov     ebx, [esi + win.id]     ; data = id всплывающего
+        mov     eax, [esi + win.popup_of]
+        push    ebx
+        xor     ebx, ebx
+        call    wm_get                  ; ESI -> хозяин
+        pop     ebx
+        jc      .no_owner
+        mov     eax, WE_POPUP_END
+        xor     ecx, ecx
+        xor     edx, edx
+        call    wm_post
+.no_owner:
+        pop     ecx
+.skip:
+        inc     ecx
+        cmp     ecx, WM_MAX_WINDOWS
+        jb      .next
+        popad
         ret
 
 ; ----------------------------------------------------------------------------
@@ -369,6 +505,23 @@ wm_get:
 ; ----------------------------------------------------------------------------
 wm_destroy:
         pushad
+..@wm_destroy.popups:
+        mov     eax, [esi + win.id]     ; сначала — его всплывающие (шаг 25)
+        xor     ecx, ecx
+.popups:
+        mov     edi, [wm_windows + ecx * 4]
+        test    edi, edi
+        jz      .no_popup
+        cmp     [edi + win.popup_of], eax
+        jne     .no_popup
+        push    esi
+        mov     esi, edi
+        call    wm_destroy
+        pop     esi
+.no_popup:
+        inc     ecx
+        cmp     ecx, WM_MAX_WINDOWS
+        jb      .popups
         call    wm_dirty_window
         mov     ebp, [esi + win.slot]
         ; Из порядка окон
@@ -701,6 +854,12 @@ wm_draw:
         popad
         clc
         ret
+.dither:                                ; клетка (шаг 25)
+        call    .rect_args
+        mov     bh, [edi + wdraw.color2]
+        and     bh, 15
+        call    cv_dither
+        jmp     .dirty_rect
 ..@wm_draw.focus:
 .focus:                                 ; рамка фокуса (шаг 23)
         call    .rect_args
@@ -735,7 +894,7 @@ wm_draw:
         ret
         align   4
 .ops:   dd      .fill, .frame, .line, .pixel, .text, .blit, .ptext, .ptext_w
-        dd      .bevel, .focus, .clip
+        dd      .bevel, .focus, .clip, .dither
 %if ($ - .ops) / 4 != WD_COUNT
 %error "wm_draw: таблица .ops не совпадает с WD_COUNT"
 %endif
@@ -925,6 +1084,24 @@ wm_hit:
         mov     esi, [wm_windows + eax * 4]
         test    dword [esi + win.flags], WF_MIN
         jnz     .miss                   ; свёрнутого на экране нет
+..@wm_hit.popup:
+        test    dword [esi + win.flags], WF_POPUP
+        jz      .framed
+        call    wm_client_screen        ; всплывающее — только рабочая
+        cmp     edi, eax                ; область
+        jl      .miss
+        cmp     ebp, edx
+        jl      .miss
+        add     eax, [esi + win.cw]
+        cmp     edi, eax
+        jge     .miss
+        add     edx, [esi + win.ch]
+        cmp     ebp, edx
+        jge     .miss
+        pop     eax
+        mov     ecx, HT_CLIENT
+        jmp     .found
+.framed:
         call    wm_outer                ; EAX, EDX, ECX, EBX
         ; Внутри внешнего прямоугольника? (со знаком)
         cmp     edi, eax
@@ -1298,6 +1475,18 @@ wm_compose:
 ; экрана, EBP = wm_screen). Вид — как у Windows 98 (шаг 22)
 wm_draw_window:
         pushad
+..@wm_draw_window.popup:
+        test    dword [esi + win.flags], WF_POPUP
+        jz      .framed
+        call    wm_client_screen        ; всплывающее — только буфер (шаг 25)
+        mov     ecx, [esi + win.cw]
+        mov     ebx, ecx
+        mov     edi, [esi + win.buf]
+        mov     esi, [esi + win.ch]
+        call    cv_blit
+        popad
+        ret
+.framed:
         call    wm_outer                ; EAX, EDX, ECX, EBX
         mov     esi, ebx
         mov     bl, WM_FRAME
@@ -1668,6 +1857,8 @@ wm_mouse:
         call    wm_post_mouse
         jmp     .done
 .press:
+..@wm_mouse.popup_end:
+        call    wm_popup_end            ; щелчок мимо всплывающих — хозяевам
         cmp     byte [wm_menu_open], 0  ; меню «Пуск» открыто — щелчок ему
         je      .no_menu
 ..@wm_mouse.menu:
@@ -1683,7 +1874,10 @@ wm_mouse:
         call    wm_hit
         test    esi, esi
         jz      .done                   ; рабочий стол
+        test    dword [esi + win.flags], WF_POPUP
+        jnz     .no_raise               ; всплывающее: фокус — у хозяина
         call    wm_raise
+.no_raise:
         mov     eax, [esi + win.slot]
         mov     [wm_drag_slot], eax
 ..@wm_mouse.part:
@@ -1983,8 +2177,11 @@ wm_tb_layout:
         xor     ecx, ecx
         xor     esi, esi
 .count:
-        cmp     dword [wm_windows + esi * 4], 0
-        je      .skip
+        mov     eax, [wm_windows + esi * 4]
+        test    eax, eax
+        jz      .skip
+        test    dword [eax + win.flags], WF_POPUP
+        jnz     .skip                   ; всплывающих на панели нет
         inc     ecx
 .skip:
         inc     esi
@@ -2048,6 +2245,8 @@ wm_draw_taskbar:
         mov     esi, [wm_windows + edi * 4]
         test    esi, esi
         jz      .next
+        test    dword [esi + win.flags], WF_POPUP
+        jnz     .next
         push    eax
         push    edi
         mov     edx, TB_Y + 3
@@ -2174,6 +2373,8 @@ wm_taskbar_click:
         mov     esi, [wm_windows + edi * 4]
         test    esi, esi
         jz      .next
+        test    dword [esi + win.flags], WF_POPUP
+        jnz     .next
         dec     ecx
         js      .found
 .next:
@@ -2773,6 +2974,7 @@ wm_run:
         section .rodata
 str_wm_start    db 'Start', 0
 str_wm_banner   db 'AsmOS', 0
+str_wm_popup    db 0
 str_wm_menu_exit db 'Exit to monitor', 0
 str_wm_menu_file db '/MENU.TXT', 0
 str_wm_menu_default:
@@ -2792,6 +2994,7 @@ wm_zcount       resd 1
 wm_focus        resd 1                  ; слот или -1
 wm_drag         resd 1                  ; DRAG_*
 wm_drag_slot    resd 1
+wm_new_popup_of resd 1                  ; wm_create: хозяин нового всплывающего
 wm_drag_dx      resd 1
 wm_drag_dy      resd 1
 wm_rx           resd 1                  ; контур изменения размера

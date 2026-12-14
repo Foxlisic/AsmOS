@@ -23,8 +23,9 @@
 
 ; --- Образ библиотеки --------------------------------------------------------
 ULIB_MAGIC      equ 'ULIB'
-ULIB_VERSION    equ 2   ; 1 — шаг 23; 2 — шаг 24: поле, список, переключатели,
-                        ; недоступные элементы, кнопка по умолчанию
+ULIB_VERSION    equ 3   ; 1 — шаг 23; 2 — шаг 24: поле, список, переключатели,
+                        ; недоступные элементы, кнопка по умолчанию; 3 — шаг
+                        ; 25: полоса прокрутки, выпадающий список
 
 struc ulib_header
 .magic      resd 1      ; 'ULIB'
@@ -52,7 +53,9 @@ UI_FN_GET_TEXT  equ 11  ; EAX = номер, EDI -> буфер, ECX = разме�
 UI_FN_LIST_ADD  equ 12  ; EAX = номер списка, ESI -> строка -> EAX = номер строки
 UI_FN_LIST_CLEAR equ 13 ; EAX = номер списка -> строк нет
 UI_FN_LIST_TEXT equ 14  ; EAX = список, EDX = строка, EDI -> буфер, ECX = размер
-UI_FN_COUNT     equ 15
+; --- шаг 25 ---
+UI_FN_SET_RANGE equ 15  ; EAX = полоса, EDX = наибольшее значение, ECX = страница
+UI_FN_COUNT     equ 16
 
 ; Адреса ячеек таблицы: call [ui_create]
 ui_create       equ ULIB_BASE + ulib_header.table + UI_FN_CREATE * 4
@@ -70,6 +73,7 @@ ui_get_text     equ ULIB_BASE + ulib_header.table + UI_FN_GET_TEXT * 4
 ui_list_add     equ ULIB_BASE + ulib_header.table + UI_FN_LIST_ADD * 4
 ui_list_clear   equ ULIB_BASE + ulib_header.table + UI_FN_LIST_CLEAR * 4
 ui_list_text    equ ULIB_BASE + ulib_header.table + UI_FN_LIST_TEXT * 4
+ui_set_range    equ ULIB_BASE + ulib_header.table + UI_FN_SET_RANGE * 4
 
 ; --- Элементы ----------------------------------------------------------------
 UI_BUTTON       equ 1   ; кнопка: WE_COMMAND
@@ -81,7 +85,12 @@ UI_LIST         equ 5   ; список (шаг 24): WE_CHANGED — выбран�
                         ; WE_COMMAND — двойной щелчок; значение — номер строки
 UI_RADIO        equ 6   ; переключатель (шаг 24): в группе выбран один;
                         ; значение 0 / 1
-UI_TYPES        equ 7
+UI_SCROLL       equ 7   ; полоса прокрутки (шаг 25): высота > ширины —
+                        ; вертикальная; значение 0..наибольшее (ui_set_range),
+                        ; WE_CHANGED при каждом сдвиге
+UI_COMBO        equ 8   ; выпадающий список (шаг 25): строки — ui_list_add;
+                        ; WE_CHANGED — выбрана строка; значение — её номер
+UI_TYPES        equ 9
 
 UI_MAX          equ 32  ; элементов в процессе
 UI_TEXT_MAX     equ 64  ; байт текста с нулём (UTF-8); у поля ввода — 63 байта
@@ -99,8 +108,9 @@ struc uidesc
 .w          resd 1
 .h          resd 1
 .text       resd 1      ; -> текст UTF-8 (0 — без текста)
-.value      resd 1      ; флажок: 0 / 1; список: выбранная строка (UI_NONE);
-                        ; переключатель: UI_GROUP(n) | 0 или 1
+.value      resd 1      ; флажок: 0 / 1; список, выпадающий: выбранная строка
+                        ; (UI_NONE); переключатель: UI_GROUP(n) | 0 или 1;
+                        ; полоса: начальное значение
 endstruc
 
 ; Переключатели с одинаковым номером группы в одном окне — одна группа:

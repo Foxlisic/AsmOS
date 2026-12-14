@@ -76,6 +76,23 @@ endstruc
 
 UI_MAX_WIN      equ 8   ; окон с элементами в процессе
 
+; Полоса прокрутки (ulib/scroll.inc.asm): место, значения, части
+struc sb
+.x          resd 1
+.y          resd 1
+.w          resd 1
+.h          resd 1
+.vert       resd 1      ; 1 — вертикальная
+.pos        resd 1      ; значение
+.max        resd 1      ; наибольшее
+.page       resd 1      ; страница
+.a          resd 1      ; стрелка (вдоль)
+.t0         resd 1      ; начало дорожки
+.tl         resd 1      ; длина дорожки
+.th         resd 1      ; длина ползунка (0 — нет)
+.tp         resd 1      ; начало ползунка
+endstruc
+
 PF_H            equ WD_PTEXT_H  ; высота строки (11)
 BOX             equ 13          ; квадрат флажка
 TEXT_DX         equ 18          ; текст флажка и переключателя — правее на
@@ -108,6 +125,7 @@ ulib_table:
         dd      lib_list_add            ; UI_FN_LIST_ADD
         dd      lib_list_clear          ; UI_FN_LIST_CLEAR
         dd      lib_list_text           ; UI_FN_LIST_TEXT
+        dd      lib_set_range           ; UI_FN_SET_RANGE     (шаг 25)
 %if ($ - ulib_table) / 4 != UI_FN_COUNT
 %error "таблица функций не совпадает с UI_FN_COUNT"
 %endif
@@ -182,6 +200,10 @@ lib_create:
         mov     edx, [edi + uie.type]
         cmp     edx, UI_LIST
         je      .list                   ; список пуст — ничего не выбрано
+        cmp     edx, UI_COMBO
+        je      .list
+        cmp     edx, UI_SCROLL
+        je      .scroll
         cmp     edx, UI_RADIO
         jne     .norm
         movzx   ecx, ah                 ; переключатель: группа — биты 8..15
@@ -193,6 +215,11 @@ lib_create:
         jmp     .valued
 .list:
         mov     dword [edi + uie.value], UI_NONE
+        jmp     .valued
+.scroll:                                ; полоса: 0..100, страница 10 —
+        mov     dword [edi + uie.count], 100 ; пока не задали ui_set_range
+        mov     dword [edi + uie.caret], 10
+        call    scroll_clamp
 .valued:
         call    elem_id                 ; EAX = номер
         mov     edx, eax
@@ -309,6 +336,10 @@ lib_set:
         mov     eax, [edi + uie.type]
         cmp     eax, UI_LIST
         je      .list
+        cmp     eax, UI_COMBO
+        je      .list
+        cmp     eax, UI_SCROLL
+        je      .scroll
         cmp     eax, UI_EDIT
         je      .done                   ; у поля значение — текст: ui_set_text
         mov     eax, edx
@@ -332,6 +363,54 @@ lib_set:
 .list_ok:
         mov     [edi + uie.value], edx
         call    list_show
+        call    draw_elem
+        RET_EAX 0
+.scroll:
+        mov     eax, edx
+        call    scroll_clamp
+        call    draw_elem
+        RET_EAX 0
+.inval:
+        RET_EAX -E_INVAL
+
+; scroll_clamp: EDI -> полоса, EAX = значение -> в пределы [0, наибольшее]
+scroll_clamp:
+        test    eax, eax
+        jns     .min_ok
+        xor     eax, eax
+.min_ok:
+        cmp     eax, [edi + uie.count]
+        jle     .max_ok
+        mov     eax, [edi + uie.count]
+.max_ok:
+        mov     [edi + uie.value], eax
+        ret
+
+; ============================================================================
+;  ui_set_range — пределы полосы прокрутки (шаг 25)
+;  Вход: EAX = номер полосы, EDX = наибольшее значение (≥ 0; значения —
+;        0..EDX), ECX = страница (на сколько сдвигает щелчок по дорожке и
+;        какой длины ползунок; ≥ 1). Значение — в новые пределы.
+;  Выход: EAX = 0 / −E_INVAL (не полоса)
+; ============================================================================
+lib_set_range:
+        pushad
+        call    elem_ptr
+        jc      .inval
+        cmp     dword [edi + uie.type], UI_SCROLL
+        jne     .inval
+        test    edx, edx
+        jns     .max_ok
+        xor     edx, edx
+.max_ok:
+        cmp     ecx, 1
+        jge     .page_ok
+        mov     ecx, 1
+.page_ok:
+        mov     [edi + uie.count], edx
+        mov     [edi + uie.caret], ecx
+        mov     eax, [edi + uie.value]
+        call    scroll_clamp
         call    draw_elem
         RET_EAX 0
 .inval:
@@ -455,6 +534,8 @@ lib_set_default:
 
 %include "list.inc.asm"
 %include "edit.inc.asm"
+%include "scroll.inc.asm"
+%include "combo.inc.asm"
 
 ; ============================================================================
 ;  ui_event — событие окна: сначала библиотеке
@@ -477,6 +558,17 @@ lib_event:
         mov     ebp, esi                ; EBP -> событие
         mov     ebx, [ebp + wevent.win]
         mov     eax, [ebp + wevent.type]
+..@lib_event.popup:
+        mov     ecx, [ui_just_closed]   ; закрыли окно строк щелчком — помнить
+        mov     [ui_prev_closed], ecx   ; одно событие (сам щелчок)
+        mov     dword [ui_just_closed], 0
+        cmp     eax, WE_POPUP_END
+        je      ev_popup_end
+        cmp     dword [ui_pop], 0
+        je      .dispatch
+        cmp     ebx, [ui_pop]
+        je      popup_event             ; событие окна строк
+.dispatch:
 ..@lib_event.dispatch:
         cmp     eax, WE_MOUSE_DOWN
         je      ev_down
@@ -499,8 +591,32 @@ ev_pass:                                ; событие — программе
 ev_take:                                ; событие забрала библиотека
         RET_EAX 0
 
+; WE_POPUP_END (шаг 25): щёлкнули мимо окна строк — закрыть. Если щелчок
+; пришёлся на сам выпадающий список, ev_down его не откроет снова
+ev_popup_end:
+        mov     eax, [ebp + wevent.data]
+        cmp     eax, [ui_pop]
+        jne     ev_take                 ; (уже закрыто)
+        mov     eax, [ui_pop_elem]
+        mov     [ui_just_closed], eax
+        call    combo_close
+        jmp     ev_take
+
 ; WE_FOCUS / WE_BLUR: окно активно или нет — перерисовать элемент в фокусе
 ev_active:
+        cmp     eax, WE_BLUR            ; окно ушло из фокуса — окно строк
+        jne     .find                   ; закрыть
+        cmp     dword [ui_pop], 0
+        je      .find
+        push    eax
+        mov     eax, [ui_pop_elem]
+        call    elem_ptr
+        pop     eax
+        jc      .find
+        cmp     [edi + uie.win], ebx
+        jne     .find
+        call    combo_close
+.find:
         call    win_find
         jc      ev_pass
         xor     edx, edx
@@ -527,6 +643,7 @@ ev_down:
         movsx   edx, word [ebp + wevent.y]
         call    elem_at                 ; EDI -> элемент
         jc      ev_pass
+        mov     dword [ui_cap_part], 0
         push    eax
         call    elem_id
         mov     [ui_capture], eax       ; захват: движения и отпускание — нам
@@ -540,6 +657,10 @@ ev_down:
         je      .edit
         cmp     ecx, UI_LIST
         je      .list
+        cmp     ecx, UI_SCROLL
+        je      .scroll
+        cmp     ecx, UI_COMBO
+        je      .combo
         mov     dword [edi + uie.flags], UIE_PRESSED | UIE_HOT
         call    draw_elem
         jmp     ev_take
@@ -550,11 +671,53 @@ ev_down:
         call    list_click              ; CF = 1 — событие забрать
         jc      ev_take
         jmp     ev_pass
+.scroll:
+..@ev_down.scroll:
+        call    sb_load
+        call    sb_down                 ; EAX = 1 — значение сдвинулось
+        jmp     scroll_changed
+.combo:
+..@ev_down.combo:
+        call    combo_is_open           ; открыт — закрыть
+        jne     .closed
+        call    combo_close
+        jmp     ev_take
+.closed:
+        call    elem_id                 ; этим щелчком только что закрыли —
+        cmp     eax, [ui_prev_closed]   ; не открывать снова
+        je      ev_take
+        call    combo_open
+        jmp     ev_take
+
+; scroll_changed: EDI -> элемент, EAX = 1 — значение полосы изменилось:
+; перерисовать; у UI_SCROLL — событие WE_CHANGED (мышь)
+scroll_changed:
+        push    eax                     ; (draw_elem возвращает своё в EAX)
+        call    draw_elem
+        pop     eax
+        test    eax, eax
+        jz      ev_take
+        cmp     dword [edi + uie.type], UI_SCROLL
+        jne     ev_take
+        mov     eax, WE_CHANGED
+        mov     ecx, UI_BY_MOUSE
+        mov     edx, [edi + uie.value]
+        call    rewrite
+        jmp     ev_pass
 
 ; WE_MOUSE_MOVE: держим элемент — вдавлен, пока указатель над ним
 ev_move:
         call    capture_elem            ; EDI -> элемент этого окна
         jc      ev_pass
+        cmp     dword [ui_cap_part], 0
+        je      .element
+..@ev_move.scroll:
+        movsx   eax, word [ebp + wevent.x] ; держим часть полосы
+        movsx   edx, word [ebp + wevent.y]
+        call    sb_load
+        call    sb_move
+        jmp     scroll_changed
+.element:
         call    pressable
         jc      ev_take
         movsx   eax, word [ebp + wevent.x]
@@ -569,6 +732,12 @@ ev_up:
         test    byte [ebp + WEV_BUTTONS], 1
         jnz     ev_take                 ; отпустили не левую — держим дальше
         mov     dword [ui_capture], 0
+        cmp     dword [ui_cap_part], 0
+        je      .element
+        mov     dword [ui_cap_part], 0  ; часть полосы — отпустить
+        call    draw_elem
+        jmp     ev_take
+.element:
         call    pressable
         jc      ev_take                 ; поле, список: только отпустить
         movsx   eax, word [ebp + wevent.x]
@@ -593,16 +762,35 @@ ev_wheel:
         movsx   edx, word [ebp + wevent.y]
         call    elem_at
         jc      ev_pass
+        cmp     dword [edi + uie.type], UI_SCROLL
+        je      .scroll
         cmp     dword [edi + uie.type], UI_LIST
         jne     ev_pass
         movsx   eax, byte [ebp + WEV_WHEEL]
         call    list_scroll
         jmp     ev_take
+.scroll:                                ; колесо над полосой — сдвиг
+        call    sb_load
+        movsx   eax, byte [ebp + WEV_WHEEL]
+        add     eax, [ui_sb + sb.pos]
+        call    sb_set
+        jmp     scroll_changed
 
 ; WE_KEY
 ev_key:
         call    win_find                ; ESI -> uiw
         jc      ev_pass
+..@ev_key.popup:
+        cmp     dword [ui_pop], 0       ; окно строк открыто — клавиши ему
+        je      .keys
+        mov     eax, [ui_pop_elem]
+        call    elem_ptr
+        jc      .keys
+        mov     ecx, [ebp + wevent.data]
+        cmp     ch, KEY_TAB
+        jne     combo_key_open
+        call    combo_close             ; Tab — закрыть и дальше, как обычно
+.keys:
         mov     eax, [ebp + wevent.data]
 ..@ev_key.tab:
         cmp     ah, KEY_TAB
@@ -642,6 +830,8 @@ ev_key:
         je      edit_key
         cmp     eax, UI_LIST
         je      list_key
+        cmp     eax, UI_COMBO
+        je      combo_key
         cmp     eax, UI_RADIO
         jne     .space
 ..@ev_key.radio:
@@ -914,7 +1104,8 @@ inside:
         ret
 
 ; elem_at: EBX = окно, EAX, EDX — точка -> EDI -> доступный элемент (не
-; надпись) под ней (последний созданный — сверху); CF = 1 — нет
+; надпись) под ней (последний созданный — сверху); CF = 1 — нет. Полоса
+; прокрутки тоже: она щёлкается, хоть фокуса и не принимает
 elem_at:
         push    ecx
         mov     edi, ui_elems + (UI_MAX - 1) * uie_size
@@ -923,7 +1114,7 @@ elem_at:
         cmp     [edi + uie.win], ebx
         jne     .skip
         push    eax
-        call    focusable               ; (свободное место — тоже CF = 1)
+        call    clickable               ; (свободное место — тоже CF = 1)
         pop     eax
         jc      .skip
         call    inside
@@ -939,9 +1130,22 @@ elem_at:
         clc
         ret
 
-; focusable: EDI -> элемент -> CF = 0 — может принять фокус: доступный и
-; не надпись. Портит EAX
+; focusable: EDI -> элемент -> CF = 0 — может принять фокус: доступный, не
+; надпись и не полоса прокрутки. Портит EAX
 focusable:
+        call    clickable
+        jc      .no
+        cmp     dword [edi + uie.type], UI_SCROLL
+        je      .no
+        clc
+        ret
+.no:
+        stc
+        ret
+
+; clickable: EDI -> элемент -> CF = 0 — замечает мышь: доступный и не
+; надпись. Портит EAX
+clickable:
         mov     eax, [edi + uie.type]
         test    eax, eax
         jz      .no
@@ -1106,10 +1310,12 @@ free_elem:
         jne     .no_capture
         mov     dword [ui_capture], 0
 .no_capture:
-        cmp     dword [edi + uie.type], UI_LIST
-        jne     .no_items
-        call    list_free_items
-.no_items:
+        call    combo_is_open           ; окно строк этого — закрыть
+        jne     .no_popup
+        call    combo_close
+.no_popup:
+        call    list_free_items         ; строки (у списка и выпадающего)
+
         mov     ebx, [edi + uie.win]
         mov     dword [edi + uie.type], 0
         mov     dword [edi + uie.win], 0
@@ -1340,6 +1546,19 @@ ui_dres         resd 1                  ; результат последней 
 ui_ddis         resd 1                  ; рисуемый элемент недоступен
 ui_dframe       resd 1                  ; кнопке — чёрная рамка
 ui_dtext        resd 1                  ; строка списка / x курсора поля
+ui_sb           resb sb_size            ; полоса прокрутки (sb_load)
+ui_cap_part     resd 1                  ; держат часть полосы (SB_*), 0 — нет
+ui_cap_hot      resd 1                  ; ... и указатель над ней
+ui_cap_off      resd 1                  ; ползунок: где за него взялись
+ui_pop          resd 1                  ; id окна строк выпадающего (0 — нет)
+ui_pop_elem     resd 1                  ; чьё оно
+ui_pop_rows     resd 1                  ; строк в окне
+ui_pop_h        resd 1                  ; высота окна
+ui_pop_top      resd 1                  ; первая видимая строка
+ui_pop_hot      resd 1                  ; подсвеченная строка
+ui_pop_cap      resd 1                  ; держат полосу окна строк
+ui_just_closed  resd 1                  ; закрыли окно строк щелчком мимо
+ui_prev_closed  resd 1                  ; ... (для следующего события)
 ui_wd           resb wdraw_size
 ui_tmp          resb UI_TEXT_MAX        ; начало текста поля (ширина до курсора)
 ui_img          resb ROUND * ROUND      ; картинка переключателя
