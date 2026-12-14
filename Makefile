@@ -498,6 +498,7 @@ SCHEMA_AWK    := tools/schema/schema.awk
 SCHEMA_VIEWER := tools/schema/viewer.html
 SCHEMA_LABELS := $(BUILD)/labels.txt
 SCHEMA_DATA   := $(BUILD)/schema_data.js
+SCHEMA_USED   := tools/schema/used.sh
 ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm ulib/*.asm c/lib/*.asm)
 
 schema: $(SCHEMA_HTML)
@@ -519,8 +520,11 @@ all: $(SCHEMA_DATA)
 # через временный файл: при ошибке старый результат не выглядит свежим.
 # Метки ищутся с начала строки; ..@процедура.точка — якоря схемы (см.
 # doc/schema.md): метки нулевой длины, которые не мешают локальным меткам.
-$(SCHEMA_DATA): $(SCHEMA_SRC) $(SCHEMA_AWK) $(ALL_ASM) | $(BUILD)
-	grep -nH -E '^[.A-Za-z_][A-Za-z0-9_.@]*:' $(ALL_ASM) > $(SCHEMA_LABELS)
+# Смотрятся только файлы, которые входят в сборку (tools/schema/used.sh):
+# никуда не подключённый *.inc.asm — например, оставшийся от прошлого шага —
+# пропускается с предупреждением.
+$(SCHEMA_DATA): $(SCHEMA_SRC) $(SCHEMA_AWK) $(SCHEMA_USED) $(ALL_ASM) | $(BUILD)
+	grep -nH -E '^[.A-Za-z_][A-Za-z0-9_.@]*:' $$(sh $(SCHEMA_USED) $(ALL_ASM)) > $(SCHEMA_LABELS)
 	awk -f $(SCHEMA_AWK) $(SCHEMA_LABELS) $(SCHEMA_SRC) > $@.tmp
 	mv $@.tmp $@
 
