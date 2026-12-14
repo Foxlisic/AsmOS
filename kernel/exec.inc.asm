@@ -24,6 +24,8 @@
 ;    2. путь как есть (относительный — от каталога-основы);
 ;    3. то же с «.EXE», если в последнем компоненте нет точки;
 ;    4. имя без «/» — /BIN/имя и /BIN/имя.EXE.
+;  Каталог с подходящим именем пропускается (шаг 30): «run tcc» находит
+;  /BIN/TCC.EXE, хотя в корне есть каталог /TCC.
 ;  Так «run hello» — встроенная, «run sections» — /BIN/SECTIONS.EXE,
 ;  «run /hd0/bin/wrcode.exe» — файл по полному пути.
 ; ============================================================================
@@ -223,6 +225,31 @@ exec_find_file:
         stc                             ; ZF = 1 после CMP — сохраняется
         ret
 .try_ok:
+        ; Каталог — не программа: искать дальше (шаг 30: «tcc» — это и
+        ; каталог /TCC, и /BIN/TCC.EXE; раньше поиск на каталоге кончался)
+        push    edx
+        push    edi
+        push    eax
+        sub     esp, fs_stat_size
+        mov     edi, esp
+        call    fs_info
+        mov     dl, [esp + fs_stat.type]
+        lea     esp, [esp + fs_stat_size]
+        pop     eax
+        jc      .try_file               ; сведений нет — пусть решает чтение
+..@exec_find_file.dir:
+        cmp     dl, FS_TYPE_DIR
+        jne     .try_file
+        call    fs_close
+        pop     edi
+        pop     edx
+        xor     eax, eax                ; ZF = 1: «нет» — пробовать дальше
+        stc
+        ret
+.try_file:
+        pop     edi
+        pop     edx
+        clc
         ret
 
 ; .copy_name: имя (ESI) -> EDI с нулём; EDI -> на нуль

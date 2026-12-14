@@ -160,8 +160,8 @@ selftest_exec:
         ST_CHECK "spawn of a text file: E_NOEXEC"
         mov     esi, st_exec_dir
         call    st_spawn_code
-        cmp     eax, E_NOEXEC
-        ST_CHECK "spawn of a directory: E_NOEXEC"
+        cmp     eax, E_NOPROC           ; шаг 30: каталог пропускается при
+        ST_CHECK "spawn of a directory: E_NOPROC (directories are skipped)" ; поиске
         mov     esi, st_exec_hd1
         call    st_spawn_code
         cmp     eax, FS_E_NODEV

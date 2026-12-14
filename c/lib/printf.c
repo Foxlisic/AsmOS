@@ -133,7 +133,9 @@ static void fmt_float(out_t *o, long double v, char conv, int width, int prec, i
         v = -v;
     } else if (flags & FL_PLUS) prefix[0] = '+';
     else if (flags & FL_SPACE) prefix[0] = ' ';
-    if (v != v || v > 1.18973149535723176502e4932L) {   /* NaN, бесконечность */
+    if (v != v || v - v != v - v) {     /* NaN; бесконечность: inf - inf = NaN
+                                           (не сравнение с максимумом: у TCC
+                                           long double — это double) */
         const char *s = v != v ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf");
         emit(o, prefix, s, 3, 0, width, flags & ~FL_ZERO);
         return;

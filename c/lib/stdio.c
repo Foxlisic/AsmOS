@@ -126,7 +126,7 @@ static int parse_mode(const char *mode, int *omode)
     switch (mode[0]) {
     case 'r': *omode = O_READ; flags = F_READ; break;
     case 'w': *omode = O_WRITE; flags = F_WRITE; break;
-    case 'a': *omode = O_APPEND; flags = F_WRITE; break;
+    case 'a': *omode = O_APPEND_ASMOS; flags = F_WRITE; break;
     default: return 0;
     }
     if (strchr(mode, '+'))

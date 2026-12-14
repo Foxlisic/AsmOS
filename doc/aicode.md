@@ -519,7 +519,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 466 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 480 tests,
    must print `SELFTEST PASSED`).
 
 ### 6.1. A program in C (step 29)
@@ -545,9 +545,24 @@ For C there is a host toolchain and a small libc:
    **`asmos.h`** — every syscall as `sys_*()` (returns the raw kernel result, negative =
    −code), structs `asmos_fstat`, `asmos_dirent`, `asmos_datetime`.
 4. Floating point uses the x87 FPU (step 27): `double`/`long double` work; no `math.h` yet.
-5. Not yet: `math.h`, `scanf`, `rename`, windows/USER from C (use `sys_*` directly).
+5. Since step 30 libc also has `math.h` (x87), `fcntl.h`/`unistd.h` (`open`, `read`,
+   `lseek`...), `sys/stat.h`, `sys/time.h`, `inttypes.h`, `realpath`. Not yet: `scanf`,
+   `rename`, windows/USER from C (use `sys_*` directly).
    Example: `c/progs/chello.c`; full libc self-test: `c/progs/ctest.c`
    (`run ctest one "two three" \"q` must print `all ... checks passed`).
+
+### 6.2. Compiling inside AsmOS (step 30)
+
+`/BIN/TCC.EXE` is TinyCC (sources `c/tcc`, AsmOS patch `c/tcc/asmos.patch`). It reads
+headers from `/TCC/INCLUDE`, links `/TCC/LIB/libc.a` (+ `crt0.o`) and `libtcc1.a` (both
+built by the same TCC on the host, `build/tccroot` = copy of `/TCC`), writes a PE32 the
+loader accepts (base `0x40000000`, NATIVE, no relocs/imports). Predefined: `__ASMOS__`,
+`__TINYC__`, `__i386__` (not `_WIN32`). `long double` is `double` in TCC-built code.
+
+```
+run tcc -o /hello.exe /SRC/hello.c     # exit code 0; errors -> stderr, exit code 1
+run /hello.exe
+```
 
 ## 7. Autonomous testing (QEMU, no display)
 

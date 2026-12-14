@@ -35,7 +35,8 @@
 
 #define O_READ          0
 #define O_WRITE         1       /* нет файла — создать, есть — обнулить */
-#define O_APPEND        2       /* нет файла — создать, позиция — в конце */
+#define O_APPEND_ASMOS  2       /* нет файла — создать, позиция — в конце
+                                   (O_APPEND из fcntl.h — флаг POSIX, другой) */
 
 #define STDIN           0
 #define STDOUT          1

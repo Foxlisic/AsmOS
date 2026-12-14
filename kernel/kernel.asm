@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 29
+;  AsmOS — шаг 30
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -435,6 +435,7 @@ print_system_info:
   %include "kernel/fputest.inc.asm"
   %include "kernel/argtest.inc.asm"
   %include "kernel/ctest.inc.asm"
+  %include "kernel/tcctest.inc.asm"
   %include "kernel/vgatest.inc.asm"
   %include "kernel/mousetest.inc.asm"
   %include "kernel/wmtest.inc.asm"

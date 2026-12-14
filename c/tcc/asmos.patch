@@ -1,0 +1,93 @@
+=== tcc.c
+--- upstream/tcc.c
++++ tcc/tcc.c
+@@ -193,7 +193,9 @@
+ #elif defined TCC_TARGET_RISCV64
+         "riscv64"
+ #endif
+-#ifdef TCC_TARGET_PE
++#ifdef TCC_TARGET_ASMOS
++        " AsmOS"
++#elif defined TCC_TARGET_PE
+         " Windows"
+ #elif defined(TCC_TARGET_MACHO)
+         " Darwin"
+=== tccpe.c
+--- upstream/tccpe.c
++++ tcc/tccpe.c
+@@ -2092,6 +2092,13 @@
+     const char *start_symbol;
+     int pe_type;
+ 
++#ifdef TCC_TARGET_ASMOS
++    /* AsmOS: точка входа — _start из crt0.o (внутри libc.a), DLL и
++       WinMain нет; выбор ниже пропускается целиком */
++    pe_type = PE_EXE;
++    start_symbol = "__start";
++    if (0)
++#endif
+     if (TCC_OUTPUT_DLL == s1->output_type) {
+         pe_type = PE_DLL;
+         start_symbol = PE_STDSYM("__dllstart","@12");
+@@ -2152,11 +2159,17 @@
+ 
+     if (0 == s1->nostdlib) {
+         static const char * const libs[] = {
++#ifdef TCC_TARGET_ASMOS
++            "c", NULL                   /* AsmOS: своя libc.a, без DLL */
++#else
+             "msvcrt", "kernel32", "", "user32", "gdi32", NULL
++#endif
+         };
+         const char * const *pp, *p;
++#ifndef TCC_TARGET_ASMOS
+         if (TCC_LIBTCC1[0])
+             tcc_add_support(s1, TCC_LIBTCC1);
++#endif
+         s1->static_link = 0; /* no static crt for tcc */
+         for (pp = libs; 0 != (p = *pp); ++pp) {
+             if (*p)
+@@ -2164,6 +2177,11 @@
+             else if (PE_DLL != pe_type && PE_GUI != pe_type)
+                 break;
+         }
++#ifdef TCC_TARGET_ASMOS
++        /* после libc: её 64-битные сдвиги и преобразования — из libtcc1 */
++        if (TCC_LIBTCC1[0])
++            tcc_add_support(s1, TCC_LIBTCC1);
++#endif
+     }
+ 
+     /* need this for 'tccelf.c:relocate_sections()' */
+@@ -2243,6 +2261,16 @@
+ 
+     if (s1->has_text_addr)
+         pe->imagebase = s1->text_addr;
++#ifdef TCC_TARGET_ASMOS
++    /* AsmOS: загрузчик ядра (kernel/exec.inc.asm) принимает только такое */
++    if (!s1->has_text_addr)
++        pe->imagebase = 0x40000000;
++    pe->subsystem = 1;                  /* NATIVE */
++    if (!s1->section_align)
++        pe->section_align = 0x1000;
++    if (!s1->pe_file_align)
++        pe->file_align = 0x200;
++#endif
+ }
+ 
+ ST_FUNC int pe_output_file(TCCState *s1, const char *filename)
+=== tccpp.c
+--- upstream/tccpp.c
++++ tcc/tccpp.c
+@@ -3543,7 +3543,10 @@
+ /* init preprocessor */
+ 
+ static const char * const target_os_defs =
+-#ifdef TCC_TARGET_PE
++#ifdef TCC_TARGET_ASMOS
++    /* AsmOS: формат PE, но система — не Windows */
++    "__ASMOS__\0"
++#elif defined TCC_TARGET_PE
+     "_WIN32\0"
+ # if PTR_SIZE == 8
+     "_WIN64\0"

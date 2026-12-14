@@ -1,8 +1,10 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 29: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 30: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + программы на Си (c/progs/*.c, gcc + ld, libc из c/lib) — в /BIN
+#          + компилятор TCC (c/tcc) — /BIN/TCC.EXE, его заголовки и библиотеки
+#            — в /TCC, примеры исходников — в /SRC
 #          + библиотека USER (ulib/user.asm) — в ядре, в каждом процессе
 #          + файлы из files/ (в том числе MENU.TXT — меню рабочего стола)
 #
@@ -204,12 +206,12 @@ LIBC_OBJ  := $(patsubst c/lib/%.c,$(BUILD)/c/lib/%.o,$(LIBC_C)) \
 LIBC      := $(BUILD)/c/libc.a
 CRT0      := $(BUILD)/c/lib/crt0.o
 C_SRC     := $(wildcard c/progs/*.c)
-C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC))
+C_BIN     := $(patsubst c/progs/%.c,$(BUILD)/c/%.exe,$(C_SRC)) $(BUILD)/c/tcc.exe
 # Команды 486 и новее (и FPU P6): их не должно быть в программах
 NOT386    := '\b(bswap|cmpxchg|xadd|cpuid|invlpg|wbinvd|invd|rdtsc|rdmsr|wrmsr|cmov[a-z]*|fcmov[a-z]*|f[u]?comip?|sysenter|sysexit|movbe|popcnt|lzcnt)\b'
 
 # Объектные файлы — не промежуточные: make не должен их удалять
-.SECONDARY: $(CRT0) $(patsubst c/progs/%.c,$(BUILD)/c/progs/%.o,$(C_SRC))
+.SECONDARY: $(CRT0) $(patsubst c/progs/%.c,$(BUILD)/c/progs/%.o,$(C_SRC)) $(BUILD)/c/progs/tcc.o
 
 $(BUILD)/c/lib $(BUILD)/c/progs:
 	mkdir -p $@
@@ -226,6 +228,68 @@ $(LIBC): $(LIBC_OBJ)
 
 $(BUILD)/c/progs/%.o: c/progs/%.c $(C_INC) | $(BUILD)/c/progs
 	$(CC) $(CFLAGS_C) -c $< -o $@
+
+# TCC (шаг 30): один исходник (ONE_SOURCE), настройка — c/tcc/config.h.
+# Предупреждения чужого кода не показываем (-w)
+TCC_SRC   := $(wildcard c/tcc/*.c c/tcc/*.h c/tcc/*.def)
+$(BUILD)/c/progs/tcc.o: $(TCC_SRC) $(C_INC) | $(BUILD)/c/progs
+	$(CC) $(CFLAGS_C) -w -Ic/tcc -c c/tcc/tcc.c -o $@
+
+# --- /TCC на диске (шаг 30) --------------------------------------------------
+# TCC внутри AsmOS ищет заголовки в /TCC/INCLUDE, библиотеки — в /TCC/LIB.
+# Библиотеки для него собирает тот же TCC, только для хоста (tcc-host):
+# у TCC свои соглашения (long double = double, малые структуры — в
+# регистрах), и libc для его программ должна быть собрана им самим.
+#   libc.a    — c/lib/*.c (кроме divdi3.c: деление даёт libtcc1) и
+#               crt0.o, setjmp.o (NASM, ELF);
+#   libtcc1.a — помощники TCC: 64-битная арифметика, преобразования
+#               чисел, __chkstk (кадр больше 4 КиБ), alloca.
+# Всё это сначала складывается в $(TCCROOT) — точная копия /TCC.
+TCC_HOST  := $(BUILD)/tcc-host/tcc
+TCCROOT   := $(BUILD)/tccroot
+TCC_HINC  := tccdefs.h float.h stdalign.h stdnoreturn.h varargs.h
+TCC_LIBC_SRC := $(filter-out c/lib/divdi3.c,$(LIBC_C))
+TCC_LIBC_OBJ := $(patsubst c/lib/%.c,$(BUILD)/tccobj/%.o,$(TCC_LIBC_SRC)) \
+                $(BUILD)/tccobj/crt0.o $(BUILD)/tccobj/setjmp.o
+TCC_RT_OBJ   := $(BUILD)/tccobj/libtcc1.o $(BUILD)/tccobj/chkstk.o $(BUILD)/tccobj/alloca.o
+TCCROOT_STAMP := $(BUILD)/tccroot.stamp
+SAMPLES   := $(wildcard c/samples/*.c)
+
+$(BUILD)/tcc-host $(BUILD)/tccobj:
+	mkdir -p $@
+
+$(TCC_HOST): $(TCC_SRC) | $(BUILD)/tcc-host
+	gcc -O1 -w -Ic/tcc -o $@ c/tcc/tcc.c -lm
+
+$(BUILD)/tccobj/%.o: c/lib/%.c $(C_INC) $(TCC_HOST) $(TCCROOT)/include/.stamp | $(BUILD)/tccobj
+	$(TCC_HOST) -B$(TCCROOT) -c $< -o $@
+
+$(BUILD)/tccobj/%.o: c/lib/%.asm | $(BUILD)/tccobj
+	$(NASM) -f elf32 -w+all $< -o $@
+
+$(BUILD)/tccobj/%.o: c/tcc/lib/%.c $(TCC_HOST) $(TCCROOT)/include/.stamp | $(BUILD)/tccobj
+	$(TCC_HOST) -B$(TCCROOT) -c $< -o $@
+
+$(BUILD)/tccobj/%.o: c/tcc/lib/%.S $(TCC_HOST) $(TCCROOT)/include/.stamp | $(BUILD)/tccobj
+	$(TCC_HOST) -B$(TCCROOT) -c $< -o $@
+
+$(TCCROOT)/include/.stamp: $(C_INC) $(wildcard c/include/sys/*.h) $(addprefix c/tcc/include/,$(TCC_HINC))
+	mkdir -p $(TCCROOT)/include/sys $(TCCROOT)/lib
+	cp c/include/*.h $(TCCROOT)/include/
+	cp c/include/sys/*.h $(TCCROOT)/include/sys/
+	cp $(addprefix c/tcc/include/,$(TCC_HINC)) $(TCCROOT)/include/
+	touch $@
+
+$(TCCROOT)/lib/libc.a: $(TCC_LIBC_OBJ)
+	rm -f $@
+	$(TCC_HOST) -ar rcs $@ $^
+
+$(TCCROOT)/lib/libtcc1.a: $(TCC_RT_OBJ)
+	rm -f $@
+	$(TCC_HOST) -ar rcs $@ $^
+
+$(TCCROOT_STAMP): $(TCCROOT)/include/.stamp $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a
+	touch $@
 
 # Два прохода ld: сначала в формате ELF (-r) — crt0, программа и нужные
 # модули libc.a в один объект (архив ELF ld понимает только в режиме ELF),
@@ -278,13 +342,18 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 #   -o  перезаписывать существующий файл без вопросов
 #   mmd -D s  каталог уже есть — пропустить (без -D mmd спрашивает, что
 #             делать, и ждёт ответа с клавиатуры: make «зависает»)
-$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(C_BIN) | $(DISK_IMG)
+$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) | $(DISK_IMG)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
 	mmd -D s -i $(FATVOL) ::BIN 2>/dev/null || true
 	for f in $(USER_BIN) $(C_BIN); do \
 	    mcopy -o -i $(FATVOL) $$f ::BIN/$$(basename $$f | tr a-z A-Z); \
 	done
+	mmd -D s -i $(FATVOL) ::TCC ::TCC/INCLUDE ::TCC/INCLUDE/SYS ::TCC/LIB ::SRC 2>/dev/null || true
+	mcopy -o -i $(FATVOL) $(TCCROOT)/include/*.h ::TCC/INCLUDE/
+	mcopy -o -i $(FATVOL) $(TCCROOT)/include/sys/*.h ::TCC/INCLUDE/SYS/
+	mcopy -o -i $(FATVOL) $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a ::TCC/LIB/
+	mcopy -o -i $(FATVOL) $(SAMPLES) c/progs/*.c ::SRC/
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"
 
@@ -367,7 +436,7 @@ check: $(FILES)
 # После проверки обычное ядро собирается и копируется на диск заново,
 # чтобы в disk/asmos.img не осталось тестовое.
 TEST_LOG     := $(BUILD)/selftest.log
-TEST_TIMEOUT := 60
+TEST_TIMEOUT := 120
 
 test: $(DISK_IMG)
 	rm -f $(KRN_BIN) $(FILES) $(TEST_LOG)

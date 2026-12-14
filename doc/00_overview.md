@@ -171,6 +171,7 @@ sudo dd if=disk/asmos.img of=/dev/sdX bs=512 conv=fsync
 | 27 | **Сопроцессор** | FPU 387 для программ: своё состояние у каждого процесса, ленивое переключение (`CR0.TS`, `#NM`, `FNSAVE`/`FRSTOR`), ошибки FPU по IRQ 13 — код 0x90; первый шаг к Бейсику и компилятору Си |
 | 28 | **Аргументы, размер файла, 64 МиБ** | Строка аргументов программам (`SYS_SPAWN`, `run имя аргументы`), на слова её делит программа (`arg_next`, позже crt0); `SYS_FSTAT` — размер, позиция, тип дескриптора; QEMU с 64 МиБ памяти (как у DE0-CV) |
 | 29 | **Программы на Си** | gcc для 386 и `ld -m i386pe` дают тот же PE32; своя libc (`c/lib`): crt0 на NASM, `stdio` с файлами, `printf` с плавающей точкой, `malloc`, `strtod`, `setjmp`, `qsort`, `time`, `system`; самопроверка `ctest` внутри AsmOS |
+| 30 | **TCC внутри AsmOS** | Компилятор Си работает в самой системе: `run tcc -o /hello.exe /SRC/hello.c`; TCC (mob, i386) с правкой «PE для AsmOS», его libc и libtcc1 — в `/TCC`; поиск программ пропускает каталоги; `math.h`, `fcntl.h`, `unistd.h`, `sys/stat.h` в libc |
 
 ## Список документов
 
@@ -210,3 +211,4 @@ sudo dd if=disk/asmos.img of=/dev/sdX bs=512 conv=fsync
 - [27 — сопроцессор (FPU) для программ](27_fpu.md)
 - [28 — аргументы программ, SYS_FSTAT, 64 МиБ памяти](28_args.md)
 - [29 — программы на Си: gcc, libc, crt0](29_c.md)
+- [30 — компилятор TCC внутри AsmOS](30_tcc.md)

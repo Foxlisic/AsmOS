@@ -36,5 +36,6 @@ void *bsearch(const void *key, const void *base, size_t n, size_t size,
 int rand(void);
 void srand(unsigned seed);
 char *getenv(const char *name);
+char *realpath(const char *path, char *resolved);
 int system(const char *cmd);
 #endif

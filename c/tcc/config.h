@@ -1,0 +1,17 @@
+/* AsmOS — config.h для TCC (шаг 30). Вместо того, что пишет configure.
+ * Цель: i386, формат PE в варианте AsmOS (TCC_TARGET_ASMOS). Один и тот же
+ * исходник собирается дважды: для хоста (tcc-host, им готовятся libc и
+ * libtcc1 на диск) и для самой AsmOS (TCC.EXE). */
+#define TCC_VERSION "0.9.28rc"
+#define ONE_SOURCE 1
+#define TCC_TARGET_I386 1
+#define TCC_TARGET_PE 1
+#define TCC_TARGET_ASMOS 1
+#define CONFIG_TCC_PREDEFS 0        /* tccdefs.h читается с диска */
+#define CONFIG_TCC_BACKTRACE 0
+#define CONFIG_TCC_BCHECK 0
+#define CONFIG_TCC_SEMLOCK 0
+#define CONFIG_TCC_STATIC 1         /* без dlopen */
+#ifndef CONFIG_TCCDIR
+# define CONFIG_TCCDIR "/TCC"       /* {B}: /TCC/INCLUDE, /TCC/LIB */
+#endif

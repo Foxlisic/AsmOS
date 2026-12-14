@@ -1,8 +1,10 @@
 /* AsmOS libc — strtod, strtof, strtold, atof (шаг 29).
- * Цифры копятся в long double (64 бита мантиссы — 19 цифр точно), затем
- * умножение на 10^показатель (возведение в степень по битам). Не
- * «правильное округление» в каждом случае, но расхождение — в последнем
- * бите double, и то редко. Понимает inf, infinity, nan. */
+ * До 19 значащих цифр копятся целым (unsigned long long — точно), затем
+ * перевод в long double и умножение (или деление) на 10^показатель
+ * (степень — по битам). У gcc long double — 80 бит, у TCC — double:
+ * так результат хорош в обоих случаях. Не «правильное округление» в
+ * каждом случае, но расхождение — в последнем бите double, и то редко.
+ * Понимает inf, infinity, nan. */
 #include <stdlib.h>
 #include <ctype.h>
 #include <errno.h>
@@ -31,7 +33,8 @@ static int match_ci(const char *s, const char *w)
 long double strtold(const char *s, char **end)
 {
     const char *p = s;
-    long double v = 0;
+    long double v;
+    unsigned long long m = 0;           /* до 19 значащих цифр — точно */
     int neg = 0, digits = 0, exp10 = 0, sig = 0;
     while (isspace((unsigned char)*p))
         p++;
@@ -49,8 +52,8 @@ long double strtold(const char *s, char **end)
     }
     for (; isdigit((unsigned char)*p); p++, digits++) {
         if (sig < 19) {
-            v = v * 10 + (*p - '0');
-            if (v != 0) sig++;
+            m = m * 10 + (*p - '0');
+            if (m) sig++;
         } else
             exp10++;                    /* лишние цифры — только порядок */
     }
@@ -58,8 +61,8 @@ long double strtold(const char *s, char **end)
         p++;
         for (; isdigit((unsigned char)*p); p++, digits++) {
             if (sig < 19) {
-                v = v * 10 + (*p - '0');
-                if (v != 0) sig++;
+                m = m * 10 + (*p - '0');
+                if (m) sig++;
                 exp10--;
             }
         }
@@ -84,14 +87,19 @@ long double strtold(const char *s, char **end)
     }
     if (end)
         *end = (char *)p;
-    if (v != 0 && exp10) {
-        if (exp10 < -4950) v = 0;
-        else if (exp10 > 4950) v = 1.0L / 0.0L;
-        else if (exp10 < -4900) {       /* не уйти в ноль на промежуточном шаге */
-            v *= pow10l_int(-4900);
-            v *= pow10l_int(exp10 + 4900);
-        } else
-            v *= pow10l_int(exp10);
+    /* Цифры — целым числом (одно округление при переводе), потом порядок:
+     * отрицательный — делением на точную степень 10, а не умножением на
+     * неточную 10^-k (так 0.1 получается ровно как у компилятора) */
+    v = (long double)m;
+    if (m != 0 && exp10) {
+        if (exp10 > 4950) v = 1.0L / 0.0L;
+        else if (exp10 < -4950) v = 0;
+        else if (exp10 > 0) v *= pow10l_int(exp10);
+        else if (exp10 >= -4900) v /= pow10l_int(-exp10);
+        else {                          /* не уйти в ноль на промежуточном шаге */
+            v /= pow10l_int(4900);
+            v /= pow10l_int(-exp10 - 4900);
+        }
     }
     return neg ? -v : v;
 }

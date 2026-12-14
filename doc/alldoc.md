@@ -190,6 +190,7 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 | `controls` | пример библиотеки USER: все элементы — меню, контекстное меню, диалог файла, поле, список, выпадающий список, полоса прокрутки, кнопки, флажок, переключатели (шаги 23–26) |
 | `uitest` | проверка библиотеки USER для самопроверки ядра |
 | `chello` | первая программа на Си (шаг 29, `c/progs/chello.c`): pid, `argv`, `printf` с плавающей точкой; код — число аргументов |
+| `tcc` | компилятор Си (шаг 30, `c/tcc`): `run tcc -o /hello.exe /SRC/hello.c` |
 | `ctest` | самопроверка libc изнутри AsmOS (76 проверок): строки, `printf`, числа из строк, 64-битное деление, `malloc`, `qsort`, `setjmp`, файлы, время, `system`; ждёт аргументы `one "two three" \"q`; код — номер неудавшейся проверки |
 
 **Программы на Си (шаг 29).** `c/progs/<имя>.c` → `/BIN/<ИМЯ>.EXE`: gcc для 386 без своей
@@ -200,6 +201,18 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 `stdio` с буферами и файлами, `printf` с `%f %e %g`, `malloc` поверх `SYS_SBRK`,
 `strtol`, `strtod`, `qsort`, `setjmp`, `time`, `system`; все системные вызовы — в `asmos.h`
 как `sys_*()`. Подробно — [29_c.md](29_c.md).
+
+**Компилятор внутри AsmOS (шаг 30).** `/BIN/TCC.EXE` — Tiny C Compiler, собранный для
+AsmOS. Заголовки — `/TCC/INCLUDE`, библиотеки — `/TCC/LIB` (`libc.a` с `crt0.o`,
+`libtcc1.a`), примеры исходников — `/SRC` (`hello.c`, `bad.c`, `chello.c`, `ctest.c`):
+
+```
+> run tcc -o /hello.exe /SRC/hello.c
+> run /hello.exe AsmOS
+Hello, AsmOS! (built by TCC inside AsmOS)
+```
+
+Выходной файл — тот же PE32 для AsmOS. Подробно — [30_tcc.md](30_tcc.md).
 
 ### 3.3. Коды завершения
 
@@ -479,7 +492,7 @@ h; w или h ≤ 0 — снять. Это состояние окна, а не 
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном (486, 64 МиБ памяти — с шага 28, как у платы DE0-CV)
-make test       # самопроверка ядра в QEMU без окна (466 тестов)
+make test       # самопроверка ядра в QEMU без окна (480 тестов)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)

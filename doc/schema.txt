@@ -1391,6 +1391,7 @@ check @opened    "Открылся?" else=@other_error "Ошибка, но не 
 step  @add_exe   "2. Путь + «.EXE», если в последнем компоненте нет точки"
 step  .no_ext    "3. Имя без «/»: /BIN/имя, /BIN/имя.EXE"
 check @last_try  "Хоть один открылся?" fail=.noproc "E_NOPROC"
+check @dir       "(.try: открылся — не каталог?)" else=.try_file "Каталог — fs_close, «нет», пробовать дальше (шаг 30)"
 ret   "EAX = FILE_ID"
 end
 
@@ -2400,6 +2401,7 @@ proc user_c c/lib/crt0.asm _start "Программы на Си — crt0 и libc
 step  _start     "EBP = 0; ESP кратен 16; PUSH ECX (аргументы), PUSH EBX (имя)"
 step  _start     "__libc_start (c/lib/start.c): строка → argv по правилам arg_next (malloc), main(argc, argv, environ)"
 step  _start     "exit: функции atexit, fflush всех FILE, SYS_EXIT"
+| Шаг 30: те же crt0 и libc, собранные TCC, лежат в /TCC/LIB — их берёт TCC внутри AsmOS (/BIN/TCC.EXE) для своих программ.
 halt  .hang      "(не возвращается)"
 end
 
