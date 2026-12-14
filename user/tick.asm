@@ -25,5 +25,6 @@ start:
         SYSCALL SYS_SLEEP
         cmp     esi, TICKS
         jb      .loop
+..@user_tick.exit:
         EXIT    0
         PE_END

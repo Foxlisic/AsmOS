@@ -63,6 +63,7 @@ start:
         mov     es, ax
         cld                             ; movs/lods идут вперёд
 
+..@mbr.relocate:
         ; Копируем 512 байт с 0000:7C00 на 0000:0600
         mov     si, MBR_LOAD_ADDR
         mov     di, MBR_RELOC_ADDR
@@ -92,6 +93,7 @@ relocated:
         mov     al, [si + PE_STATUS]
         test    al, al
         jz      .next                   ; 0x00 — неактивный, смотрим дальше
+..@mbr.flags_ok:
         cmp     al, PART_ACTIVE
         jne     error_bad_table         ; мусор во флаге
         test    bp, bp
@@ -101,6 +103,7 @@ relocated:
         add     si, PART_ENTRY_SIZE
         loop    .scan
 
+..@mbr.active_found:
         test    bp, bp
         jz      error_no_active
 
@@ -115,8 +118,10 @@ relocated:
         mov     eax, [bp + PE_LBA_START] ; BP адресует через SS, но SS = DS = 0
         mov     bx, VBR_LOAD_ADDR
         call    read_sector
+..@mbr.read_ok:
         jc      error_read
 
+..@mbr.signature:
         cmp     word [VBR_LOAD_ADDR + 510], BOOT_SIGNATURE
         jne     error_no_os             ; раздел не содержит загрузчика
 
@@ -143,6 +148,7 @@ detect_disk_access:
         jne     .no_edd
         test    cl, 1                   ; бит 0: поддерживаются AH=42h..44h
         jz      .no_edd
+..@mbr_detect.edd:
         mov     byte [use_edd], 1
         ret
 .no_edd:
@@ -159,6 +165,7 @@ detect_disk_access:
         xor     ax, ax
         mov     es, ax                  ; ES мог быть испорчен — восстановим
 
+..@mbr_detect.geometry:
         mov     al, cl
         and     al, 0x3F                ; AX = секторов на дорожку
         mov     [sectors_per_track], ax
@@ -184,11 +191,13 @@ read_sector:
         cmp     byte [use_edd], 0
         je      .chs
 
+..@mbr_read.edd_read:
         ; --- LBA: INT 13h AH=42h, DS:SI -> пакет DAP ---
         mov     si, dap
         mov     ah, 0x42
         mov     dl, [boot_drive]
         int     0x13
+..@mbr_read.lba_ok:
         jnc     .done
         jmp     .failed
 
@@ -206,8 +215,10 @@ read_sector:
         xor     edx, edx
         movzx   ebx, word [heads]
         div     ebx                     ; EAX = цилиндр, EDX = головка
+..@mbr_read.cyl_check:
         cmp     eax, 1023               ; CHS адресует только 1024 цилиндра
         ja      .error                  ; повторять бессмысленно
+..@mbr_read.chs_read:
         mov     dh, dl                  ; DH = головка
         mov     ch, al                  ; CH = биты 7..0 цилиндра
         shl     ah, 6                   ; биты 9..8 цилиндра -> CL[7:6]
@@ -216,14 +227,17 @@ read_sector:
         mov     bx, [dap_offset]
         mov     ax, 0x0201              ; AH=02h чтение, AL=1 сектор
         int     0x13
+..@mbr_read.chs_ok:
         jnc     .done
 
 .failed:
+..@mbr_read.retries:
         dec     byte [retries_left]
         jz      .error
         xor     ah, ah                  ; AH=00h — сброс контроллера диска
         mov     dl, [boot_drive]
         int     0x13
+..@mbr_read.again:
         jmp     .attempt
 
 .done:

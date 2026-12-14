@@ -1,7 +1,8 @@
 ; ============================================================================
 ;  AsmOS — user/wpaint.asm
 ;  Рисовалка в окне: палитра сверху (щелчок — цвет), левая кнопка рисует,
-;  клавиша C — очистить, × — закрыть. Изменение размера очищает холст.
+;  колесо — следующий или прошлый цвет (шаг 20), клавиша C — очистить,
+;  × — закрыть. Изменение размера очищает холст.
 ;  Только на диске (/BIN/WPAINT.EXE).
 ; ============================================================================
 %include "lib.inc.asm"
@@ -44,6 +45,18 @@ start:
         je      .resize
         cmp     ecx, WE_CLOSE
         je      .close
+        cmp     ecx, WE_WHEEL
+        je      .wheel
+        cmp     ecx, WE_LOST
+        je      .up                     ; события терялись — возможно, и
+        jmp     .loop                   ; WE_MOUSE_UP: перестать рисовать
+..@user_wpaint.wheel:
+.wheel:                                 ; колесо — следующий/прошлый цвет
+        movsx   eax, byte [wev + WEV_WHEEL]
+        add     eax, [color]
+        and     eax, 15
+        mov     [color], eax
+        call    palette
         jmp     .loop
 .down:
         cmp     edx, PALETTE_H

@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 19
+;  AsmOS — шаг 20
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -80,14 +80,17 @@ kernel_entry:
                                         ; и kpanic
 
         ; Нас запустил наш загрузчик?
+..@kernel.loader_magic:
         cmp     dword [boot_magic], BOOT_INFO_MAGIC
         je      .magic_ok
+..@kernel.bad_magic:
         KPANIC  `Kernel was not started by the AsmOS loader (EAX=%08X)`, \
                 dword [boot_magic]
 .magic_ok:
         mov     ebx, [boot_info_ptr]
         cmp     dword [ebx + boot_info.magic], BOOT_INFO_MAGIC
         je      .boot_info_ok
+..@kernel.bad_boot_info:
         KPANIC  `Invalid boot_info structure at %p`, ebx
 .boot_info_ok:
 
@@ -125,6 +128,7 @@ kernel_entry:
         call    sched_init
         call    syscall_init
 
+..@kernel.irq_on:
         call    nmi_enable
         sti                             ; с этого момента прерывания идут
 
@@ -138,11 +142,13 @@ kernel_entry:
         ; --- Файловая система: загрузочный раздел FAT16 ---
         call    fs_init
 
+..@kernel.selftest:
 %ifdef SELFTEST
         call    selftest
         call    selftest_exit           ; в QEMU с isa-debug-exit сюда
 %endif                                  ; уже не вернёмся
 
+..@kernel.sysinfo:
         call    print_system_info
 
 %ifdef PANIC_TEST

@@ -194,10 +194,12 @@ const IDS = Object.keys(PROCS);
 // «золотого угла» (137,5°): соседние по номеру файлы получают далёкие
 // цвета, и повторов не бывает при любом числе файлов.
 const FILES = [];
-for (const id of IDS) {
-  const f = PROCS[id].file;
-  if (f && !FILES.includes(f)) FILES.push(f);
-}
+const addFile = f => { if (f && !FILES.includes(f)) FILES.push(f); };
+for (const id of IDS) addFile(PROCS[id].file);
+// Файлы отдельных узлов (якорь в другом файле) — после файлов процедур,
+// чтобы цвета файлов процедур не сдвинулись
+for (const id of IDS)
+  for (const n of PROCS[id].nodes) { addFile(n.file); if (n.fail) addFile(n.fail.file); }
 const fileColor = f => {
   const i = FILES.indexOf(f);
   return i < 0 ? "transparent" : `hsl(${(i * 137.508 + 10) % 360}, 62%, 50%)`;
@@ -283,7 +285,10 @@ function renderFileLegend(id) {
   const used = [];
   const add = f => { if (f && !used.includes(f)) used.push(f); };
   add(p.file);
-  for (const n of p.nodes) add(n.target ? PROCS[n.target] && PROCS[n.target].file : p.file);
+  for (const n of p.nodes) {
+    add(n.target ? PROCS[n.target] && PROCS[n.target].file : n.file || p.file);
+    if (n.fail && n.fail.file) add(n.fail.file);
+  }
   document.getElementById("files").innerHTML = used.map(f =>
     `<span><i style="background:${fileColor(f)}"></i>${f}</span>`).join("");
 }
@@ -346,7 +351,7 @@ function render() {
   proc.nodes.forEach(n => {
     const target = n.target ? PROCS[n.target] : null;
     let meta = "";
-    if (n.label) meta = where(proc.file, n.label, n.line);
+    if (n.label) meta = where(n.file || proc.file, n.label, n.line);
     if (target) meta = where(target.file, target.label, target.line) || `<span>${esc(n.target)}</span>`;
     const open = target ? '<span class="open">▸</span>'
                : n.desc ? '<span class="open info" title="Есть подробности">ⓘ</span>' : "";
@@ -357,8 +362,8 @@ function render() {
       const f = n.fail;
       item.fail = makeNode(f.kind === "alt" ? "alt" : "fail",
         `<div class="text">${esc(f.text)}</div>` +
-        (f.label ? `<div class="meta">${where(proc.file, f.label, f.line)}</div>` : ""), W_FAIL);
-      item.fail.onclick = ev => { ev.stopPropagation(); select(item.fail, { kind: f.kind === "alt" ? "alt" : "fail", text: f.text, label: f.label, line: f.line }); };
+        (f.label ? `<div class="meta">${where(f.file || proc.file, f.label, f.line)}</div>` : ""), W_FAIL);
+      item.fail.onclick = ev => { ev.stopPropagation(); select(item.fail, { kind: f.kind === "alt" ? "alt" : "fail", text: f.text, label: f.label, line: f.line, file: f.file }); };
       canvas.appendChild(item.fail);
     }
     el.onclick = () => {
@@ -477,10 +482,10 @@ function select(el, n) {
   el.classList.add("selected");
   const p = PROCS[path[path.length - 1]];
   let html = `<span class="kind">${KIND_NAMES[n.kind] || n.kind}</span><h2>${esc(n.text)}</h2>`;
-  if (n.label) html += `<div class="where">${where(p.file, n.label, n.line)}</div>`;
+  if (n.label) html += `<div class="where">${where(n.file || p.file, n.label, n.line)}</div>`;
   if (n.kind === "check" && n.fail) {
     html += `<h3>${n.fail.kind === "alt" ? "Если нет" : "Если нет — ошибка"}</h3><div>${esc(n.fail.text)}</div>`;
-    if (n.fail.label) html += `<div class="where">${where(p.file, n.fail.label, n.fail.line)}</div>`;
+    if (n.fail.label) html += `<div class="where">${where(n.fail.file || p.file, n.fail.label, n.fail.line)}</div>`;
   }
   if (n.desc) html += `<div class="desc">${esc(n.desc)}</div>`;
   html += `<div><button class="btn" id="back">К описанию процедуры</button></div>`;

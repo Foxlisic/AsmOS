@@ -123,6 +123,7 @@ mouse_init:
         mov     [mouse_kbc_config], al
         call    kbc_write_config
         jc      .fail_cli
+..@mouse_init.aux_test:
         mov     al, KBC_CMD_AUX_TEST
         call    kbc_command
         jc      .fail_cli
@@ -142,6 +143,7 @@ mouse_init:
         call    mouse_read              ; ID
         jc      .fail
         ; --- 4. Колесо ---
+..@mouse_init.wheel:
         mov     al, 200
         call    mouse_set_rate
         mov     al, 100
@@ -170,6 +172,7 @@ mouse_init:
         call    mouse_command
         jc      .fail
         ; --- 6. Прерывание ---
+..@mouse_init.irq:
         mov     eax, IRQ_MOUSE
         mov     edx, mouse_irq
         call    irq_set_handler
@@ -220,8 +223,10 @@ mouse_command:
         jc      .fail
         call    mouse_read
         jc      .fail
+..@mouse_command.ack:
         cmp     al, MOUSE_ACK
         je      .ok
+..@mouse_command.resend:
         cmp     al, MOUSE_RESEND
         jne     .fail
         loop    .try
@@ -250,6 +255,7 @@ mouse_read:
         and     al, KBC_ST_OBF | KBC_ST_AUX
         cmp     al, KBC_ST_OBF | KBC_ST_AUX
         je      .read
+..@mouse_read.timeout_check:
         mov     eax, [timer_ticks]
         cmp     eax, edx
         jae     .timeout
@@ -352,6 +358,7 @@ mouse_irq:
         jz      .spurious
         test    al, KBC_ST_AUX
         jz      .spurious               ; байт клавиатуры — для IRQ 1
+..@mouse_irq.read:
         in      al, KBC_DATA_PORT
         jmp     mouse_byte
 .spurious:
@@ -372,11 +379,13 @@ mouse_byte:
         jnz     .store
         test    al, MP_ALWAYS1
         jnz     .store
+..@mouse_byte.resync:
         inc     dword [mouse_resyncs]
         jmp     .done
 .store:
         mov     [mouse_packet + ecx], al
         inc     ecx
+..@mouse_byte.complete:
         cmp     cl, [mouse_packet_size]
         jb      .more
         mov     byte [mouse_cycle], 0
@@ -397,6 +406,7 @@ mouse_packet_done:
         movzx   ebx, byte [mouse_packet]
         test    bl, MP_X_OVERFLOW | MP_Y_OVERFLOW
         jz      .no_overflow
+..@mouse_packet_done.overflow:
         inc     dword [mouse_overflows] ; сдвиг не поместился в 9 бит — не
         ret                             ; верим ему вовсе
 .no_overflow:
@@ -413,6 +423,7 @@ mouse_packet_done:
 .dy:
         neg     edx                     ; у мыши вверх — плюс, на экране — вниз
         ; колесо: 4 бита со знаком (у 4-байтного пакета)
+..@mouse_packet_done.wheel:
         xor     ecx, ecx
         cmp     byte [mouse_packet_size], 4
         jne     .move
@@ -474,6 +485,7 @@ mouse_queue_event:
         jne     .new
         cmp     byte [edi + mouse_event.wheel], 0
         jne     .new
+..@mouse_queue_event.merge:
         mov     eax, [mouse_last_dx]    ; склеить: сдвиги сложить,
         add     [edi + mouse_event.dx], ax ; координата — новая
         mov     eax, [mouse_last_dy]
@@ -484,6 +496,7 @@ mouse_queue_event:
         and     eax, MOUSE_QUEUE_SIZE - 1
         cmp     eax, [mouse_q_tail]
         jne     .room
+..@mouse_queue_event.lost:
         inc     dword [mouse_q_lost]    ; полна — событие теряется
         ret
 .room:
@@ -651,6 +664,7 @@ cursor_show:
         cmp     bl, 4
         jb      .plane
         ; --- Нарисовать: чёрные точки, потом белые ---
+..@cursor_show.draw:
         mov     bl, 0
         mov     ebp, 0                  ; смещение маски в строке (0 — чёрные)
         call    .draw
@@ -723,6 +737,7 @@ cursor_hide:
         pushad
         cmp     byte [cursor_visible], 0
         je      .done
+..@cursor_hide.gfx_end:
         call    gfx_end                 ; Set/Reset выкл., маска FFh
         mov     esi, cursor_saved
         mov     bl, 1                   ; маска плоскости

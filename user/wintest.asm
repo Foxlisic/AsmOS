@@ -2,7 +2,7 @@
 ;  AsmOS — user/wintest.asm
 ;  Проверка оконных вызовов изнутри программы (для самопроверки ядра):
 ;  ошибки — ожидаемые коды, окно — создаётся и закрашивается красным (4),
-;  затем программа ждёт WE_CLOSE (до 5 с). Код возврата: 0 — всё верно,
+;  первым событием приходит WE_FOCUS, затем программа ждёт WE_CLOSE (до 5 с). Код возврата: 0 — всё верно,
 ;  иначе номер проверки. Только на диске (/BIN/WINTEST.EXE).
 ; ============================================================================
 %include "lib.inc.asm"
@@ -47,6 +47,7 @@ start:
         mov     bl, 4
         call    wd_fill
         CHECK   4, 0
+..@user_wintest.bad_args:
         ; 5. текст по указателю в память ядра
         xor     eax, eax
         xor     edx, edx
@@ -59,10 +60,17 @@ start:
         mov     bl, 1
         call    wd_send
         CHECK   6, -E_INVAL
-        ; 7. событий пока нет (не ждать)
+        ; 7. первое событие нового окна — WE_FOCUS (шаг 20), других нет
         xor     edx, edx
         call    win_wait
-        CHECK   7, 0
+        CHECK   7, 1
+        mov     eax, [wev + wevent.type]
+        CHECK   12, WE_FOCUS
+        mov     eax, [wev + wevent.win]
+        CHECK   13, [win_id]
+        xor     edx, edx
+        call    win_wait
+        CHECK   14, 0
         ; 8. ждать WE_CLOSE: его пошлёт самопроверка ядра (щелчок по ×)
 .wait:
         mov     edx, 5000
@@ -72,6 +80,7 @@ start:
         jne     .wait                   ; (движение мыши и т. п. — мимо)
         mov     eax, [wev + wevent.win]
         CHECK   9, [win_id]
+..@user_wintest.destroy:
         ; 10. закрыть; второй раз — уже нет такого окна
         call    win_destroy
         CHECK   10, 0

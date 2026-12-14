@@ -100,6 +100,7 @@ kbd_init:
 .no_scroll:
         mov     [kbd_locks], al
 
+..@kbd_init.irq:
         mov     eax, IRQ_KEYBOARD
         mov     edx, kbd_irq
         call    irq_set_handler
@@ -120,16 +121,22 @@ kbd_irq:
         in      al, KBC_STATUS_PORT
         test    al, KBC_ST_OBF
         jz      .done                   ; байта нет — ложное срабатывание
+..@kbd_irq.aux:
         test    al, KBC_ST_AUX
         jnz     .done                   ; байт мыши — его заберёт IRQ 12
+..@kbd_irq.read:
         in      al, KBC_DATA_PORT
 
+..@kbd_irq.ack:
         cmp     al, KBD_REPLY_ACK
         je      .ack
+..@kbd_irq.resend:
         cmp     al, KBD_REPLY_RESEND
         je      .resend
+..@kbd_irq.echo:
         cmp     al, KBD_REPLY_ECHO
         je      .echo
+..@kbd_irq.err:
         cmp     al, KBD_REPLY_ERR1
         je      .error
         cmp     al, KBD_REPLY_ERR2
@@ -183,11 +190,13 @@ kbd_decode:
 .not_e1_tail:
         cmp     al, 0xE1
         jne     .not_e1
+..@kbd_decode.e1_start:
         mov     byte [kbd_e1_skip], 5
         ret
 .not_e1:
         cmp     al, 0xE0
         jne     .not_e0
+..@kbd_decode.e0_prefix:
         mov     byte [kbd_e0], 1
         ret
 .not_e0:
@@ -201,6 +210,7 @@ kbd_decode:
         mov     byte [kbd_e0], 0
         ; E0 2A / E0 36 — «поддельный Shift»: клавиатура сама «отпускает»
         ; и «нажимает» Shift вокруг клавиш вроде Print Screen. Пропускаем.
+..@kbd_decode.fake_shift:
         cmp     ecx, KEY_LSHIFT
         je      .done
         cmp     ecx, KEY_RSHIFT
@@ -228,6 +238,7 @@ kbd_decode:
         je      .modifier
 
         ; --- Переключатели: по нажатию меняют состояние ---
+..@kbd_decode.locks:
         test    esi, esi
         jnz     .event                  ; отпускание — просто событие
         mov     dl, KMOD_CAPS
@@ -241,6 +252,7 @@ kbd_decode:
         je      .toggle
 
         ; --- Ctrl+Alt+Del ---
+..@kbd_decode.reboot_keys:
         cmp     ecx, KEY_DELETE
         je      .maybe_reboot
         cmp     ecx, KEY_KP_DOT         ; Del цифрового блока — тоже
@@ -327,6 +339,7 @@ kbd_translate:
         ; 1. Клавиши с префиксом E0h
         test    ecx, KEY_EXT
         jz      .not_ext
+..@kbd_translate.ext:
         xor     eax, eax
         cmp     ecx, KEY_KP_ENTER
         jne     .ext_slash
@@ -350,6 +363,7 @@ kbd_translate:
         je      .table
         cmp     ecx, KEY_KP_PLUS
         je      .table
+..@kbd_translate.numpad:
         mov     al, bl
         and     al, KMOD_NUM
         setnz   dl                      ; DL = Num Lock
@@ -418,6 +432,7 @@ kbd_push:
         and     edx, KEV_RELEASED | KEV_CHAR_MASK
         cmp     edx, 3                  ; нажатие, символ 03h
         jne     .store
+..@kbd_push.kill:
         mov     edx, [foreground]
         test    edx, edx
         jz      .store                  ; переднего плана нет — монитору
@@ -434,8 +449,10 @@ kbd_push:
         and     ecx, KBD_BUFFER_SIZE - 1
         cmp     ecx, [kbd_tail]
         je      .full                   ; голова догнала хвост
+..@kbd_push.put:
         mov     [kbd_buffer + edx * 4], eax
         mov     [kbd_head], ecx
+..@kbd_push.wakeup:
         push    eax
         mov     eax, kbd_buffer         ; канал ожидающих клавиатуру
         call    sched_wakeup
@@ -479,6 +496,7 @@ kbd_wait_event:
 .again:
         cli                             ; проверка и засыпание — без
         call    kbd_poll                ; прерываний между ними
+..@kbd_wait_event.ready:
         jnz     .done
         xor     edx, edx                ; без хука — спать до клавиши
         mov     eax, [kbd_idle_hook]
@@ -526,16 +544,21 @@ kbd_readline:
         xor     ebx, ebx                ; EBX = длина
 .next:
         call    kbd_getchar
+..@kbd_readline.enter:
         cmp     al, 10
         je      .enter
+..@kbd_readline.erase:
         cmp     al, 8
         je      .backspace
         cmp     al, 27
         je      .escape
+..@kbd_readline.printable:
         cmp     al, ' '
+..@kbd_readline.skip:
         jb      .next                   ; прочие управляющие — мимо
         cmp     ebx, ecx
         jae     .next                   ; буфер полон
+..@kbd_readline.store:
         mov     [edi + ebx], al
         inc     ebx
         call    con_putc
@@ -602,8 +625,10 @@ kbd_update_leds:
 .l3:
         mov     [kbd_led_byte], al
 
+..@kbd_update_leds.idle:
         cmp     byte [kbd_led_state], LED_IDLE
         je      .send
+..@kbd_update_leds.pending:
         mov     byte [kbd_led_pending], 1   ; отправка уже идёт — повторим
         pop     eax                         ; после её окончания
         ret
@@ -659,6 +684,7 @@ system_reboot:
         mov     ecx, 0x100000           ; дать сбросу время
 .delay:
         loop    .delay
+..@system_reboot.triple_fault:
         lidt    [null_idt]              ; запасной путь: тройная ошибка
         int3
         hlt

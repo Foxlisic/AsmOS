@@ -43,6 +43,7 @@ monitor:
         mov     ecx, MONITOR_LINE_SIZE
         call    kbd_readline
 
+..@monitor.skip:
         mov     esi, monitor_line
         call    skip_spaces
         cmp     byte [esi], 0
@@ -52,6 +53,7 @@ monitor:
         mov     ebx, monitor_commands
 .find:
         mov     edi, [ebx]              ; имя команды
+..@monitor.table_end:
         test    edi, edi
         jz      .unknown
         call    match_word              ; ZF = 1 — совпало, ESI -> аргументы
@@ -489,6 +491,7 @@ cmd_vm:
         inc     esi
         cmp     esi, PG_ENTRIES
         jb      .dir
+..@cmd_vm.flush:
         call    vm_flush_run
         ret
 

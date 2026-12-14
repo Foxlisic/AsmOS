@@ -89,6 +89,7 @@ start:
 ; ----------------------------------------------------------------------------
         PRINT   msg_a20
         call    enable_a20
+..@loader.a20_ok:
         mov     si, msg_a20_failed
         jc      fatal
         mov     [BOOT_INFO_ADDR + boot_info.a20_method], al
@@ -103,6 +104,7 @@ start:
 ;  3. Память
 ; ----------------------------------------------------------------------------
         call    detect_memory
+..@loader.mem_ok:
         mov     si, msg_mem_failed
         jc      fatal
         call    print_memory_info
@@ -231,6 +233,7 @@ check_kernel_size:
 
         ; Буфер 0x10000..0x8FFFF, но не выше конца обычной памяти:
         ; у некоторых машин EBDA или «теневая» память занимают больше.
+..@check_kernel_size.fits:
         mov     si, msg_kernel_big
         cmp     ecx, KERNEL_BUF_END - KERNEL_BUF_ADDR
         ja      .fail
@@ -276,12 +279,14 @@ check_kernel_header:
         ja      .fail
 
         ; Ядро собрано под адрес 1 МиБ — и только под него
+..@check_kernel_header.load_addr:
         mov     si, msg_hdr_address
         mov     ebx, [fs:kernel_header.load_addr]
         cmp     ebx, KERNEL_LOAD_ADDR
         jne     .fail
 
         ; Образ в памяти = файл целиком: image_end - load_addr = размер
+..@check_kernel_header.image_size:
         mov     si, msg_hdr_size
         mov     eax, [fs:kernel_header.image_end]
         sub     eax, ebx
@@ -289,6 +294,7 @@ check_kernel_header:
         jne     .fail
 
         ; Точка входа — внутри образа, после заголовка
+..@check_kernel_header.entry:
         mov     si, msg_hdr_entry
         mov     eax, [fs:kernel_header.entry]
         sub     eax, ebx
@@ -305,6 +311,7 @@ check_kernel_header:
 
         ; Хватит ли памяти: [1 МиБ, bss_end) должно быть внутри
         ; непрерывной свободной области, начинающейся с 1 МиБ
+..@check_kernel_header.memory:
         mov     si, msg_hdr_memory
         sub     eax, KERNEL_LOAD_ADDR   ; байт нужно ядру
         add     eax, 1023

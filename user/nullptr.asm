@@ -7,6 +7,7 @@
 
 start:
         PRINT   `nullptr: writing to address 0...\n`
+..@user_faults.nullptr:
         xor     ebx, ebx
         mov     dword [ebx], 0xDEAD
         PRINT   `nullptr: still alive?!\n`

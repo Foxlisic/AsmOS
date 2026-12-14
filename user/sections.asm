@@ -34,6 +34,7 @@ start:
         mov     edi, buffer
         mov     ecx, BSS_SIZE / 4
         xor     eax, eax
+..@user_sections.data:
         repe    scasd
         jne     fail
         mov     dword [buffer + BSS_SIZE - 4], 0xCAFE ; запись в последнюю страницу
@@ -43,6 +44,7 @@ start:
         xor     ebx, ebx
         SYSCALL SYS_SBRK
         pop     ebx
+..@user_sections.bss:
         cmp     eax, PE_IMAGE_BASE + PE_IMAGE_SIZE ; SizeOfImage из заголовка
         jne     fail
         cmp     eax, buffer + BSS_SIZE  ; и это действительно за .bss
@@ -51,6 +53,7 @@ start:
         cmp     eax, 4096               ; не дальше чем до конца страницы
         jae     fail
         mov     esi, greeting
+..@user_sections.heap:
         call    print
         EXIT    0
 
@@ -64,6 +67,7 @@ fail:
         section .data
 magic           dd      0x12345678
 greeting        db      `data, bss, headers and heap are where they should be\n`, 0
+..@user_sections.exit:
 
         section .bss
 buffer          resb    BSS_SIZE

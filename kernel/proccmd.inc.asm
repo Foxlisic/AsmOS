@@ -69,14 +69,17 @@ cmd_run:
         mov     ecx, ebp                ; фоновый — ядро уберёт само
         call    proc_spawn
         jc      .error
+..@cmd_run.background:
         test    ebp, ebp
         jz      .foreground
+..@cmd_run.started:
         KPRINTF `[%u] %s started in background\n`, eax, run_path
         ret
 .foreground:
         mov     [foreground], eax       ; клавиатура — программе
         mov     ebx, eax
         call    proc_wait               ; EAX = код возврата
+..@cmd_run.exited:
         mov     dword [foreground], 0
         mov     ecx, eax
         call    print_exit_code         ; EBX = pid, ECX = код

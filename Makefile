@@ -1,6 +1,6 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 19: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 20: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + файлы из files/ (в том числе MENU.TXT — меню рабочего стола)
 #
@@ -27,14 +27,8 @@
 #    make ls         — содержимое корневого каталога
 #    make fat        — цепочки кластеров LOADER.SYS и KERNEL.SYS
 #    make schema     — собрать интерактивную схему doc/schema.html
-#                      из doc/schema.txt (сначала проверить: make schema-check)
-#    make schema-check — только проверить, что doc/schema.txt не разошёлся с
-#                      кодом (быстро, ничего не собирает, кроме данных схемы)
-#    make schema-coverage — сколько глобальных меток кода упомянуто в схеме
-#    make schema-draft [SRC=файл] — заготовки proc-блоков для меток, которых в
-#                      схеме нет (подсказка берётся из комментария над меткой)
-#    make map        — пересобрать карту исходников doc/kernel_map.md
-#    make docs       — schema-check + map: один цикл после правки кода
+#                      из doc/schema.txt (сама проверка схемы — часть
+#                      обычной сборки make)
 #    make info       — таблица разделов и параметры FAT
 #    make dump       — шестнадцатеричный дамп MBR и VBR на диске
 #    make clean      — удалить build/ и disk/
@@ -125,7 +119,7 @@ SECT_PER_CLUS := 4
 FATVOL    = $(DISK_IMG)@@$$(( $(PART_START) * $(SECTOR) ))
 
 # ============================================================================
-.PHONY: all run run-debug run-chs check test fsck frag ls fat schema schema-check schema-coverage schema-draft map docs info dump clean
+.PHONY: all run run-debug run-chs check test fsck frag ls fat schema info dump clean
 
 all: $(FILES)
 
@@ -345,59 +339,28 @@ SCHEMA_AWK    := tools/schema/schema.awk
 SCHEMA_VIEWER := tools/schema/viewer.html
 SCHEMA_LABELS := $(BUILD)/labels.txt
 SCHEMA_DATA   := $(BUILD)/schema_data.js
-# Все исходники с метками, включая общие include/*.inc.asm: шаг схемы может ссылаться
-# и на них, и тогда расхождение должно быть видно.
-ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm \
-                  include/*.inc.asm)
+ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm)
 
 schema: $(SCHEMA_HTML)
 
-$(SCHEMA_HTML): $(SCHEMA_SRC) $(SCHEMA_AWK) $(SCHEMA_VIEWER) $(ALL_ASM) | $(BUILD)
-	grep -nH -E '^[.A-Za-z_][A-Za-z0-9_.]*:' $(ALL_ASM) > $(SCHEMA_LABELS)
-	awk -f $(SCHEMA_AWK) $(SCHEMA_LABELS) $(SCHEMA_SRC) > $(SCHEMA_DATA)
+# Ещё одна зависимость цели all (переменные схемы определены только здесь)
+all: $(SCHEMA_DATA)
+
+# Проверка схемы входит в обычную сборку (make): она занимает доли секунды,
+# а разошедшаяся с кодом схема сразу останавливает сборку. Данные пишутся
+# через временный файл: при ошибке старый результат не выглядит свежим.
+# Метки ищутся с начала строки; ..@процедура.точка — якоря схемы (см.
+# doc/schema.md): метки нулевой длины, которые не мешают локальным меткам.
+$(SCHEMA_DATA): $(SCHEMA_SRC) $(SCHEMA_AWK) $(ALL_ASM) | $(BUILD)
+	grep -nH -E '^[.A-Za-z_][A-Za-z0-9_.@]*:' $(ALL_ASM) > $(SCHEMA_LABELS)
+	awk -f $(SCHEMA_AWK) $(SCHEMA_LABELS) $(SCHEMA_SRC) > $@.tmp
+	mv $@.tmp $@
+
+$(SCHEMA_HTML): $(SCHEMA_DATA) $(SCHEMA_VIEWER)
 	awk -v data=$(SCHEMA_DATA) \
 	    '/\/\*SCHEMA_DATA\*\// { while ((getline l < data) > 0) print l; next } { print }' \
 	    $(SCHEMA_VIEWER) > $@
 	@echo "Схема готова: $@"
-
-# --- Самодокументация схемы -------------------------------------------------
-# Схема (proc-блоки, шаги, человеческие формулировки) пишется руками, поэтому
-# автоматической генерации doc/schema.txt не будет. Автоматизируется то, что
-# расходитесь с кодом вы замечали сразу:
-#   schema-check   — та же проверка, что делает make schema, но без сборки
-#                    HTML: только найти каждую метку схемы в исходниках;
-#   schema-coverage — честный отчёт, сколько меток кода схемой не покрыто;
-#   schema-draft   — заготовка proc-блока для непокрытой метки: id, файл,
-#                    метка и подсказка из комментария над ней. Вставлять в
-#                    doc/schema.txt и править формулировки всё равно человеку.
-SCHEMA_COVER := tools/schema/coverage.awk
-SCHEMA_DRAFT := tools/schema/draft.awk
-KMAP_MD     := doc/kernel_map.md
-
-schema-check: $(SCHEMA_LABELS)
-	@awk -f $(SCHEMA_AWK) $(SCHEMA_LABELS) $(SCHEMA_SRC) > /dev/null \
-	  && echo "doc/schema.txt сходится с кодом: $$(grep -c '^proc ' $(SCHEMA_SRC)) процедур"
-
-$(SCHEMA_LABELS): $(ALL_ASM) | $(BUILD)
-	@grep -nH -E '^[.A-Za-z_][A-Za-z0-9_.]*:' $(ALL_ASM) > $@
-
-schema-coverage: $(SCHEMA_LABELS)
-	@awk -f $(SCHEMA_COVER) $(SCHEMA_LABELS) $(SCHEMA_SRC)
-
-# По умолчанию — все исходники; свой файл: make schema-draft SRC=kernel/wm.inc.asm
-DRAFT_SRC ?= $(ALL_ASM)
-schema-draft: $(SCHEMA_LABELS)
-	@awk -v skip=$(SCHEMA_SRC) -f $(SCHEMA_DRAFT) $(DRAFT_SRC)
-
-# Карта исходников (doc/kernel_map.md): метки с номерами строк и первыми
-# комментариями; генерирует tools/genmap.sh. Карта обязана быть свежей, иначе
-# номера строк в ней ведут не туда.
-map: $(ALL_ASM) tools/genmap.sh tools/kmap.awk
-	@bash tools/genmap.sh $(KMAP_MD)
-
-# Один рабочий цикл после правки кода: схема не разошлась + карта свежая.
-docs: schema-check map
-	@echo "Схема и карта актуальны."
 
 # --- Проверка тома чужим инструментом --------------------------------------
 # fsck.fat (dosfstools) проверяет раздел, вырезанный из образа: всё, что

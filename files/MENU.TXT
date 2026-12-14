@@ -3,3 +3,4 @@ Terminal=term
 Clock=clock
 Paint=wpaint
 Hello=winhello
+Events=events

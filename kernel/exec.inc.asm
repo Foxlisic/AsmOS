@@ -49,8 +49,11 @@ exec_open:
         mov     ebp, eax                ; EBP = каталог-основа
         call    exec_has_sep
         je      .file                   ; с разделителем — только файл
+..@exec_open.builtin:
         call    prog_find               ; EBX -> описание
+..@exec_open.found:
         jc      .file
+..@exec_open.image:
         mov     eax, [ebx + prog_desc.start]
         mov     ecx, [ebx + prog_desc.size]
         mov     ebx, [ebx + prog_desc.name]
@@ -143,9 +146,12 @@ exec_find_file:
         ; 1. Путь как есть
         mov     edi, esi
         call    .try
+..@exec_find_file.opened:
         jnc     .done
+..@exec_find_file.other_error:
         jnz     .done                   ; не «нет файла» — это и вернуть
         ; Длина имени: «/BIN/» + имя + «.EXE» должно уместиться
+..@exec_find_file.add_exe:
         push    esi
         xor     ecx, ecx
 .len:
@@ -186,6 +192,7 @@ exec_find_file:
         call    .add_exe
         mov     edi, exec_path
         call    .try
+..@exec_find_file.last_try:
         jnc     .done
         jnz     .done
 .noproc:
@@ -282,6 +289,7 @@ exec_read_file:
         mov     dl, [esp + fs_stat.type]
         lea     esp, [esp + fs_stat_size]
         jc      .close
+..@exec_read_file.kind:
         mov     eax, E_NOEXEC
         mov     dword [pe_check_reason], str_exec_dir
         cmp     dl, FS_TYPE_FILE
@@ -292,12 +300,14 @@ exec_read_file:
         mov     dword [pe_check_reason], str_exec_big
         cmp     ecx, PE_MAX_FILE
         ja      .close_err
+..@exec_read_file.read:
         call    kmalloc                 ; ECX байт -> EAX
         jc      .nomem
         mov     edi, eax                ; буфер ядра: в него можно писать
         mov     eax, ebx                ; из IRQ диска при любом CR3
         call    fs_read
         jc      .read_err
+..@exec_read_file.length:
         cmp     eax, ecx
         jne     .short
         mov     eax, ebx
@@ -368,6 +378,7 @@ pe_check:
         PE_FAIL_IF b, "file too small"
         cmp     word [esi], MZ_MAGIC
         PE_FAIL_IF ne, "no MZ signature"
+..@pe_check.pe_sig:
         mov     ebx, [esi + MZ_LFANEW]  ; EBX = смещение PE
         mov     eax, ebp
         sub     eax, 4 + coff_header_size + PE_OPT_SIZE
@@ -377,6 +388,7 @@ pe_check:
         PE_FAIL_IF ne, "no PE signature"
         lea     ebx, [esi + ebx + 4]    ; EBX -> COFF
         ; --- COFF ---
+..@pe_check.coff:
         cmp     word [ebx + coff_header.machine], PE_MACHINE_I386
         PE_FAIL_IF ne, "not an i386 image"
         movzx   eax, word [ebx + coff_header.flags]
@@ -394,6 +406,7 @@ pe_check:
         lea     edi, [ebx + coff_header_size + PE_OPT_SIZE] ; таблица секций
         add     ebx, coff_header_size   ; EBX -> Optional Header
         ; Таблица секций — в файле и в заголовках
+..@pe_check.table:
         imul    eax, edx, pe_section_size
         add     eax, edi
         sub     eax, esi                ; конец таблицы — смещение в файле
@@ -402,6 +415,7 @@ pe_check:
         cmp     eax, [ebx + pe_opt.headers_size]
         PE_FAIL_IF a, "section table out of headers"
         ; --- Optional Header ---
+..@pe_check.opt:
         cmp     word [ebx + pe_opt.magic], PE_OPT_MAGIC
         PE_FAIL_IF ne, "not PE32"
         cmp     dword [ebx + pe_opt.image_base], PE_IMAGE_BASE
@@ -418,6 +432,7 @@ pe_check:
         PE_FAIL_IF nz, "bad FileAlignment"
         cmp     word [ebx + pe_opt.subsystem], PE_SUBSYSTEM_NATIVE
         PE_FAIL_IF ne, "subsystem is not NATIVE"
+..@pe_check.sizes:
         mov     eax, [ebx + pe_opt.headers_size]
         cmp     eax, PE_SECTION_ALIGN
         PE_FAIL_IF a, "headers larger than a page"
@@ -431,6 +446,7 @@ pe_check:
         cmp     eax, PE_MAX_IMAGE
         PE_FAIL_IF a, "image too large"
         ; Импорт: библиотек нет — образ с таблицей импорта не заработает
+..@pe_check.imports:
         cmp     dword [ebx + pe_opt.dir_count], PE_DIR_IMPORT
         jbe     .no_import
         mov     eax, [ebx + pe_opt.dirs + PE_DIR_IMPORT * 8 + 4]
@@ -490,6 +506,7 @@ pe_check:
         add     edi, pe_section_size
         dec     edx
         jnz     .entry
+..@pe_check.no_entry:
         mov     dword [pe_check_reason], str_pe_entry
         jmp     .fail
 .entry_ok:
@@ -580,6 +597,7 @@ pe_map:
         mov     eax, [edi + pe_section.rva]
         add     eax, PE_IMAGE_BASE
         mov     [pe_map_addr], eax
+..@pe_map.rights:
         mov     ecx, PG_USER
         test    dword [edi + pe_section.flags], IMAGE_SCN_MEM_WRITE
         jz      .page
@@ -594,6 +612,7 @@ pe_map:
         push    ecx
         push    esi
         push    edi
+..@pe_map.tail:
         mov     ecx, [pe_map_copy]
         cmp     ecx, PAGE_SIZE
         jbe     .copy

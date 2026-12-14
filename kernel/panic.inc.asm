@@ -48,6 +48,7 @@ kpanic:
         ; Сообщение. Над кадром (над EFLAGS) лежат: адрес возврата,
         ; формат, аргументы — ровно то место, где у прерывания из кольца 3
         ; лежали бы user_esp и user_ss.
+..@kpanic.message:
         mov     esi, [ebp + int_frame.user_esp + 4]     ; формат
         lea     ebx, [ebp + int_frame.user_esp + 8]     ; аргументы
         mov     edi, con_putc

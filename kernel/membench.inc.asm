@@ -254,6 +254,7 @@ cmd_membench:
         mov     ecx, [bench_count]
         call    bench_run
         jc      .finish                 ; не должно случиться: K <= свободных
+..@cmd_membench.compare:
         cmp     ebp, bench_methods
         jne     .compare
         mov     [bench_sum], eax        ; первый способ — эталон

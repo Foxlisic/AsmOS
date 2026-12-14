@@ -7,6 +7,7 @@
 
 start:
         PRINT   `kread: reading kernel memory at 0x100000...\n`
+..@user_faults.kread:
         mov     eax, [0x100000]
         PRINT   `kread: got it?!\n`
         EXIT    0

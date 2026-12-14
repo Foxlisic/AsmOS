@@ -46,7 +46,9 @@ syscall_init:
         mov     eax, SYSCALL_VECTOR
         mov     edx, syscall_entry
         call    int_set_handler
+..@syscall_init.dpl3:
         mov     byte [idt + SYSCALL_VECTOR * 8 + 5], GATE_USER_INT
+..@syscall_init.pf:
         mov     eax, EXC_PF
         mov     edx, page_fault
         call    int_set_handler
@@ -63,16 +65,19 @@ syscall_entry:
         cmp     eax, SYS_COUNT
         jae     .bad
         inc     dword [sys_counts + eax * 4]
+..@syscall_entry.args:
         push    ebx                     ; кадр — на стек: EBX уйдёт под аргумент
         mov     ecx, [ebx + int_frame.ecx]
         mov     edx, [ebx + int_frame.edx]
         mov     esi, [ebx + int_frame.esi]
         mov     edi, [ebx + int_frame.edi]
         mov     ebx, [ebx + int_frame.ebx]
+..@syscall_entry.sti:
         sti                             ; вызов может ждать (диск, клавиатуру)
         call    [sys_table + eax * 4]
         cli
         pop     ebx
+..@syscall_entry.error:
         jnc     .ok
         neg     eax
 .ok:
@@ -111,7 +116,9 @@ user_check:
         mov     ebx, [ebx + proc.page_dir]
 .page:
         call    vmm_translate           ; ECX = права
+..@user_check.mapped:
         jnc     .present
+..@user_check.grow:
         call    user_grow_stack         ; нет страницы: может, это стек
         jc      .fail
         jmp     .next
@@ -288,6 +295,7 @@ sys_spawn:
         jz      .name
         cmp     ecx, SPAWN_DETACHED
         je      .name
+..@sys_spawn.pipe_fd:
         push    ebx
         mov     ebx, ecx
         call    fd_get                  ; EAX = значение
@@ -318,6 +326,7 @@ sys_spawn:
         xor     eax, eax                ; путь — от корня
         call    proc_spawn
         jc      .done
+..@sys_spawn.pipe_out:
         test    edi, edi
         jz      .ok
         ; Вывод потомка — в канал. Потомок ещё не выполнялся (ядро не
@@ -491,10 +500,12 @@ sys_write:
         call    user_check
         pop     eax
         jc      .fault
+..@sys_write.is_console:
         cmp     eax, FD_CONSOLE
         je      .console
         cmp     eax, FD_KEYBOARD
         je      .badfd
+..@sys_write.pipe_or_file:
         call    fd_is_pipe              ; канал: EBX, ECX — конец
         jnc     .file
         cmp     ecx, PIPE_WRITE
@@ -583,10 +594,12 @@ sys_read:
         call    user_check
         pop     eax
         jc      .fault
+..@sys_read.is_keyboard:
         cmp     eax, FD_KEYBOARD
         je      .keyboard
         cmp     eax, FD_CONSOLE
         je      .badfd
+..@sys_read.pipe_or_file:
         call    fd_is_pipe
         jnc     .file
         cmp     ecx, PIPE_READ
@@ -661,6 +674,7 @@ sys_read:
 .kbd_empty:
         test    edx, edx
         jnz     .kbd_done               ; что-то уже есть — вернуть
+..@sys_read.wait:
         cmp     dword [esi + proc.killed], 0
         jne     .intr
         mov     eax, [esi + proc.pid]
@@ -983,6 +997,7 @@ sys_win_draw:
         jc      .fault
         mov     edi, esp
         rep     movsb                   ; команда -> ядро
+..@sys_win_draw.payload:
         mov     eax, [esp + wdraw.op]
         cmp     eax, WD_TEXT
         je      .text
@@ -1045,6 +1060,7 @@ sys_win_event:
         pop     edx
         jc      .fault
         ; Срок: EDI = тик, до которого ждать; 0 — без срока; -1 — не ждать
+..@sys_win_event.deadline:
         xor     edi, edi
         cmp     edx, -1
         je      .deadline
@@ -1064,9 +1080,11 @@ sys_win_event:
         cli                             ; проверка и сон — без прерываний
         mov     eax, ebx                ; между ними (событие не потеряется)
         call    sys_win_take
+..@sys_win_event.empty:
         jnc     .got
         cmp     eax, E_NOEVENT_INTERNAL
         jne     .error
+..@sys_win_event.killed_or_late:
         mov     esi, [cur_proc]
         cmp     dword [esi + proc.killed], 0
         jne     .intr

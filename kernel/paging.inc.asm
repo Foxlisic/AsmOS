@@ -63,10 +63,12 @@ paging_init:
         ; --- 1. Память выше IDENTITY_END (768 МиБ) в отображение «один
         ;        в один» не попадает. Ядро не сможет до неё дотянуться —
         ;        PMM не должен её выдавать. ---
+..@paging_init.above768:
         mov     eax, IDENTITY_END >> PAGE_SHIFT
         mov     edx, [pmm_total_frames]
         cmp     edx, eax
         jbe     .fits
+..@paging_init.reserve:
         call    pmm_mark_range
         sub     edx, eax
         shl     edx, PAGE_SHIFT - 10
@@ -86,6 +88,7 @@ paging_init:
 
         ; --- 3. Докуда отображать: вся описанная память, но не меньше
         ;        1 МиБ (видеопамять, ПЗУ) и не больше IDENTITY_END ---
+..@paging_init.identity_end:
         mov     eax, [pmm_total_frames]
         cmp     eax, IDENTITY_END >> PAGE_SHIFT
         jbe     .not_above
@@ -111,6 +114,7 @@ paging_init:
 .map:
         mov     edx, eax                ; физический = виртуальный
         mov     ecx, PG_WRITE
+..@paging_init.readonly:
         cmp     eax, KERNEL_LOAD_ADDR
         jb      .flags
         cmp     eax, esi
@@ -126,14 +130,17 @@ paging_init:
         jb      .map
 
         ; --- 5. Включить ---
+..@paging_init.cr3:
         mov     eax, ebx
         mov     cr3, eax                ; каталог
 
         mov     eax, cr0
         or      eax, CR0_PG
+..@paging_init.cpu486:
         mov     ebx, [boot_info_ptr]
         cmp     byte [ebx + boot_info.cpu], CPU_486
         jb      .no_wp
+..@paging_init.wp:
         or      eax, CR0_WP_486         ; 486+: защита записи и в кольце 0
         mov     byte [paging_wp], 1
 .no_wp:
@@ -158,18 +165,21 @@ paging_init:
 vmm_map_page:
         push    edx
         push    esi
+..@vmm_map_page.aligned:
         test    eax, PAGE_SIZE - 1
         jnz     .fail
         test    edx, PAGE_SIZE - 1
         jnz     .fail
         call    vmm_make_pte            ; ESI -> PTE (таблица заведена)
         jc      .fail
+..@vmm_map_page.pte:
         push    ecx
         and     ecx, PG_WRITE | PG_USER
         or      edx, ecx
         or      edx, PG_PRESENT
         pop     ecx
         xchg    [esi], edx              ; новая запись; EDX = старая
+..@vmm_map_page.was_present:
         test    edx, PG_PRESENT
         jz      .done                   ; было пусто — TLB этого не помнит
         call    vmm_flush_tlb           ; было отображение — сбросить TLB
@@ -266,6 +276,7 @@ vmm_find_pte:
         mov     edx, eax
         shr     edx, PG_DIR_SHIFT
         mov     esi, [ebx + edx * 4]    ; PDE
+..@vmm_find_pte.present:
         test    esi, PG_PRESENT
         jz      .none
         and     esi, PG_ADDR_MASK
@@ -294,12 +305,14 @@ vmm_find_pte:
 ; ----------------------------------------------------------------------------
 vmm_make_pte:
         call    vmm_find_pte
+..@vmm_make_pte.found:
         jnc     .done
         push    eax
         push    ecx
         push    edx
         push    edi
         mov     edx, eax                ; виртуальный адрес
+..@vmm_make_pte.new_table:
         call    pmm_alloc_page
         jc      .fail
         mov     edi, eax                ; обнулить таблицу
@@ -369,12 +382,14 @@ vmm_free_table:
 ;  его переводов в TLB нет.
 ; ----------------------------------------------------------------------------
 vmm_flush_tlb:
+..@vmm_flush_tlb.current:
         cmp     byte [paging_enabled], 0
         je      .done
         push    eax
         mov     eax, cr3
         cmp     eax, ebx
         jne     .other
+..@vmm_flush_tlb.reload:
         mov     cr3, eax                ; та же запись — TLB пуст
 .other:
         pop     eax

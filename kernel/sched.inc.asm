@@ -101,16 +101,19 @@ sched_init:
         mov     dword [edi + proc.fds + 8], FD_CONSOLE
         mov     dword [edi + proc.name], 'kern'
         mov     dword [edi + proc.name + 4], 'el'
+..@sched_init.procs:
         mov     [procs], edi
         mov     [cur_proc], edi
         mov     dword [next_pid], 1
         mov     dword [foreground], 0
+..@sched_init.tick_hook:
         mov     edx, sched_tick
         call    timer_add_hook
         ; Сопроцессора процессам пока не даём: его состояние планировщик
         ; не сохраняет. CR0.EM = 1 — команда FPU даёт исключение #NM,
         ; и программа, которая попробует считать с плавающей точкой,
         ; завершится с понятной ошибкой, а не испортит чужие регистры
+..@sched_init.fpu_off:
         mov     eax, cr0
         or      eax, CR0_EM
         mov     cr0, eax
@@ -134,8 +137,10 @@ schedule:
         call    sched_reap
         mov     byte [need_resched], 0
         mov     esi, [cur_proc]
+..@schedule.running:
         cmp     dword [esi + proc.state], P_RUNNING
         jne     .pick
+..@schedule.ready:
         mov     dword [esi + proc.state], P_READY
 .pick:
         ; Следующий за текущим по кругу, сам текущий — последним
@@ -150,10 +155,12 @@ schedule:
         cmp     dword [edi + proc.state], P_READY
         je      .found
 .skip:
+..@schedule.exhausted:
         dec     eax
         jnz     .next
         ; Готовых нет: ждать прерывания. Стек — того процесса, что был
         ; текущим (он спит или завершается), — ему это не мешает
+..@schedule.idle:
         inc     dword [sched_idle_loops]
         sti
         hlt
@@ -162,6 +169,7 @@ schedule:
 .found:
         mov     dword [edi + proc.state], P_RUNNING
         mov     dword [edi + proc.slice], SCHED_QUANTUM
+..@schedule.other:
         cmp     edi, esi
         je      .same
         inc     dword [sched_switches]
@@ -169,6 +177,7 @@ schedule:
         ; Снова работаем — уже на своём стеке. Процесс, с которого
         ; переключились на нас, мог завершиться: его стек ядра теперь не
         ; занят, и зомби без родителя можно убрать
+..@schedule.reap:
         call    sched_reap
 .same:
         pop     edi
@@ -188,15 +197,19 @@ sched_switch:
         push    esi
         push    edi
         mov     [esi + proc.esp], esp   ; здесь ESI вернётся к работе
+..@sched_switch.cur:
         mov     [cur_proc], edi
+..@sched_switch.dir_check:
         mov     eax, [edi + proc.page_dir]
         mov     ecx, cr3
         cmp     eax, ecx
         je      .same_dir
+..@sched_switch.cr3:
         mov     cr3, eax                ; адресное пространство — его
 .same_dir:                              ; (TLB сбрасывается)
         mov     eax, [edi + proc.kstack_top]
         mov     [tss + TSS_ESP0], eax   ; стек для входа из кольца 3
+..@sched_switch.esp:
         mov     esp, [edi + proc.esp]   ; стек — его
         pop     edi
         pop     esi
@@ -253,6 +266,7 @@ sched_wakeup:
         jne     .skip
         cmp     [edi + proc.wait_chan], eax
         jne     .skip
+..@sched_wakeup.ready:
         mov     dword [edi + proc.state], P_READY
         mov     dword [edi + proc.wake_reason], WAKE_SIGNAL
         mov     byte [need_resched], 1
@@ -274,6 +288,7 @@ sched_tick:
         mov     esi, [cur_proc]
         cmp     dword [esi + proc.state], P_RUNNING
         jne     .idle
+..@sched_tick.slice:
         inc     dword [esi + proc.ticks]
         dec     dword [esi + proc.slice]
         jg      .timeouts
@@ -295,6 +310,7 @@ sched_tick:
         mov     edx, [timer_ticks]
         sub     edx, eax
         js      .skip                   ; срок не вышел
+..@sched_tick.timeout:
         mov     dword [edi + proc.state], P_READY
         mov     dword [edi + proc.wake_reason], WAKE_TIMEOUT
         mov     byte [need_resched], 1
@@ -314,11 +330,13 @@ sched_user_return:
         mov     esi, [cur_proc]
         cmp     dword [esi + proc.killed], 0
         je      .resched
+..@sched_user_return.killed:
         mov     eax, EXIT_KILLED
         jmp     proc_exit               ; не возвращается
 .resched:
         cmp     byte [need_resched], 0
         je      .done
+..@sched_user_return.reschedule:
         call    schedule
         jmp     sched_user_return       ; пока спал, могли убить
 .done:
@@ -369,6 +387,7 @@ SP_EDX          equ SP_REGS + 20
 proc_spawn:
         pushad
         call    exec_open               ; EAX = образ, ECX, EDX, EBX
+..@proc_spawn.found:
         jc      .fail_code
         push    edx                     ; SP_OWNED
         push    ecx                     ; SP_SIZE
@@ -376,6 +395,7 @@ proc_spawn:
         push    ebx                     ; SP_NAME
         mov     esi, eax
         call    pe_check
+..@proc_spawn.pe_ok:
         jc      .noexec
         ; --- Место в таблице ---
         mov     ecx, 1                  ; 0 — процесс ядра
@@ -395,6 +415,7 @@ proc_spawn:
         mov     ebp, eax                ; EBP -> proc
         mov     [ebp + proc.slot], ecx
         ; --- Каталог страниц ---
+..@proc_spawn.page_dir:
         call    pmm_alloc_page
         jc      .free
         mov     [ebp + proc.page_dir], eax
@@ -411,10 +432,12 @@ proc_spawn:
         jc      .free
         mov     esi, eax                ; ESI = точка входа
         ; --- Стек программы: первая страница ---
+..@proc_spawn.user_stack:
         mov     edi, USER_STACK_TOP - PAGE_SIZE
         call    proc_map_zero
         jc      .free
         ; --- Стек ядра ---
+..@proc_spawn.kstack:
         mov     ecx, PROC_KSTACK_PAGES
         call    pmm_alloc_pages
         jc      .free
@@ -422,6 +445,7 @@ proc_spawn:
         add     eax, PROC_KSTACK_PAGES * PAGE_SIZE
         mov     [ebp + proc.kstack_top], eax
         ; Кадр прерывания: регистры 0, EIP = точка входа
+..@proc_spawn.iret_frame:
         mov     edi, eax
         sub     edi, int_frame_size
         push    edi
@@ -439,6 +463,7 @@ proc_spawn:
         mov     dword [edi + int_frame.user_esp], USER_STACK_TOP
         mov     dword [edi + int_frame.user_ss], USER_DS
         ; Под ним — кадр sched_switch: EDI, ESI, EBX, EBP и адрес возврата
+..@proc_spawn.switch_frame:
         sub     edi, 5 * 4
         mov     dword [edi + 16], proc_first_run
         mov     dword [edi + 12], 0     ; EBP
@@ -447,6 +472,7 @@ proc_spawn:
         mov     dword [edi + 0], 0      ; EDI
         mov     [ebp + proc.esp], edi
         ; --- Остальное ---
+..@proc_spawn.fds:
         mov     dword [ebp + proc.fds + 0], FD_KEYBOARD
         mov     dword [ebp + proc.fds + 4], FD_CONSOLE
         mov     dword [ebp + proc.fds + 8], FD_CONSOLE
@@ -472,6 +498,7 @@ proc_spawn:
         mov     ecx, [ebp + proc.slot]
         mov     [procs + ecx * 4], ebp  ; с этого момента его видит
         popfd                           ; планировщик
+..@proc_spawn.release:
         call    .release
         add     esp, SP_REGS
         popad
@@ -686,7 +713,9 @@ proc_exit:
         jb      .fd
         call    fs_lock_release
         cli
+..@proc_exit.windows:
         call    wm_proc_exit            ; окна процесса — убрать
+..@proc_exit.free_user:
         call    proc_free_user
         ; Потомки становятся сиротами: их уберёт ядро
         mov     eax, [ebx + proc.pid]
@@ -703,11 +732,13 @@ proc_exit:
         inc     ecx
         cmp     ecx, PROC_MAX
         jb      .child
+..@proc_exit.foreground:
         cmp     [foreground], eax       ; клавиатура — снова монитору
         jne     .not_fg
         mov     dword [foreground], 0
 .not_fg:
         ; Фоновый процесс (его никто не ждёт): о завершении — сообщить
+..@proc_exit.autoreap:
         cmp     dword [ebx + proc.autoreap], 0
         je      .zombie
         push    ebx
@@ -734,6 +765,7 @@ proc_wait:
         push    esi
         call    proc_find               ; EBX -> proc
         jc      .noproc
+..@proc_wait.child_check:
         mov     esi, [cur_proc]
         mov     edx, [esi + proc.pid]
         cmp     [ebx + proc.parent], edx
@@ -742,8 +774,10 @@ proc_wait:
         cli
         cmp     dword [ebx + proc.state], P_ZOMBIE
         je      .zombie
+..@proc_wait.killed:
         cmp     dword [esi + proc.killed], 0
         jne     .intr
+..@proc_wait.sleep:
         mov     eax, ebx
         xor     edx, edx
         call    sched_sleep             ; proc_exit разбудит
@@ -789,9 +823,12 @@ proc_kill:
         cli
         cmp     dword [ebx + proc.state], P_ZOMBIE
         je      .done
+..@proc_kill.mark:
         mov     dword [ebx + proc.killed], 1
+..@proc_kill.blocked:
         cmp     dword [ebx + proc.state], P_BLOCKED
         jne     .done
+..@proc_kill.wake:
         mov     dword [ebx + proc.state], P_READY
         mov     dword [ebx + proc.wake_reason], WAKE_SIGNAL
         mov     byte [need_resched], 1
@@ -868,6 +905,7 @@ proc_fault:
         KPRINTF `, address %p`, ecx
 .no_address:
         KPRINTF `\n`
+..@proc_fault.exit_code:
         mov     eax, [ebx + int_frame.vector]
         add     eax, EXIT_FAULT
         jmp     proc_exit
@@ -887,6 +925,7 @@ page_fault:
         cmp     eax, KERNEL_SPACE_END
         jae     .user_space
         ; --- 1. Запись каталога ядра, которой ещё нет у процесса ---
+..@page_fault.sync_check:
         mov     edx, cr3
         cmp     edx, [kernel_page_dir]
         je      .fatal
@@ -897,6 +936,7 @@ page_fault:
         jz      .fatal
         test    dword [edx + eax * 4], PG_PRESENT
         jnz     .fatal                  ; запись есть — ошибка настоящая
+..@page_fault.copy_pde:
         mov     [edx + eax * 4], ecx    ; отсутствующие записи не кэшируются
         inc     dword [pf_kernel_syncs] ; в TLB — сбрасывать нечего
         ret
@@ -904,12 +944,14 @@ page_fault:
         ; --- 2. Рост стека программы ---
         test    dword [ebx + int_frame.error], PF_ERR_PRESENT
         jnz     .fatal
+..@page_fault.grow_stack:
         call    user_grow_stack         ; EAX = адрес
         jc      .fatal
         ret
 .fatal:
         test    byte [ebx + int_frame.cs], 3
         jnz     proc_fault
+..@page_fault.kernel_error:
         jmp     int_panic
 
 ; ----------------------------------------------------------------------------
@@ -961,6 +1003,7 @@ fs_lock_acquire:
 .again:
         cmp     dword [fs_lock_owner], 0
         je      .take
+..@fs_lock_acquire.sleep:
         mov     eax, fs_lock_owner      ; канал — адрес блокировки
         xor     edx, edx
         call    sched_sleep

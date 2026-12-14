@@ -25,13 +25,19 @@
 #    # ...                             комментарий
 #
 #  МЕТКА — глобальная (relocated) или локальная (.scan). Локальная ищется
-#  после начальной метки процедуры, в её файле. "-" — шаг без метки.
+#  после начальной метки процедуры, в её файле, и не дальше начала
+#  следующей процедуры этого файла.
+#  @точка — якорь: в исходнике строка «..@ID.точка:» (ID — текущая
+#  процедура); @ID.точка — якорь другой процедуры. Якорь — метка нулевой
+#  длины только для схемы; подробно — doc/schema.md, «Якоря».
+#  "-" — шага нет в коде (его делают процессор или BIOS).
 #  В строках: \n — перевод строки, \" — кавычка.
 #
 #  Первая процедура в файле — корень схемы.
 #
 #  ПРАВИЛО: каждый шаг проекта, меняющий поток исполнения, обновляет и
-#  этот файл.
+#  этот файл. Якоря переносятся вместе с кодом; make проверяет, что каждый
+#  якорь на месте и каждый упомянут здесь.
 # ============================================================================
 
 
@@ -57,27 +63,27 @@ end
 proc mbr boot/mbr.asm start "MBR: главная загрузочная запись"
 | Сектор 0 диска. BIOS загружает его на 0x7C00. Код — 440 байт, затем подпись диска и таблица разделов.
 step  start      "Сегменты = 0, стек SS:SP = 0000:7C00"
-step  start      "Перенести себя 0x7C00 → 0x0600 (512 байт)"
+step  @relocate  "Перенести себя 0x7C00 → 0x0600 (512 байт)"
 | VBR тоже рассчитан на адрес 0x7C00. Если не уйти оттуда, чтение VBR затрёт исполняющийся код.
 step  relocated  "Дальний переход в копию: CS = 0\nзапомнить номер диска из DL"
 loop  .scan      "Просмотреть 4 записи таблицы разделов"
-check .scan      "Флаги только 00 или 80, активный не больше одного?" fail=error_bad_table "«MBR: bad table»"
-check -          "Активный раздел найден?" fail=error_no_active "«MBR: no active»"
+check @flags_ok  "Флаги только 00 или 80, активный не больше одного?" fail=error_bad_table "«MBR: bad table»"
+check @active_found "Активный раздел найден?" fail=error_no_active "«MBR: no active»"
 call  mbr_detect "Выбрать способ чтения диска: EDD (LBA) или CHS"
 call  mbr_read   "Прочитать первый сектор раздела в 0x7C00"
-check -          "Прочитан без ошибок?" fail=error_read "«MBR: read error»"
-check -          "Сигнатура 55 AA на месте?" fail=error_no_os "«MBR: no OS»"
+check @read_ok   "Прочитан без ошибок?" fail=error_read "«MBR: read error»"
+check @signature "Сигнатура 55 AA на месте?" fail=error_no_os "«MBR: no OS»"
 next  vbr        "Переход на 0000:7C00\nDL = диск, DS:SI → запись раздела"
 end
 
 proc mbr_detect boot/mbr.asm detect_disk_access "detect_disk_access — LBA или CHS"
 | BIOS эпохи 386 умели читать только по CHS. Расширения EDD (чтение по LBA) появились около 1995 года.
 check detect_disk_access "INT 13h AH=41h: есть расширения EDD?" else=.no_edd "Нет — нужна геометрия для CHS (ниже)"
-step  -          "use_edd = 1"
+step  @edd       "use_edd = 1"
 ret   "возврат"
 step  .no_edd    "INT 13h AH=08h: геометрию диска — у BIOS"
 check .no_edd    "BIOS ответил?" fail=error_read "«MBR: read error»"
-step  -          "Запомнить секторов на дорожку и число головок"
+step  @geometry  "Запомнить секторов на дорожку и число головок"
 ret   "возврат"
 end
 
@@ -85,17 +91,17 @@ proc mbr_read boot/mbr.asm read_sector "read_sector — чтение секто�
 | Вход: EAX = LBA, ES:BX = буфер. Выход: CF = 1 — ошибка после трёх попыток.
 step  read_sector "Заполнить пакет DAP: LBA и буфер; попыток = 3"
 check .attempt   "Режим EDD?" else=.chs "Нет — CHS (ниже)"
-step  .attempt   "INT 13h AH=42h, DS:SI → DAP"
-check -          "Успешно?" else=.failed "Повторить (ниже)"
+step  @edd_read  "INT 13h AH=42h, DS:SI → DAP"
+check @lba_ok    "Успешно?" else=.failed "Повторить (ниже)"
 ret   "CF = 0"
 step  .chs       "LBA → цилиндр, головка, сектор"
-check .chs       "Цилиндр ≤ 1023?" fail=.error "CF = 1, без повторов"
-step  -          "INT 13h AH=02h, 1 сектор"
-check -          "Успешно?" else=.failed "Повторить (ниже)"
+check @cyl_check "Цилиндр ≤ 1023?" fail=.error "CF = 1, без повторов"
+step  @chs_read  "INT 13h AH=02h, 1 сектор"
+check @chs_ok    "Успешно?" else=.failed "Повторить (ниже)"
 ret   "CF = 0"
 loop  .failed    "Ошибка: сброс контроллера (AH=00h) и повтор — всего 3 попытки"
-check -          "Попытки остались?" fail=.error "CF = 1"
-step  -          "Снова с начала (.attempt)"
+check @retries   "Попытки остались?" fail=.error "CF = 1"
+step  @again     "Снова с начала (.attempt)"
 end
 
 
@@ -105,14 +111,14 @@ end
 proc vbr boot/vbr.asm start "VBR: загрузочный сектор FAT16"
 | Сектор 63 — первый сектор раздела. Байты 3..61 — BPB от mkfs.fat, код — 448 байт после него.
 step  start      "Сегменты = 0, стек под 0x7BF8, BP = 0x7C00 (база BPB)"
-step  start      "Номер диска из DL — в BPB"
-check start      "INT 13h AH=41h: есть EDD?" else=.no_edd "Нет: геометрию у BIOS (AH=08h) — в BPB"
+step  @drive     "Номер диска из DL — в BPB"
+check @edd_check "INT 13h AH=41h: есть EDD?" else=.no_edd "Нет: геометрию у BIOS (AH=08h) — в BPB"
 step  .layout    "Вычислить по BPB: fat_lba, data_lba"
 | fat_lba = hidden + reserved; root = fat_lba + fats * fat_size; data_lba = root + root_entries / 16
 loop  .read_dir_sector "Читать корневой каталог по сектору, сравнивать имена с «LOADER  SYS»"
-check -          "LOADER.SYS найден?" fail=error_not_found "«No LOADER.SYS»"
+check @found_check "LOADER.SYS найден?" fail=error_not_found "«No LOADER.SYS»"
 loop  .load_cluster "По цепочке FAT: каждый кластер — по сектору в 0800:0000 и дальше"
-check .load_cluster "Номер кластера допустим?" fail=error_fat "«Bad FAT»"
+check @cluster_ok   "Номер кластера допустим?" fail=error_fat "«Bad FAT»"
 check .load_sector  "Ещё в пределах 32 КиБ?" fail=error_too_big "«Too big» (или цепочка зациклена)"
 call  vbr_read   "Чтение сектора"
 next  loader     "Переход на 0000:8000\nDL = диск, DS:SI → BPB"
@@ -120,7 +126,7 @@ end
 
 proc vbr_read boot/vbr.asm read_sector "read_sector — чтение сектора (VBR)"
 | Вход: EAX = LBA, ES:BX = буфер. При ошибке — «Disk error» и останов. Повторов нет: не хватило места.
-check read_sector "Режим EDD?" else=- "Нет — CHS: LBA → C/H/S, INT 13h AH=02h"
+check read_sector "Режим EDD?" else=@chs "Нет — CHS: LBA → C/H/S, INT 13h AH=02h"
 step  .lba       "Собрать пакет DAP прямо в стеке, INT 13h AH=42h"
 | Шесть push кладут поля пакета в обратном порядке; убирается LEA SP, [SI+16] — LEA не трогает флаг CF.
 check .check     "Успешно?" fail=error_read "«Disk error»"
@@ -136,9 +142,9 @@ proc loader boot/loader.asm start "LOADER.SYS: загрузчик второй �
 step  start      "Сегменты = 0, стек 0000:7C00; обнулить boot_info (0x500) и карту памяти"
 call  detect_cpu "Процессор: 386 или 486+"
 call  enable_a20 "Включить линию A20"
-check -          "Включилась?" fail=fatal "«cannot enable A20 line»"
+check @a20_ok    "Включилась?" fail=fatal "«cannot enable A20 line»"
 call  detect_memory "Объём и карта памяти"
-check -          "BIOS что-то сообщил?" fail=fatal "«BIOS reports no memory information»"
+check @mem_ok    "BIOS что-то сообщил?" fail=fatal "«BIOS reports no memory information»"
 call  disk_init  "Чтение диска: EDD или CHS"
 call  fat_init   "Разобрать BPB, проверить FAT16"
 call  fat_find   "Найти KERNEL.SYS в корневом каталоге"
@@ -151,14 +157,14 @@ end
 proc detect_cpu boot/loader/cpu.inc.asm detect_cpu "detect_cpu — 386 или 486+"
 | CPUID у 386 нет. Модель различают по флагу AC (бит 18 EFLAGS): он появился в 486.
 step  detect_cpu "Попробовать инвертировать бит AC в EFLAGS"
-check -          "Бит изменился?" else=- "Нет — это 386"
+check @changed   "Бит изменился?" else=@is386 "Нет — это 386"
 ret   "AL = CPU_486 (или CPU_386)"
 end
 
 proc enable_a20 boot/loader/a20.inc.asm enable_a20 "enable_a20 — включение линии A20"
 | Пока A20 выключена, бит 20 адреса всегда 0: обращение к 1 МиБ попадает в 0. Четыре способа по очереди, после каждого — проверка.
 call  a20_check  "Уже включена?"
-step  -          "BIOS: INT 15h AX=2401h"
+step  @bios      "BIOS: INT 15h AX=2401h"
 call  a20_wait   "Дождаться и проверить"
 call  a20_kbc    "Через контроллер клавиатуры 8042"
 call  a20_wait   "Дождаться и проверить"
@@ -169,8 +175,8 @@ end
 
 proc a20_check boot/loader/a20.inc.asm a20_check "a20_check — включена ли A20"
 step  a20_check  "Записать 00 в 0000:7DFE и FF в FFFF:7E0E (это 0x107DFE)"
-check -          "В 0000:7DFE осталось 00?" else=.disabled "Там FF — адрес «завернулся»: выключена"
-step  -          "Восстановить оба байта"
+check @compare   "В 0000:7DFE осталось 00?" else=.disabled "Там FF — адрес «завернулся»: выключена"
+step  @restore   "Восстановить оба байта"
 ret   "CF = 0 — включена"
 end
 
@@ -182,9 +188,9 @@ end
 proc a20_kbc boot/loader/a20.inc.asm a20_kbc "a20_kbc — A20 через 8042"
 | Бит 1 выходного порта 8042 — A20, бит 0 — сброс процессора. Поэтому: прочитать, установить бит 1, записать обратно.
 step  a20_kbc    "CLI; команда ADh — отключить клавиатуру"
-step  -          "Выбросить старые байты из буфера (kbc_flush)"
-step  -          "Команда D0h — прочитать выходной порт"
-step  -          "Команда D1h — записать выходной порт с битом 1"
+step  @flush     "Выбросить старые байты из буфера (kbc_flush)"
+step  @read_out  "Команда D0h — прочитать выходной порт"
+step  @write_out "Команда D1h — записать выходной порт с битом 1"
 step  .enable_kbd "Команда AEh — включить клавиатуру; STI"
 | Перед каждой записью ждём, пока 8042 освободит буфер (не дольше 65535 опросов).
 ret   "возврат"
@@ -194,15 +200,15 @@ proc detect_memory boot/loader/memory.inc.asm detect_memory "detect_memory — �
 | Результат всегда в формате E820 по адресу 0x600: для E801h и 88h записи составляются из чисел.
 step  detect_memory "INT 12h: обычная память, КиБ"
 call  mem_e820   "INT 15h EAX=E820h — полная карта"
-check -          "Получилось?" else=- "Нет — INT 15h AX=E801h, затем AH=88h"
+check @e820_ok   "Получилось?" else=@fallback "Нет — INT 15h AX=E801h, затем AH=88h"
 call  mem_ext_size "Непрерывная память от 1 МиБ"
 ret   "boot_info заполнена"
 end
 
 proc mem_e820 boot/loader/memory.inc.asm mem_e820 "mem_e820 — карта через E820h"
 loop  .next      "Вызывать E820h, пока EBX ≠ 0; каждый раз заново EAX, ECX, EDX"
-check -          "Ответ «SMAP»?" else=.end "Функции нет — CF = 1"
-check -          "Длина ≠ 0 и attr.бит0 = 1?" else=.skip "Пропустить запись"
+check @smap      "Ответ «SMAP»?" else=.end "Функции нет — CF = 1"
+check @filter    "Длина ≠ 0 и attr.бит0 = 1?" else=.skip "Пропустить запись"
 ret   "CF = 1, если записей 0"
 end
 
@@ -214,23 +220,23 @@ end
 
 proc disk_init boot/loader/disk.inc.asm disk_init "disk_init — подготовка к чтению"
 step  disk_init  "Номер диска и геометрия — из BPB (VBR уже записал туда геометрию BIOS)"
-step  -          "INT 13h AH=41h: есть ли EDD"
+step  @edd       "INT 13h AH=41h: есть ли EDD"
 ret   "возврат"
 end
 
 proc disk_read boot/loader/disk.inc.asm disk_read "disk_read — чтение сектора (загрузчик)"
 | Как в MBR: LBA через EDD или CHS, три попытки со сбросом. Ошибка: CF = 1, SI → сообщение.
 check .attempt   "Режим EDD?" else=.chs "Нет — CHS: LBA → C/H/S, AH=02h"
-step  .attempt   "INT 13h AH=42h"
-check -          "Успешно?" else=.retry "Сброс и повтор (до 3 раз)"
+step  @lba       "INT 13h AH=42h"
+check @lba_ok    "Успешно?" else=.retry "Сброс и повтор (до 3 раз)"
 ret   "CF = 0"
 end
 
 proc fat_init boot/loader/fat.inc.asm fat_init "fat_init — разбор BPB"
 check fat_init   "Сектор 512 байт?" fail=.bad_sector "«FAT: sector size is not 512 bytes»"
-step  -          "fat_lba, root_lba, data_lba, число секторов каталога"
+step  @layout    "fat_lba, root_lba, data_lba, число секторов каталога"
 step  .have_total "Число кластеров = (всего − служебные) / сектора в кластере"
-check -          "4085 ≤ кластеров ≤ 65524?" fail=.not_fat16 "«FAT: volume is not FAT16»"
+check @fat16     "4085 ≤ кластеров ≤ 65524?" fail=.not_fat16 "«FAT: volume is not FAT16»"
 | По спецификации тип FAT определяется только числом кластеров, а не строкой «FAT16» в BPB.
 ret   "кэш FAT пуст, CF = 0"
 end
@@ -239,8 +245,8 @@ proc fat_find boot/loader/fat.inc.asm fat_find "fat_find — поиск файл
 loop  .read_sector "Читать каталог по сектору"
 call  disk_read  "Чтение сектора"
 check .check_entry "Не конец каталога (первый байт ≠ 0)?" fail=.not_found "«file not found»"
-step  .check_entry "Пропустить удалённые, метку тома, каталоги, длинные имена"
-check -          "Имя совпало (11 байт)?" else=.next_entry "Следующая запись"
+step  @skip        "Пропустить удалённые, метку тома, каталоги, длинные имена"
+check @compare   "Имя совпало (11 байт)?" else=.next_entry "Следующая запись"
 ret   "AX = первый кластер, ECX = размер"
 end
 
@@ -251,44 +257,44 @@ check .cluster   "Кластер в пределах 2..max?" fail=.bad_cluster 
 loop  .sector    "Сектор в ES:0000, ES += 20h (следующие 512 байт)"
 call  disk_read  "Чтение сектора"
 call  fat_next   "Следующий кластер из FAT"
-check -          "Цепочка не кончилась раньше файла?" fail=.error "«chain is shorter than file»"
+check @chain_end "Цепочка не кончилась раньше файла?" fail=.error "«chain is shorter than file»"
 check .last_sector "После последнего сектора — конец цепочки?" fail=.error "«chain is longer than file»"
 ret   "CF = 0"
 end
 
 proc fat_next boot/loader/fat.inc.asm fat_next "fat_next — элемент FAT"
 step  fat_next   "Сектор FAT = fat_lba + N / 256, смещение = (N mod 256) * 2"
-check -          "Этот сектор уже в кэше?" else=- "Нет — прочитать его в fat_buf"
+check @cache_hit "Этот сектор уже в кэше?" else=@read_fat "Нет — прочитать его в fat_buf"
 step  .cached    "AX = FAT[N]"
 ret   "AX = следующий кластер или ≥ FFF8h (конец)"
 end
 
 proc check_kernel_size boot/loader.asm check_kernel_size "check_kernel_size"
 check check_kernel_size "Не меньше заголовка (24 байта)?" fail=.fail "«KERNEL.SYS is too small»"
-check -          "Не больше 512 КиБ и ниже конца обычной памяти?" fail=.fail "«does not fit into 0x10000..0x8FFFF»"
+check @fits      "Не больше 512 КиБ и ниже конца обычной памяти?" fail=.fail "«does not fit into 0x10000..0x8FFFF»"
 ret   "CF = 0"
 end
 
 proc check_kernel_header boot/loader.asm check_kernel_header "check_kernel_header — заголовок ядра"
 | Заголовок читается через FS = 1000h. Формат — include/boot_proto.inc.asm.
 check check_kernel_header "Сигнатура «AOSK», версия 1?" fail=.fail "«bad signature» / «unsupported header version»"
-check -          "load_addr = 0x100000?" fail=.fail "«not linked at 1 MB»"
-check -          "image_end − load_addr = размер файла?" fail=.fail "«image size in header does not match file size»"
-check -          "Точка входа внутри образа?" fail=.fail "«entry point outside of image»"
-check -          "[1 МиБ, bss_end) помещается в память?" fail=.fail "«not enough memory above 1 MB»"
+check @load_addr "load_addr = 0x100000?" fail=.fail "«not linked at 1 MB»"
+check @image_size "image_end − load_addr = размер файла?" fail=.fail "«image size in header does not match file size»"
+check @entry     "Точка входа внутри образа?" fail=.fail "«entry point outside of image»"
+check @memory    "[1 МиБ, bss_end) помещается в память?" fail=.fail "«not enough memory above 1 MB»"
 ret   "CF = 0"
 end
 
 proc enter_pmode boot/loader/pmode.inc.asm enter_pmode "enter_pmode — в защищённый режим"
 | Порядок — по Intel 386 Programmer's Reference, раздел 10.3.
 step  enter_pmode "CLI; запретить NMI (бит 7 порта 70h)"
-step  -          "Замаскировать все линии 8259 (порты 21h и A1h)"
-step  -          "LGDT: GDT загрузчика (нулевой, код 08h, данные 10h)"
-step  -          "CR0.PE = 1"
-step  -          "Сразу дальний переход: CS = 08h, сброс очереди предвыборки"
+step  @mask_pic  "Замаскировать все линии 8259 (порты 21h и A1h)"
+step  @lgdt      "LGDT: GDT загрузчика (нулевой, код 08h, данные 10h)"
+step  @pe        "CR0.PE = 1"
+step  @far_jump  "Сразу дальний переход: CS = 08h, сброс очереди предвыборки"
 step  pm_entry   "32 бита: DS, ES, FS, GS, SS = 10h"
-step  -          "Перенести ядро 0x10000 → 0x100000 (rep movsd)"
-step  -          "Обнулить BSS ядра"
+step  @move_kernel "Перенести ядро 0x10000 → 0x100000 (rep movsd)"
+step  @clear_bss "Обнулить BSS ядра"
 next  kernel     "Переход на точку входа ядра\nEAX = «AOSB», EBX = 0x500 (boot_info)"
 end
 
@@ -300,8 +306,8 @@ proc kernel kernel/kernel.asm kernel_entry "KERNEL.SYS: инициализаци
 | 32-битный защищённый режим, адрес 0x100000. Состояние на входе — include/boot_proto.inc.asm.
 step  kernel_entry "Свой стек; CLD; сохранить EAX и EBX"
 call  con_init   "Консоль: адаптер, размер экрана, курсор BIOS"
-check -          "EAX = «AOSB»?" fail=- "kpanic «not started by the AsmOS loader»"
-check .magic_ok  "Сигнатура boot_info на месте?" fail=- "kpanic «Invalid boot_info structure»"
+check @loader_magic "EAX = «AOSB»?" fail=@bad_magic "kpanic «not started by the AsmOS loader»"
+check .magic_ok  "Сигнатура boot_info на месте?" fail=@bad_boot_info "kpanic «Invalid boot_info structure»"
 step  .boot_info_ok "copy_boot_info: boot_info и карту памяти — из страницы 0 в BSS"
 call  pmm_init   "Физическая память: битовая карта страниц за ядром"
 call  gdt_init   "Своя GDT"
@@ -314,57 +320,57 @@ call  kheap_init "Куча ядра: окно 0x30000000, первые 16 КиБ
 call  vga_init   "VGA: регистры, оставленные BIOS, и шрифт из плоскости 2"
 call  sched_init "Процесс 0 (ядро), планировщик на тике таймера, CR0.EM"
 call  syscall_init "Шлюз INT 80h с DPL 3, обработчик #PF"
-step  -          "Разрешить NMI; STI — прерывания пошли"
+step  @irq_on    "Разрешить NMI; STI — прерывания пошли"
 call  ata_init   "Диски: IDENTIFY, прерывания IRQ 14/15, сторож на тике"
 call  mouse_init "Мышь PS/2: второй порт 8042, сброс, колесо, IRQ 12"
 call  fs_init    "Файловая система: загрузочный раздел FAT16, FAT — в память"
 call  interrupt  "С этого момента в любой момент: прерывание"
-step  -          "[SELFTEST] самопроверка и выход из QEMU"
-step  -          "print_system_info: сведения из boot_info"
+step  @selftest  "[SELFTEST] самопроверка и выход из QEMU"
+step  @sysinfo   "print_system_info: сведения из boot_info"
 next  monitor    "Монитор ядра — командная строка (процесс 0)"
 end
 
 proc con_init kernel/console.inc.asm con_init "con_init — инициализация консоли"
-check con_init   "BDA 463h = 3D4h (цветной адаптер)?" else=- "Монохромный: видеопамять B0000h, CRTC 3B4h"
+check con_init   "BDA 463h = 3D4h (цветной адаптер)?" else=@mono "Монохромный: видеопамять B0000h, CRTC 3B4h"
 step  .size      "Размер экрана из BDA (44Ah, 484h); вне 40..132 × 25..60 — 80×25"
-step  .rows_ok   "Позиция курсора BIOS (450h, 451h)"
+step  @cursor    "Позиция курсора BIOS (450h, 451h)"
 ret   "возврат"
 end
 
 proc gdt_init kernel/gdt.inc.asm gdt_init "gdt_init — своя GDT и TSS"
 | Код 08h и данные 10h кольца 0 (как у загрузчика), код 1Bh и данные 23h кольца 3, TSS 28h. С шага 14 таблица — в BSS: LTR пишет в дескриптор TSS бит «занят».
 step  gdt_init   "Шаблон kernel_gdt → gdt_table (BSS)"
-step  -          "TSS: SS0 = 10h, ESP0 = вершина kernel_stack, карта ввода-вывода — за пределом"
-step  -          "Дескриптор TSS (тип 89h) — в запись 5"
-step  -          "LGDT gdt_ptr"
-step  -          "Дальний переход: перезагрузить CS"
+step  @tss       "TSS: SS0 = 10h, ESP0 = вершина kernel_stack, карта ввода-вывода — за пределом"
+step  @tss_desc  "Дескриптор TSS (тип 89h) — в запись 5"
+step  @lgdt      "LGDT gdt_ptr"
+step  @reload    "Дальний переход: перезагрузить CS"
 step  .reload_cs "DS, ES, FS, GS, SS = 10h; LTR 28h"
 ret   "возврат"
 end
 
 proc idt_init kernel/idt.inc.asm idt_init "idt_init — таблица прерываний"
 loop  .gate      "256 шлюзов прерывания (8Eh): адрес isr_stub_N, селектор 08h"
-step  -          "LIDT"
+step  @lidt      "LIDT"
 ret   "возврат"
 end
 
 proc pic_init kernel/pic.inc.asm pic_init "pic_init — контроллеры 8259"
 | BIOS направил IRQ 0..7 на векторы 08h..0Fh — в защищённом режиме это исключения процессора.
 step  pic_init   "ICW1 (11h): начать инициализацию обоих"
-step  -          "ICW2: базы векторов 20h и 28h"
-step  -          "ICW3: ведомый на линии 2"
-step  -          "ICW4: режим 8086"
-step  -          "Маски: всё закрыто, кроме каскада (IRQ 2)"
+step  @icw2      "ICW2: базы векторов 20h и 28h"
+step  @icw3      "ICW3: ведомый на линии 2"
+step  @icw4      "ICW4: режим 8086"
+step  @masks     "Маски: всё закрыто, кроме каскада (IRQ 2)"
 ret   "возврат"
 end
 
 proc interrupt kernel/idt.inc.asm isr_common "Прерывание: путь от процессора до обработчика"
 | Исключение, IRQ или команда INT. Процессор находит в IDT шлюз и переходит на заглушку isr_stub_N.
 step  -          "Процессор: EFLAGS, CS, EIP (и код ошибки) в стек; IF = 0"
-step  -          "isr_stub_N: фиктивный код ошибки 0 (если нужно) и номер вектора"
+step  @stubs     "isr_stub_N: фиктивный код ошибки 0 (если нужно) и номер вектора"
 step  isr_common "isr_common: DS..GS, PUSHAD — кадр int_frame; DS = ES = 10h"
 call  int_dispatch "Диспетчер, EBX → кадр"
-check -          "Возврат в ядро (CS кадра — кольцо 0)?" else=- "Возврат в программу — точка вытеснения"
+check @ring_check "Возврат в ядро (CS кадра — кольцо 0)?" else=@to_user "Возврат в программу — точка вытеснения"
 call  sched_user_return "Только при возврате в кольцо 3: убит? истёк квант?"
 step  isr_return "isr_return: POPAD, сегменты — из кадра (обработчик мог их изменить)"
 | Сюда же приходит новый процесс: первый sched_switch на него «возвращается» в proc_first_run (точка вытеснения), а оттуда — на isr_return.
@@ -373,9 +379,9 @@ end
 
 proc int_dispatch kernel/idt.inc.asm int_dispatch "int_dispatch — диспетчер прерываний"
 step  int_dispatch "int_counts[вектор]++"
-check -          "Вектор не IRQ (вне 20h..2Fh)?" else=.irq "IRQ — ветка ниже"
-check -          "Обработчик зарегистрирован?" fail=.unhandled "int_panic: исключение в кольце 3 — proc_fault (программа завершается); в ядре — отчёт и останов"
-step  -          "call обработчик (EBX → кадр)"
+check @is_irq    "Вектор не IRQ (вне 20h..2Fh)?" else=.irq "IRQ — ветка ниже"
+check @handler   "Обработчик зарегистрирован?" fail=.unhandled "int_panic: исключение в кольце 3 — proc_fault (программа завершается); в ядре — отчёт и останов"
+step  @call      "call обработчик (EBX → кадр)"
 ret   "возврат в isr_common"
 check .irq       "Не ложное (pic_is_spurious)?" else=.spurious "spurious_irqs++, выйти без EOI"
 call  irq_handlers "Обработчик линии, если зарегистрирован"
@@ -397,7 +403,7 @@ proc kpanic kernel/panic.inc.asm kpanic "kpanic — аварийный оста�
 | Строит в стеке такой же кадр, как прерывание, и печатает его той же подпрограммой, что и отчёт об исключении.
 step  kpanic     "PUSHFD, CLI, CS, адрес возврата, 0, вектор −1, сегменты, PUSHAD"
 step  panic_begin "В графике — vga_panic_text (обратно в текст); красная полоса «KERNEL PANIC»"
-step  -          "Сообщение: kvprintf с аргументами самого kpanic"
+step  @message   "Сообщение: kvprintf с аргументами самого kpanic"
 step  panic_dump_frame "Регистры из кадра, CR0, CR2, CR3, сегменты"
 halt  .stop      "CLI; HLT навсегда"
 end
@@ -409,9 +415,9 @@ end
 proc timer_init kernel/timer.inc.asm timer_init "timer_init — таймер 8254 на 100 Гц"
 | Вход счётчиков 8254 — 1 193 182 Гц. Делитель 11932 даёт 99,9985 Гц: тик 10 мс.
 step  timer_init "CLI на время записи делителя (два байта подряд)"
-step  -          "Управляющее слово 34h: канал 0, младший+старший байт, режим 2"
-step  -          "Делитель 11932: младший байт, затем старший — в порт 40h"
-step  -          "Обработчик IRQ 0 — timer_irq, открыть линию 0"
+step  @mode      "Управляющее слово 34h: канал 0, младший+старший байт, режим 2"
+step  @divisor   "Делитель 11932: младший байт, затем старший — в порт 40h"
+step  @irq       "Обработчик IRQ 0 — timer_irq, открыть линию 0"
 ret   "timer_ready = 1"
 end
 
@@ -419,8 +425,8 @@ proc timer_irq kernel/timer.inc.asm timer_irq "timer_irq — обработчи�
 | Вызывается диспетчером 100 раз в секунду; EOI посылает диспетчер.
 step  timer_irq  "timer_ticks++"
 loop  .hook      "Подписчики на тик: сторож диска (ata_tick), планировщик (sched_tick)"
-check -          "Пора выключать динамик (speaker_off_tick)?" else=.done "Нет — ничего"
-step  -          "speaker_off: сбросить биты 0 и 1 порта 61h"
+check @speaker_check "Пора выключать динамик (speaker_off_tick)?" else=.done "Нет — ничего"
+step  @speaker_off "speaker_off: сбросить биты 0 и 1 порта 61h"
 ret   "возврат"
 end
 
@@ -430,7 +436,7 @@ end
 proc kbd_init kernel/keyboard.inc.asm kbd_init "kbd_init — подготовка клавиатуры"
 loop  .flush     "Выбросить байты, накопленные в 8042 во время загрузки"
 step  .flushed   "Caps / Num / Scroll Lock — из флагов BIOS (BDA 417h)"
-step  -          "Обработчик IRQ 1 — kbd_irq, открыть линию 1"
+step  @irq       "Обработчик IRQ 1 — kbd_irq, открыть линию 1"
 call  kbd_update_leds "Светодиоды — по переключателям"
 ret   "возврат"
 end
@@ -438,33 +444,33 @@ end
 proc kbd_irq kernel/keyboard.inc.asm kbd_irq "kbd_irq — обработчик IRQ 1"
 | Байт из порта 60h — либо ответ клавиатуры на команду, либо скан-код.
 check kbd_irq    "В 8042 есть байт (бит 0 порта 64h)?" else=.done "Нет — ложное срабатывание"
-check -          "Байт не от мыши (бит 5 AUX = 0)?" else=.done "Мыши — оставить для IRQ 12"
-step  -          "Прочитать байт из порта 60h"
-check -          "Не FAh (подтверждение)?" else=.ack "Светодиоды: отправить следующий байт или закончить"
-check -          "Не FEh (повторить)?" else=.resend "Отправить последний байт заново"
-check -          "Не EEh (эхо)?" else=.echo "Запомнить ответ в kbd_last_reply"
-check -          "Не 00h / FFh (ошибка)?" else=.error "kbd_errors++"
+check @aux       "Байт не от мыши (бит 5 AUX = 0)?" else=.done "Мыши — оставить для IRQ 12"
+step  @read      "Прочитать байт из порта 60h"
+check @ack       "Не FAh (подтверждение)?" else=.ack "Светодиоды: отправить следующий байт или закончить"
+check @resend    "Не FEh (повторить)?" else=.resend "Отправить последний байт заново"
+check @echo      "Не EEh (эхо)?" else=.echo "Запомнить ответ в kbd_last_reply"
+check @err       "Не 00h / FFh (ошибка)?" else=.error "kbd_errors++"
 call  kbd_decode "Скан-код — декодеру"
 end
 
 proc kbd_decode kernel/keyboard.inc.asm kbd_decode "kbd_decode — скан-код → событие"
 | Не обращается к оборудованию (кроме светодиодов и Ctrl+Alt+Del): тесты подают ему скан-коды напрямую.
 check kbd_decode "Не хвост последовательности Pause?" else=.not_e1_tail "Отсчитать 5 байт; на последнем — событие KEY_PAUSE"
-check .not_e1_tail "Не E1h?" else=- "Начало Pause: пропустить ещё 5 байт"
-check .not_e1    "Не E0h?" else=- "Префикс: следующий код — с битом 7 (KEY_EXT)"
+check .not_e1_tail "Не E1h?" else=@e1_start "Начало Pause: пропустить ещё 5 байт"
+check .not_e1    "Не E0h?" else=@e0_prefix "Префикс: следующий код — с битом 7 (KEY_EXT)"
 step  .not_e0    "Код = скан-код & 7Fh, отпущена = бит 7"
-check -          "Не «поддельный Shift» (E0 2A / E0 36)?" else=.done "Пропустить"
+check @fake_shift "Не «поддельный Shift» (E0 2A / E0 36)?" else=.done "Пропустить"
 check .key       "Не Shift / Ctrl / Alt?" else=.modifier "Запомнить: нажат или отпущен"
-check -          "Не Caps / Num / Scroll Lock (нажатие)?" else=.toggle "Переключить, обновить светодиоды"
-check -          "Не Ctrl+Alt+Del?" else=.maybe_reboot "system_reboot"
+check @locks     "Не Caps / Num / Scroll Lock (нажатие)?" else=.toggle "Переключить, обновить светодиоды"
+check @reboot_keys "Не Ctrl+Alt+Del?" else=.maybe_reboot "system_reboot"
 call  kbd_translate "Символ по раскладке (только для нажатия)"
 step  .event     "Событие: символ | код << 8 | модификаторы << 16 | отпущена << 31"
 call  kbd_push   "В кольцевой буфер"
 end
 
 proc kbd_translate kernel/keyboard.inc.asm kbd_translate "kbd_translate — код → символ (US)"
-check kbd_translate "Обычная клавиша (без E0h)?" else=- "Только Enter (0Ah) и «/» цифрового блока"
-check .not_ext   "Не цифровой блок 47h..53h?" else=- "Цифра, если Num Lock xor Shift; иначе навигация — без символа"
+check kbd_translate "Обычная клавиша (без E0h)?" else=@ext "Только Enter (0Ah) и «/» цифрового блока"
+check .not_ext   "Не цифровой блок 47h..53h?" else=@numpad "Цифра, если Num Lock xor Shift; иначе навигация — без символа"
 step  .table     "Символ из keymap_normal или keymap_shift"
 step  .caps      "Caps Lock: поменять регистр, если это буква"
 step  .ctrl      "Ctrl + буква → управляющий символ 01h..1Ah"
@@ -473,40 +479,40 @@ end
 
 proc kbd_push kernel/keyboard.inc.asm kbd_push "kbd_push — в кольцевой буфер"
 | Пишет только обработчик прерывания (голова), читает только основной код (хвост) — запрет прерываний не нужен.
-check kbd_push   "Не Ctrl+C при программе на переднем плане?" else=- "proc_kill(foreground); события в буфер не кладём"
+check kbd_push   "Не Ctrl+C при программе на переднем плане?" else=@kill "proc_kill(foreground); события в буфер не кладём"
 check .store     "Буфер не полон (голова + 1 ≠ хвост)?" fail=.full "Событие теряется, kbd_overflows++"
-step  -          "Положить событие, затем сдвинуть голову"
-step  -          "sched_wakeup(kbd_buffer): разбудить ждущих клавиатуру"
+step  @put       "Положить событие, затем сдвинуть голову"
+step  @wakeup    "sched_wakeup(kbd_buffer): разбудить ждущих клавиатуру"
 ret   "возврат"
 end
 
 proc kbd_update_leds kernel/keyboard.inc.asm kbd_update_leds "kbd_update_leds — светодиоды"
 | Конечный автомат: EDh → FAh → байт светодиодов → FAh. Подтверждения обрабатывает kbd_irq.
 step  kbd_update_leds "Байт светодиодов из kbd_locks: Scroll = 1, Num = 2, Caps = 4"
-check -          "Отправка свободна?" else=- "Отметить kbd_led_pending — отправим после текущей"
+check @idle      "Отправка свободна?" else=@pending "Отметить kbd_led_pending — отправим после текущей"
 step  .send      "Отправить EDh; ждать подтверждения (LED_WAIT_CMD)"
 ret   "возврат"
 end
 
 proc kbd_wait_event kernel/keyboard.inc.asm kbd_wait_event "kbd_wait_event — ждать событие"
 loop  .again      "CLI; есть событие (kbd_poll)?"
-check -          "Событие есть?" else=.sleep "kbd_idle_hook (строка состояния); sched_sleep(kbd_buffer, 1 тик или без срока)"
+check @ready     "Событие есть?" else=.sleep "kbd_idle_hook (строка состояния); sched_sleep(kbd_buffer, 1 тик или без срока)"
 ret   "EAX = событие"
 end
 
 proc kbd_readline kernel/keyboard.inc.asm kbd_readline "kbd_readline — чтение строки"
 loop  .next      "kbd_getchar: следующий символ"
-check -          "Не Enter?" else=.enter "Записать 0 в конец, перевод строки, вернуть длину"
-check -          "Не Backspace / Esc?" else=.backspace "Стереть символ (или всю строку): \\b, пробел, \\b"
-check -          "Печатный и есть место?" else=- "Пропустить"
-step  -          "В буфер и на экран"
+check @enter     "Не Enter?" else=.enter "Записать 0 в конец, перевод строки, вернуть длину"
+check @erase     "Не Backspace / Esc?" else=.backspace "Стереть символ (или всю строку): \\b, пробел, \\b"
+check @printable "Печатный и есть место?" else=@skip "Пропустить"
+step  @store     "В буфер и на экран"
 end
 
 proc system_reboot kernel/keyboard.inc.asm system_reboot "system_reboot — перезагрузка"
 step  system_reboot "CLI; дождаться, пока 8042 примет команду"
 step  .ready     "Команда FEh в порт 64h: импульс на линию сброса процессора"
 step  .delay     "Подождать"
-halt  -          "Не сработало: пустая IDT и INT3 — тройная ошибка, сброс"
+halt  @triple_fault "Не сработало: пустая IDT и INT3 — тройная ошибка, сброс"
 end
 
 # ============================================================================
@@ -515,50 +521,50 @@ end
 proc pmm_init kernel/pmm.inc.asm pmm_init "pmm_init — битовая карта физических страниц"
 | Один бит на страницу 4 КиБ: 1 — занята или её нет, 0 — свободна. Одно двойное слово — 32 страницы (128 КиБ).
 loop  .size_loop    "Конец самой верхней usable-области → сколько кадров описывать"
-check .have_memory  "Есть память выше 1 МиБ?" fail=.no_memory "kpanic «No usable memory above 1 MB»"
-step  -             "Карта — сразу за bss_end, с границы страницы"
-check .bitmap_fits  "Карта помещается в память?" fail=- "kpanic «Not enough memory for the page bitmap»"
-step  -             "REP STOSD: все биты = 1 (всё занято)"
+check @above_1mb    "Есть память выше 1 МиБ?" fail=.no_memory "kpanic «No usable memory above 1 MB»"
+step  @bitmap       "Карта — сразу за bss_end, с границы страницы"
+check @fits         "Карта помещается в память?" fail=@no_room "kpanic «Not enough memory for the page bitmap»"
+step  @fill         "REP STOSD: все биты = 1 (всё занято)"
 loop  .free_loop    "Usable-области: BTR для целых страниц внутри, счёт по CF"
 loop  .mark_loop    "Прочие области: BTS для всех задетых страниц (reserved побеждает)"
-step  -             "Занять 0..1 МиБ, ядро и саму карту; подсказка = 0"
+step  @reserve_low  "Занять 0..1 МиБ, ядро и саму карту; подсказка = 0"
 ret   "pmm_free_count, pmm_first_frame готовы"
 end
 
 proc pmm_alloc_page kernel/pmm.inc.asm pmm_alloc_page "pmm_alloc_page — выделить страницу"
 | Инвариант: все двойные слова карты раньше pmm_hint заполнены целиком.
 step  pmm_alloc_page "PUSHFD / CLI: карта не должна меняться посреди поиска"
-check -             "Остались слова после подсказки?" fail=.none "CF = 1: памяти нет"
-loop  -             "REPE SCASD с EAX = 0FFFFFFFFh: пропустить полные слова (32 кадра за сравнение)"
-check -             "Нашлось неполное слово?" fail=.none "CF = 1: памяти нет"
-step  -             "NOT + BSF: номер первого свободного бита"
-step  -             "Подсказка = номер этого слова; BTS — занять; pmm_free_count--"
+check @words_left   "Остались слова после подсказки?" fail=.none "CF = 1: памяти нет"
+loop  @skip_full    "REPE SCASD с EAX = 0FFFFFFFFh: пропустить полные слова (32 кадра за сравнение)"
+check @found        "Нашлось неполное слово?" fail=.none "CF = 1: памяти нет"
+step  @bit          "NOT + BSF: номер первого свободного бита"
+step  @take         "Подсказка = номер этого слова; BTS — занять; pmm_free_count--"
 ret   "EAX = номер кадра × 4096, CF = 0"
 end
 
 proc pmm_free_page kernel/pmm.inc.asm pmm_free_page "pmm_free_page — вернуть страницу"
 call  pmm_check_free "Проверить адрес"
-check .ok           "Адрес допустим?" fail=- "kpanic: не выровнен, вне памяти, ядро, двойное освобождение"
-step  -             "BTR — освободить; pmm_free_count++"
-check -             "Слово раньше подсказки?" else=.done "Нет — подсказка не меняется"
-step  -             "Подсказка = это слово"
+check .ok           "Адрес допустим?" fail=@bad "kpanic: не выровнен, вне памяти, ядро, двойное освобождение"
+step  @release      "BTR — освободить; pmm_free_count++"
+check @hint_check   "Слово раньше подсказки?" else=.done "Нет — подсказка не меняется"
+step  @hint         "Подсказка = это слово"
 ret   "возврат"
 end
 
 proc pmm_check_free kernel/pmm.inc.asm pmm_check_free "pmm_check_free — можно ли освободить"
-check -             "Адрес кратен 4096?" fail=.misaligned "ESI → «not page-aligned»"
-check -             "Кадр меньше pmm_total_frames?" fail=.out_of_range "ESI → «beyond the end of memory»"
-check -             "Кадр не ниже pmm_first_frame?" fail=.kernel "ESI → «low memory or the kernel»"
-check -             "Бит установлен (страница занята)?" fail=.double_free "ESI → «double free»"
+check @aligned      "Адрес кратен 4096?" fail=.misaligned "ESI → «not page-aligned»"
+check @range        "Кадр меньше pmm_total_frames?" fail=.out_of_range "ESI → «beyond the end of memory»"
+check @kernel       "Кадр не ниже pmm_first_frame?" fail=.kernel "ESI → «low memory or the kernel»"
+check @used         "Бит установлен (страница занята)?" fail=.double_free "ESI → «double free»"
 ret   "CF = 0"
 end
 
 proc pmm_alloc_pages kernel/pmm.inc.asm pmm_alloc_pages "pmm_alloc_pages — несколько страниц подряд"
 | Первый подходящий участок (first fit), начиная с подсказки.
-check -             "ECX > 0?" fail=.none "CF = 1"
+check @count        "ECX > 0?" fail=.none "CF = 1"
 loop  .find_start   "Найти свободный кадр: полное слово — пропустить 32 кадра"
 loop  .extend       "Растить участок: пустое слово (0) — сразу +32"
-check -             "Кадр свободен?" else=.busy "Занят — новый кандидат за ним"
+check @free_bit     "Кадр свободен?" else=.busy "Занят — новый кандидат за ним"
 step  .found        "pmm_mark_range: занять ровно ECX кадров"
 ret   "EAX = адрес первого"
 end
@@ -566,9 +572,9 @@ end
 proc timer_get_us kernel/timer.inc.asm timer_get_us "timer_get_us — время в микросекундах"
 | мкс = тики × 10000 + (11932 − счётчик) × 10000 / 11932
 step  timer_get_us  "CLI; защёлкнуть счётчик канала 0 (команда 00h в порт 43h)"
-step  -             "Прочитать младший и старший байт из порта 40h"
-check -             "IRQ 0 висит в IRR и счётчик только начал круг?" else=.compute "Нет — тики верны"
-step  -             "Тик наступил, но не сосчитан: +1"
+step  @read_count   "Прочитать младший и старший байт из порта 40h"
+check @irr          "IRQ 0 висит в IRR и счётчик только начал круг?" else=.compute "Нет — тики верны"
+step  @lost_tick    "Тик наступил, но не сосчитан: +1"
 step  .compute      "Пересчитать в микросекунды"
 ret   "EAX = мкс (32 бита, ~71 минута)"
 end
@@ -578,32 +584,32 @@ end
 # ============================================================================
 proc paging_init kernel/paging.inc.asm paging_init "paging_init — включение страничной организации"
 | Пространство ядра 0..1 ГиБ: физическая память «один в один» (до 768 МиБ), выше — куча ядра.
-check -          "Памяти больше 768 МиБ?" else=.fits "Нет — вся память доступна ядру"
-step  -          "pmm_mark_range: память выше 768 МиБ не раздавать"
+check @above768  "Памяти больше 768 МиБ?" else=.fits "Нет — вся память доступна ядру"
+step  @reserve   "pmm_mark_range: память выше 768 МиБ не раздавать"
 step  .fits      "Каталог страниц — кадр у PMM, обнулить"
-step  .not_below "Докуда отображать: вся память, не меньше 1 МиБ, не больше 768 МиБ"
+step  @identity_end "Докуда отображать: вся память, не меньше 1 МиБ, не больше 768 МиБ"
 loop  .map       "Страницы с 0x1000: vmm_map_page, физический = виртуальный"
-step  .flags     "Образ ядра (.text, .rodata) — без PG_WRITE"
-step  .mapped    "CR3 = каталог"
-check -          "Процессор 486+?" else=.no_wp "386 — бита WP нет"
-step  -          "CR0.WP: «только чтение» и для кольца 0"
+step  @readonly  "Образ ядра (.text, .rodata) — без PG_WRITE"
+step  @cr3       "CR3 = каталог"
+check @cpu486    "Процессор 486+?" else=.no_wp "386 — бита WP нет"
+step  @wp        "CR0.WP: «только чтение» и для кольца 0"
 step  .no_wp     "CR0.PG = 1; JMP — сбросить очередь предвыборки"
 ret   "paging_enabled = 1"
 end
 
 proc vmm_map_page kernel/paging.inc.asm vmm_map_page "vmm_map_page — отобразить страницу"
-check -          "Адреса кратны 4096?" fail=.fail "CF = 1"
+check @aligned   "Адреса кратны 4096?" fail=.fail "CF = 1"
 call  vmm_make_pte "Найти запись таблицы, при необходимости завести таблицу"
-step  -          "PTE = кадр | флаги | P (XCHG — получить старую запись)"
-check -          "Старая запись была действительна?" else=.done "Нет — TLB её не помнит"
+step  @pte       "PTE = кадр | флаги | P (XCHG — получить старую запись)"
+check @was_present "Старая запись была действительна?" else=.done "Нет — TLB её не помнит"
 call  vmm_flush_tlb "Сбросить TLB"
 ret   "CF = 0"
 end
 
 proc vmm_make_pte kernel/paging.inc.asm vmm_make_pte "vmm_make_pte — запись таблицы (с созданием)"
 call  vmm_find_pte "Таблица есть?"
-check -          "Нашлась?" else=.done "Да — готово"
-step  -          "Таблица — новый кадр у PMM, обнулить"
+check @found     "Нашлась?" else=.done "Да — готово"
+step  @new_table "Таблица — новый кадр у PMM, обнулить"
 step  .kernel_space "PDE = таблица | P | W (| U для пространства программ)"
 call  vmm_find_pte "Теперь найдётся"
 ret   "ESI -> PTE"
@@ -612,14 +618,14 @@ end
 proc vmm_find_pte kernel/paging.inc.asm vmm_find_pte "vmm_find_pte — адрес записи таблицы"
 | Таблица доступна по физическому адресу: память отображена «один в один».
 step  vmm_find_pte "PDE = каталог[адрес >> 22]"
-check -          "PDE действительна?" fail=.none "CF = 1: таблицы нет"
+check @present   "PDE действительна?" fail=.none "CF = 1: таблицы нет"
 ret   "ESI = таблица + ((адрес >> 12) & 3FFh) × 4"
 end
 
 proc vmm_flush_tlb kernel/paging.inc.asm vmm_flush_tlb "vmm_flush_tlb — сброс TLB"
 | У 386 нет INVLPG: сбросить можно только весь TLB.
-check -          "Страницы включены и это текущий каталог?" else=.done "Нет — сбрасывать нечего"
-step  -          "MOV CR3, CR3 — TLB пуст"
+check @current   "Страницы включены и это текущий каталог?" else=.done "Нет — сбрасывать нечего"
+step  @reload    "MOV CR3, CR3 — TLB пуст"
 ret   "возврат"
 end
 
@@ -629,49 +635,49 @@ end
 proc kheap_init kernel/heap.inc.asm kheap_init "kheap_init — пустая куча"
 step  kheap_init "heap_end = KHEAP_START (0x30000000)"
 call  kheap_grow "Отобразить KHEAP_INITIAL (16 КиБ): один свободный блок"
-check .ok        "Получилось?" fail=- "kpanic «no memory for the kernel heap»"
+check .ok        "Получилось?" fail=@no_memory "kpanic «no memory for the kernel heap»"
 ret   "возврат"
 end
 
 proc kmalloc kernel/heap.inc.asm kmalloc "kmalloc — выделить блок"
 | Блок: [размер|занят][сигнатура] данные … [размер|занят]. Корзина k — свободные блоки от 2^k до 2^(k+1)−1 байт.
-check -          "1 ≤ ECX ≤ 256 МиБ?" fail=.fail "CF = 1"
-step  -          "Размер блока = данные + 12, вверх до 8, не меньше 24"
+check @range     "1 ≤ ECX ≤ 256 МиБ?" fail=.fail "CF = 1"
+step  @round     "Размер блока = данные + 12, вверх до 8, не меньше 24"
 step  .search    "BSR: класс размера c"
 loop  .scan      "Корзина c: первый блок не меньше нужного"
 check .bigger    "Есть непустая корзина старше c? (маска & −2<<c, BSF)" else=.grow "Нет — расти"
 call  kheap_grow "Отобразить недостающие страницы, искать снова"
 step  .found     "heap_bin_remove: забрать блок из корзины"
-check -          "Остаток ≥ 24 байт?" else=.whole "Нет — отдать блок целиком"
-step  -          "Отрезать: наш блок + свободный остаток в его корзину"
+check @remainder "Остаток ≥ 24 байт?" else=.whole "Нет — отдать блок целиком"
+step  @split     "Отрезать: наш блок + свободный остаток в его корзину"
 ret   "EAX = блок + 8 (данные), CF = 0"
 end
 
 proc kfree kernel/heap.inc.asm kfree "kfree — вернуть блок"
-check -          "EAX = 0?" else=.null "kfree(NULL) — ничего не делать"
+check @null_check "EAX = 0?" else=.null "kfree(NULL) — ничего не делать"
 step  kheap_check_ptr "kheap_check_ptr: сигнатура, размер, метка в конце"
-check .valid     "Да?" fail=- "kpanic: not a heap block / double free / damaged"
-step  -          "Сигнатура = 'FREE' сразу (повторный kfree будет пойман)"
-check -          "Следующий блок свободен?" else=.no_next "Нет"
-step  -          "Влить следующий в наш (убрать его из корзины)"
+check .valid     "Да?" fail=@bad_block "kpanic: not a heap block / double free / damaged"
+step  @mark_free "Сигнатура = 'FREE' сразу (повторный kfree будет пойман)"
+check @next_free "Следующий блок свободен?" else=.no_next "Нет"
+step  @merge_next "Влить следующий в наш (убрать его из корзины)"
 check .no_next   "Предыдущий свободен? (метка прямо перед блоком)" else=.no_prev "Нет"
-step  -          "Влиться в предыдущий"
+step  @merge_prev "Влиться в предыдущий"
 call  heap_trim  "Последний блок больше 64 КиБ — страницы обратно в PMM"
-step  -          "heap_set_free, heap_bin_insert"
+step  @insert    "heap_set_free, heap_bin_insert"
 ret   "возврат"
 end
 
 proc kheap_grow kernel/heap.inc.asm kheap_grow "kheap_grow — расширить кучу"
 step  kheap_grow "Свободный хвост кучи уже есть — нужно только недостающее"
-check -          "Хватит свободных кадров и места в окне?" fail=.fail "CF = 1, куча не меняется"
+check @enough    "Хватит свободных кадров и места в окне?" fail=.fail "CF = 1, куча не меняется"
 loop  .page      "pmm_alloc_page + vmm_map_page — следующая страница окна"
 step  .mapped    "Новая область — свободный блок, слить с хвостом, в корзину"
 ret   "CF = 0"
 end
 
 proc heap_trim kernel/heap.inc.asm heap_trim "heap_trim — отдать хвост"
-check -          "Блок последний и больше 64 КиБ?" else=.done "Нет — ничего"
-step  -          "Новый конец: блок + 24 байта, вверх до страницы, не меньше 16 КиБ кучи"
+check @last      "Блок последний и больше 64 КиБ?" else=.done "Нет — ничего"
+step  @new_end   "Новый конец: блок + 24 байта, вверх до страницы, не меньше 16 КиБ кучи"
 loop  .unmap     "vmm_unmap_page + pmm_free_page с конца"
 ret   "EAX = новый размер блока"
 end
@@ -681,10 +687,10 @@ end
 # ============================================================================
 proc event_wait kernel/event.inc.asm event_wait "event_wait — ждать события"
 | Запрос отправлен, ID события получен; результат принесёт прерывание (event_signal).
-check .if_ok     "Прерывания разрешены?" fail=- "kpanic: событие не наступит никогда"
-step  -          "Срок в тиках (0 — без срока)"
+check .if_ok     "Прерывания разрешены?" fail=@no_irq "kpanic: событие не наступит никогда"
+step  @deadline  "Срок в тиках (0 — без срока)"
 loop  .loop      "CLI; найти событие по ID (ячейка + поколение)"
-check -          "Событие наступило?" else=.sleep "Нет: sched_sleep(ID, остаток срока) — процессор другим процессам"
+check @check     "Событие наступило?" else=.sleep "Нет: sched_sleep(ID, остаток срока) — процессор другим процессам"
 step  .signaled  "Забрать результат, освободить ячейку"
 ret   "EAX = код, CF = код ≠ 0"
 end
@@ -692,15 +698,15 @@ end
 proc event_signal kernel/event.inc.asm event_signal "event_signal — событие произошло"
 | Вызывается из обработчика прерывания.
 call  event_find "Ячейка по ID: совпадает ли поколение"
-check -          "Событие ждёт сигнала?" fail=.twice "CF = 1: отменено или уже сигналено"
-step  -          "Сначала результат, потом состояние SIGNALED"
-step  -          "sched_wakeup(ID): разбудить ждущего"
+check @pending   "Событие ждёт сигнала?" fail=.twice "CF = 1: отменено или уже сигналено"
+step  @result    "Сначала результат, потом состояние SIGNALED"
+step  @wakeup    "sched_wakeup(ID): разбудить ждущего"
 ret   "CF = 0"
 end
 
 proc event_find kernel/event.inc.asm event_find "event_find — ячейка по ID"
 step  event_find "Ячейка = ID & 63"
-check -          "ID в ячейке совпадает и она занята?" fail=.bad "CF = 1: устаревший или неверный ID"
+check @id_match  "ID в ячейке совпадает и она занята?" fail=.bad "CF = 1: устаревший или неверный ID"
 ret   "EDI -> ячейка"
 end
 
@@ -709,48 +715,48 @@ end
 # ============================================================================
 proc ata_init kernel/ata.inc.asm ata_init "ata_init — найти диски"
 loop  .drive     "4 устройства: nIEN = 1, ata_identify"
-step  -          "irq_set_handler(14, 15), timer_add_hook(ata_tick)"
+step  @handlers  "irq_set_handler(14, 15), timer_add_hook(ata_tick)"
 loop  .channel   "Канал с жёстким диском: nIEN = 0, pic_unmask"
 ret   "возврат"
 end
 
 proc ata_identify kernel/ata.inc.asm ata_identify "ata_identify — команда IDENTIFY"
-check -          "Шина не «плавает» (FFh)?" fail=.done "Канала нет"
+check @floating  "Шина не «плавает» (FFh)?" fail=.done "Канала нет"
 step  .master    "Выбрать master/slave, 400 нс; команда ECh"
-check -          "Состояние не 0?" fail=.done "Устройства нет"
+check @status    "Состояние не 0?" fail=.done "Устройства нет"
 loop  .busy      "Ждать снятия BSY (до 2 с по тикам)"
 check .not_busy  "Подпись 14h/EBh в регистрах цилиндра?" fail=.done "ATAPI (CD-ROM): пока не поддержан"
 loop  .drq       "Ждать DRQ"
 step  .read      "REP INSW: 256 слов ответа"
-step  -          "Слово 49 — LBA; 60..61 — размер; 1/3/6 — геометрия; 27..46 — название"
+step  @parse     "Слово 49 — LBA; 60..61 — размер; 1/3/6 — геометрия; 27..46 — название"
 ret   "возврат"
 end
 
 proc ata_submit kernel/ata.inc.asm ata_submit "ata_read / ata_write — запрос в очередь"
 | Возвращает номер события сразу; работу делают IRQ 14/15.
-check -          "Диск есть, 1..256 секторов, не за концом диска?" fail=.no_drive "CF = 1: ATA_E_NODRIVE / RANGE"
-check -          "Место в очереди и событие есть?" fail=.busy "CF = 1: ATA_E_BUSY"
-step  -          "event_alloc; заполнить запрос в хвосте очереди"
-check -          "Драйвер простаивал?" else=.queued "Нет — запрос дождётся очереди"
+check @args      "Диск есть, 1..256 секторов, не за концом диска?" fail=.no_drive "CF = 1: ATA_E_NODRIVE / RANGE"
+check @room      "Место в очереди и событие есть?" fail=.busy "CF = 1: ATA_E_BUSY"
+step  @enqueue   "event_alloc; заполнить запрос в хвосте очереди"
+check @idle      "Драйвер простаивал?" else=.queued "Нет — запрос дождётся очереди"
 call  ata_start  "Запустить"
 ret   "EAX = ID события"
 end
 
 proc ata_start kernel/ata.inc.asm ata_start "ata_start — запустить первый запрос"
-check -          "Канал свободен (нет BSY, DRQ)?" fail=.done "Нет — попробует сторож"
-check -          "Диск понимает LBA?" else=.chs "Нет — ata_lba_to_chs"
+check @channel_free "Канал свободен (нет BSY, DRQ)?" fail=.done "Нет — попробует сторож"
+check @lba_mode  "Диск понимает LBA?" else=.chs "Нет — ata_lba_to_chs"
 step  .device    "Регистры: устройство, число секторов, адрес; команда 20h/30h"
-step  -          "Срок ответа; фаза RUN"
-check -          "Запись?" else=.done "Чтение: дальше — IRQ на каждый сектор"
-step  -          "ata_write_first: дождаться DRQ, отдать первый сектор (REP OUTSW)"
+step  @deadline  "Срок ответа; фаза RUN"
+check @write     "Запись?" else=.done "Чтение: дальше — IRQ на каждый сектор"
+step  @first_sector "ata_write_first: дождаться DRQ, отдать первый сектор (REP OUTSW)"
 ret   "возврат"
 end
 
 proc ata_irq kernel/ata.inc.asm ata_irq "IRQ 14 / 15 — диск готов"
 step  ata_irq    "Прочитать состояние (+7): снимает запрос прерывания"
-check -          "Ждём прерывания от этого канала?" fail=.unexpected "ata_unexpected++"
-check -          "ERR или DF?" fail=.error "ata_complete(ATA_E_DEVICE + регистры)"
-check -          "Чтение?" else=.write "Запись или FLUSH"
+check @ours      "Ждём прерывания от этого канала?" fail=.unexpected "ata_unexpected++"
+check @error     "ERR или DF?" fail=.error "ata_complete(ATA_E_DEVICE + регистры)"
+check @cmd       "Чтение?" else=.write "Запись или FLUSH"
 step  .read      "REP INSW — сектор в буфер; последний — ata_complete(ATA_OK)"
 step  .write     "Сектор записан: ещё есть — REP OUTSW; последний — FLUSH CACHE"
 step  .flush     "Ответ на FLUSH — ata_complete(ATA_OK)"
@@ -764,9 +770,9 @@ ret   "возврат"
 end
 
 proc ata_tick kernel/ata.inc.asm ata_tick "ata_tick — сторож на каждом тике"
-check -          "Есть работа?" else=.done "IDLE — ничего"
+check @phase     "Есть работа?" else=.done "IDLE — ничего"
 step  .start     "WAIT: ata_start ещё раз; канал занят дольше срока — таймаут"
-check -          "RUN / WRITE_DRQ: срок истёк?" fail=.timeout "ATA_E_TIMEOUT; SRST; фаза RESET"
+check @expired   "RUN / WRITE_DRQ: срок истёк?" fail=.timeout "ATA_E_TIMEOUT; SRST; фаза RESET"
 step  .reset     "RESET: BSY снят (или срок вышел) — WAIT, ata_start"
 ret   "возврат"
 end
@@ -776,9 +782,9 @@ end
 # ============================================================================
 proc fs_init kernel/fat.inc.asm fs_init "fs_init — смонтировать раздел"
 step  fs_init    "Прочитать загрузочный сектор раздела (boot_info.part_lba)"
-check -          "BPB разумен: 512 байт в секторе, кластер — степень двойки…" fail=.bad "Сообщение, том не смонтирован"
+check @bpb       "BPB разумен: 512 байт в секторе, кластер — степень двойки…" fail=.bad "Сообщение, том не смонтирован"
 step  .total     "FAT, корень, данные: где лежат; кластеров данных"
-check -          "Кластеров 4085..65524 — FAT16?" fail=.bad "Не FAT16"
+check @fat16     "Кластеров 4085..65524 — FAT16?" fail=.bad "Не FAT16"
 step  .no_label  "Метка и серийный номер тома"
 loop  .fat_chunk "Копия FAT целиком — в кучу (цепочки потом без диска)"
 ret   "fs_mounted = 1"
@@ -787,12 +793,12 @@ end
 proc fs_open kernel/fat.inc.asm fs_open "fs_open — открыть по пути"
 | FILE_ID = (поколение << 5) | ячейка. Имена — без учёта регистра, длинные и короткие.
 call  fs_device_prefix "«/hd0/…» — отбросить префикс диска 0; «/hdN/…» — FS_E_NODEV"
-check -          "Путь от корня (или база = 0)?" else=.walk "Нет — fs_reopen: копия каталога-основы"
+check @absolute  "Путь от корня (или база = 0)?" else=.walk "Нет — fs_reopen: копия каталога-основы"
 call  fs_open_root "Начать с корня"
 loop  .component "Следующий компонент пути; «.» — пропустить, «..» в корне — пропустить"
 check .lookup    "Текущий — каталог?" fail=.notdir "FS_E_NOTDIR"
 call  fs_dir_find_h "Найти имя: курсор на элемент" 
-check -          "Нашли?" fail=.notfound "FS_E_NOTFOUND"
+check @found     "Нашли?" fail=.notfound "FS_E_NOTFOUND"
 call  fs_open_at "Открыть элемент; родителя закрыть"
 step  .done      "Путь кончился"
 ret   "EAX = FILE_ID"
@@ -805,9 +811,9 @@ ret   "EAX = FILE_ID"
 end
 
 proc fs_open_at kernel/fat.inc.asm fs_open_at "fs_open_at — элемент под курсором"
-check -          "Курсор внутри каталога?" fail=.empty "FS_E_EMPTY"
+check @cursor    "Курсор внутри каталога?" fail=.empty "FS_E_EMPTY"
 call  fs_fill    "Новый дескриптор: поля записи, имена"
-check -          "Это каталог?" else=.opened "Файл: позиция 0"
+check @is_dir    "Это каталог?" else=.opened "Файл: позиция 0"
 call  fs_build_index "Указатель нового каталога"
 ret   "EAX = FILE_ID"
 end
@@ -816,8 +822,8 @@ proc fs_build_index kernel/fat.inc.asm fs_build_index "fs_build_index — ука
 | Видимые элементы: файлы, подкаталоги и «..». Элемент — номер короткой записи и первой записи длинного имени.
 step  fs_build_index "Записей не больше, чем вмещают корень или цепочка кластеров"
 loop  .entry     "fs_raw: очередная 32-байтная запись"
-check -          "00h — конец каталога?" fail=.done "Дальше записей нет"
-step  -          "E5h — удалена; 0Fh — длинное имя (запомнить начало); метка тома и «.» — пропустить"
+check @end_mark  "00h — конец каталога?" fail=.done "Дальше записей нет"
+step  @kind      "E5h — удалена; 0Fh — длинное имя (запомнить начало); метка тома и «.» — пропустить"
 step  .visible   "Короткая запись: элемент в указатель"
 ret   "count, курсор = 0"
 end
@@ -825,7 +831,7 @@ end
 proc fs_fill kernel/fat.inc.asm fs_fill "fs_fill — сведения об элементе"
 step  fs_fill    "Короткая запись: атрибуты, даты, кластер, размер"
 step  .size      "fs_format_short: «NAME.EXT» и имя с флагами строчных букв"
-step  -          "Контрольная сумма короткого имени"
+step  @checksum  "Контрольная сумма короткого имени"
 call  fs_read_lfn "Есть длинное имя — собрать"
 ret   "возврат"
 end
@@ -833,32 +839,32 @@ end
 proc fs_read_lfn kernel/fat.inc.asm fs_read_lfn "fs_read_lfn — длинное имя"
 | Части лежат в обратном порядке, по 13 символов UCS-2; старше FFh — '?'.
 loop  .part      "Запись j: атрибут 0Fh, сумма = короткой, номер = n − j"
-check -          "Всё сходится?" fail=.bad "Имя остаётся коротким"
+check @match     "Всё сходится?" fail=.bad "Имя остаётся коротким"
 loop  .char      "13 символов части — на место (номер − 1) × 13"
-step  -          "Имя цело — в дескриптор"
+step  @store     "Имя цело — в дескриптор"
 ret   "возврат"
 end
 
 proc fs_read kernel/fat.inc.asm fs_read "fs_read — чтение файла"
-check -          "Это файл?" fail=.isdir "FS_E_ISDIR"
+check @is_file   "Это файл?" fail=.isdir "FS_E_ISDIR"
 step  .count     "Не дальше конца файла"
 loop  .chunk     "Кластер под позицией: fs_seek_cluster"
-check -          "Позиция на границе сектора и нужен целый сектор?" else=.partial "Часть сектора: через буфер дескриптора"
-step  -          "Целые секторы до конца кластера — ata_read_sync прямо в буфер"
+check @aligned   "Позиция на границе сектора и нужен целый сектор?" else=.partial "Часть сектора: через буфер дескриптора"
+step  @whole     "Целые секторы до конца кластера — ata_read_sync прямо в буфер"
 step  .advance   "Сдвинуть позицию"
 ret   "EAX = прочитано"
 end
 
 proc fs_seek_cluster kernel/fat.inc.asm fs_seek_cluster "fs_seek_cluster — кластер N цепочки"
-check -          "Запомненный кластер не дальше нужного?" else=.from_first "Нет — от первого"
+check @cached    "Запомненный кластер не дальше нужного?" else=.from_first "Нет — от первого"
 loop  .step      "fat_next по копии FAT до нужного номера"
-check -          "Цепочка не кончилась раньше?" fail=.short "FS_E_RANGE / FS_E_CORRUPT"
+check @chain_end "Цепочка не кончилась раньше?" fail=.short "FS_E_RANGE / FS_E_CORRUPT"
 ret   "EAX = кластер"
 end
 
 proc fs_dir_find_h kernel/fat.inc.asm fs_dir_find_h "fs_dir_find — найти имя"
 loop  .next      "fs_fill каждого элемента"
-check -          "Совпадает длинное или короткое имя (без регистра)?" else=.skip "Нет — дальше"
+check @name_eq   "Совпадает длинное или короткое имя (без регистра)?" else=.skip "Нет — дальше"
 step  .found     "Курсор на найденном"
 ret   "CF = 0"
 end
@@ -868,11 +874,11 @@ end
 # ============================================================================
 proc fs_write kernel/fatw.inc.asm fs_write "fs_write — запись в файл"
 | Каждая операция доводится до диска: данные, FAT (обе копии), запись каталога.
-check -          "Файл, не «только чтение»?" fail=.denied "FS_E_ISDIR / FS_E_DENIED"
+check @writable  "Файл, не «только чтение»?" fail=.denied "FS_E_ISDIR / FS_E_DENIED"
 loop  .chunk     "Кластер под позицией"
-check -          "Кластер есть?" else=.first_cluster "Нет — fat_alloc и связать с концом цепочки"
+check @has_cluster "Кластер есть?" else=.first_cluster "Нет — fat_alloc и связать с концом цепочки"
 check .have_cluster "Граница сектора и нужен целый сектор?" else=.partial "Часть: прочитать сектор, изменить, отметить"
-step  -          "Целые секторы до конца кластера — прямо из буфера вызывающего"
+step  @whole     "Целые секторы до конца кластера — прямо из буфера вызывающего"
 step  .advance   "Позиция дальше; за концом — файл вырос"
 call  fat_flush  ".commit: буфер, FAT, затем fs_update_entry (размер, кластер, дата)"
 ret   "EAX = записано (меньше — диск заполнился)"
@@ -881,7 +887,7 @@ end
 proc fat_alloc kernel/fatw.inc.asm fat_alloc "fat_alloc — свободный кластер"
 step  fat_alloc  "От подсказки: за последним выделенным"
 loop  .scan      "REPNE SCASW с AX = 0: свободный элемент FAT"
-check -          "Нашёлся?" fail=.found "Нет — с начала таблицы; и там нет — FS_E_DISKFULL"
+check @found_check "Нашёлся?" fail=.found "Нет — с начала таблицы; и там нет — FS_E_DISKFULL"
 step  .found     "fat_set(кластер, FFFFh); подсказка дальше"
 ret   "EAX = кластер"
 end
@@ -902,34 +908,34 @@ end
 
 proc fs_open_parent kernel/fatw.inc.asm fs_open_parent "fs_open_parent — родитель по пути"
 loop  .scan      "Найти последний разделитель"
-check -          "Путь не пуст и не кончается разделителем?" fail=.badname "FS_E_BADNAME"
+check @nonempty  "Путь не пуст и не кончается разделителем?" fail=.badname "FS_E_BADNAME"
 step  .prefix    "Часть до разделителя — fs_open; разделителя нет — основа"
 ret   "EAX = родитель, ESI -> имя"
 end
 
 proc fs_new_entry kernel/fatw.inc.asm fs_new_entry "fs_new_entry — запись нового элемента"
-check -          "Такого имени ещё нет?" fail=.exists "FS_E_EXISTS"
+check @unique    "Такого имени ещё нет?" fail=.exists "FS_E_EXISTS"
 call  fs_make_names "Короткое имя, флаги регистра, длинное имя"
 call  fs_find_free "Место под записи подряд (подкаталог может вырасти)"
 call  fs_put_entry "Записи длинного имени, затем короткая"
-step  -          "fs_refresh_dirs: открытые копии каталога видят новое"
+step  @refresh   "fs_refresh_dirs: открытые копии каталога видят новое"
 ret   "CF = 0"
 end
 
 proc fs_make_names kernel/fatw.inc.asm fs_make_names "fs_make_names — имена"
 loop  .check     "Символы: не \\ / : * ? \" < > |, длина 1..255"
 step  .checked   "Нет точки или пробела в конце"
-check -          "Годится как 8.3 (заглавными или строчными)?" else=.done "Да — только короткая запись"
-step  -          "Иначе: записей длинного имени = ⌈длина / 13⌉"
-step  -          "fs_make_basis: ОСНОВА (6) и РАСШИРЕНИЕ (3)"
-step  -          "fs_unique_tail: ОСНОВА~N, первое свободное N"
+check @try83     "Годится как 8.3 (заглавными или строчными)?" else=.done "Да — только короткая запись"
+step  @lfn_count "Иначе: записей длинного имени = ⌈длина / 13⌉"
+step  @basis     "fs_make_basis: ОСНОВА (6) и РАСШИРЕНИЕ (3)"
+step  @tail      "fs_unique_tail: ОСНОВА~N, первое свободное N"
 ret   "fs_new_*"
 end
 
 proc fs_find_free kernel/fatw.inc.asm fs_find_free "fs_find_free — место в каталоге"
 loop  .entry     "Запись свободна (00h или E5h)? — участок растёт"
-check -          "Каталог кончился?" else=.have "Нет"
-check -          "Это корень?" fail=.dirfull "FS_E_DIRFULL"
+check @ended     "Каталог кончился?" else=.have "Нет"
+check @root      "Это корень?" fail=.dirfull "FS_E_DIRFULL"
 call  fs_grow_dir "Подкаталог: обнулённый кластер в цепочку"
 step  .found     "Участок нужной длины"
 ret   "EAX = первая запись"
@@ -937,7 +943,7 @@ end
 
 proc fs_grow_dir kernel/fatw.inc.asm fs_grow_dir "fs_grow_dir — каталог растёт"
 call  fat_alloc  "Новый кластер"
-step  -          "fs_zero_cluster: обнулить на диске (иначе мусор — «записи»)"
+step  @zero      "fs_zero_cluster: обнулить на диске (иначе мусор — «записи»)"
 loop  .walk      "Последний кластер цепочки"
 call  fat_flush  "Связать и записать FAT"
 ret   "CF = 0"
@@ -946,7 +952,7 @@ end
 proc fs_put_entry kernel/fatw.inc.asm fs_put_entry "fs_put_entry — записать элемент"
 loop  .lfn       "Записи длинного имени: номер части, сумма, 13 символов UCS-2"
 step  .short     "Короткая запись: имя, атрибуты, даты RTC, кластер, размер"
-step  -          "fs_buf_flush — сектор(ы) каталога на диск"
+step  @flush     "fs_buf_flush — сектор(ы) каталога на диск"
 ret   "EAX = номер короткой записи"
 end
 
@@ -963,9 +969,9 @@ end
 proc fs_remove kernel/fatw.inc.asm fs_remove "fs_remove — удалить"
 | Сначала записи каталога (E5h), потом FAT: сбой оставит потерянные кластеры, а не запись на свободные.
 call  fs_open_parent "Родитель и имя"
-check .find      "Не «.» и не «..»?" fail=.denied "FS_E_DENIED"
-check -          "Найден, не «только чтение», не открыт?" fail=.busy "FS_E_NOTFOUND / DENIED / BUSY"
-check -          "Каталог пуст (только «..»)?" fail=.notempty "FS_E_NOTEMPTY"
+check @dots      "Не «.» и не «..»?" fail=.denied "FS_E_DENIED"
+check @checks    "Найден, не «только чтение», не открыт?" fail=.busy "FS_E_NOTFOUND / DENIED / BUSY"
+check @empty_dir "Каталог пуст (только «..»)?" fail=.notempty "FS_E_NOTEMPTY"
 loop  .mark      "Короткая запись и записи длинного имени — E5h"
 call  fat_flush  "Освободить цепочку, FAT на диск"
 ret   "CF = 0"
@@ -985,7 +991,7 @@ end
 proc fsck_dir kernel/fsck.inc.asm fsck_dir "fsck_dir — каталог рекурсивно"
 loop  .entry     "Каждый элемент: fs_dir_info"
 step  .not_parent "«..» — на родителя?"
-step  -          "Файл: длина цепочки = ⌈размер / кластер⌉"
+step  @file_chain "Файл: длина цепочки = ⌈размер / кластер⌉"
 step  .dir       "Подкаталог: цепочка не пуста"
 call  fsck_dir   "Внутрь (глубина до 16)"
 ret   "возврат"
@@ -999,9 +1005,9 @@ proc monitor kernel/monitor.inc.asm monitor "monitor — монитор ядра
 step  monitor    "kbd_idle_hook = status_update (часы и переключатели в углу экрана)"
 step  .loop      "Приглашение «> »"
 call  kbd_readline "Прочитать строку"
-step  -          "Пропустить пробелы; пустая строка — снова"
+step  @skip      "Пропустить пробелы; пустая строка — снова"
 loop  .find      "Искать первое слово в таблице команд (match_word)"
-check -          "Команда найдена?" fail=.unknown "«Unknown command»"
+check @table_end "Команда найдена?" fail=.unknown "«Unknown command»"
 step  .found     "Взять fs_lock (кроме run), вызвать подпрограмму команды (ESI → аргументы), отпустить"
 call  cmd_run      "run — запустить программу"
 call  cmd_gfx      "gfx — графика 640×480×16"
@@ -1037,7 +1043,7 @@ proc cmd_sector kernel/disktest.inc.asm cmd_sector "sector — чтение се
 step  .offset_ok "kmalloc(512) — буфер"
 call  ata_submit "ata_read: запрос в очередь, ID события"
 call  event_wait "Ждать события"
-step  -          "Время ответа; dump_256 — половина сектора"
+step  @timing    "Время ответа; dump_256 — половина сектора"
 ret   "kfree(буфер)"
 end
 
@@ -1057,7 +1063,7 @@ proc cmd_vm kernel/monitor.inc.asm cmd_vm "vm — отображения кат�
 loop  .count     "Сколько таблиц страниц"
 loop  .dir       "Каждая запись каталога; нет таблицы — закрыть участок"
 loop  .page      "Каждая PTE: vm_add_page продолжает или начинает участок"
-step  -          "vm_flush_run: строка «виртуальные — физические — права — размер»"
+step  @flush     "vm_flush_run: строка «виртуальные — физические — права — размер»"
 ret   "возврат"
 end
 
@@ -1080,7 +1086,7 @@ proc cmd_membench kernel/membench.inc.asm cmd_membench "membench — сравн�
 step  cmd_membench "Выделить страницы под снимок карты"
 step  .have_buffer "bench_save: снимок карты, счётчика и подсказки"
 loop  .method      "Для каждого способа: bench_restore, bench_run (K выделений, timer_get_us)"
-step  -            "Сравнить сумму адресов с первым способом"
+step  @compare     "Сравнить сумму адресов с первым способом"
 step  .finish      "bench_cleanup: вернуть карту, освободить снимок"
 ret   "Таблица: время, нс на страницу, ускорение"
 end
@@ -1092,34 +1098,34 @@ end
 proc sched_init kernel/sched.inc.asm sched_init "sched_init — процесс 0 и планировщик"
 | Процесс 0 — само ядро: монитор и самопроверка, кольцо 0, каталог ядра, стек kernel_stack.
 step  sched_init "proc0: pid 0, RUNNING, каталог ядра, дескрипторы 0..2 — клавиатура и консоль"
-step  -          "procs[0] = cur_proc = proc0; next_pid = 1"
-step  -          "timer_add_hook(sched_tick)"
-step  -          "CR0.EM = 1: команды FPU — #NM (состояние FPU не сохраняется)"
+step  @procs     "procs[0] = cur_proc = proc0; next_pid = 1"
+step  @tick_hook "timer_add_hook(sched_tick)"
+step  @fpu_off   "CR0.EM = 1: команды FPU — #NM (состояние FPU не сохраняется)"
 ret   "возврат"
 end
 
 proc schedule kernel/sched.inc.asm schedule "schedule — отдать процессор"
 | Круговой обход таблицы: следующий готовый после текущего, сам текущий — последним.
 step  schedule   "PUSHFD, CLI; sched_reap: убрать зомби без родителя"
-check -          "Текущий ещё RUNNING?" else=.pick "Спит или завершился — остаётся как есть"
-step  -          "Текущий → READY"
+check @running   "Текущий ещё RUNNING?" else=.pick "Спит или завершился — остаётся как есть"
+step  @ready     "Текущий → READY"
 loop  .next      "Следующий слот по кругу: READY?"
-check -          "Готовый нашёлся?" else=- "Никого: STI; HLT до прерывания; снова искать"
+check @exhausted "Готовый нашёлся?" else=@idle "Никого: STI; HLT до прерывания; снова искать"
 step  .found     "Выбранный → RUNNING, квант 5 тиков"
-check -          "Это другой процесс?" else=.same "Тот же — продолжаем"
+check @other     "Это другой процесс?" else=.same "Тот же — продолжаем"
 call  sched_switch "Переключиться"
-step  -          "(вернулись — нас снова выбрали) sched_reap"
+step  @reap      "(вернулись — нас снова выбрали) sched_reap"
 ret   "POPFD — IF как был"
 end
 
 proc sched_switch kernel/sched.inc.asm sched_switch "sched_switch — программное переключение"
 | Аппаратное переключение задач не используется. Всё состояние кольца 3 — в кадре прерывания на стеке ядра процесса.
 step  sched_switch "PUSH EBP, EBX, ESI, EDI; сохранить ESP в старом proc"
-step  -          "cur_proc = новый"
-check -          "Каталог другой?" else=.same_dir "Не трогать CR3 (TLB не сбрасывается)"
-step  -          "CR3 = каталог нового процесса"
+step  @cur       "cur_proc = новый"
+check @dir_check "Каталог другой?" else=.same_dir "Не трогать CR3 (TLB не сбрасывается)"
+step  @cr3       "CR3 = каталог нового процесса"
 step  .same_dir  "TSS.ESP0 = вершина стека ядра нового"
-step  -          "ESP = сохранённый ESP нового; POP EDI, ESI, EBX, EBP"
+step  @esp       "ESP = сохранённый ESP нового; POP EDI, ESI, EBX, EBP"
 ret   "RET — туда, где новый когда-то вызвал sched_switch (новый — в proc_first_run)"
 end
 
@@ -1134,96 +1140,96 @@ end
 proc sched_wakeup kernel/sched.inc.asm sched_wakeup "sched_wakeup — разбудить канал"
 | Можно из обработчика прерывания.
 loop  .next      "Все процессы: BLOCKED на этом канале?"
-step  -          "→ READY, WAKE_SIGNAL; need_resched = 1"
+step  @ready     "→ READY, WAKE_SIGNAL; need_resched = 1"
 ret   "возврат"
 end
 
 proc sched_tick kernel/sched.inc.asm sched_tick "sched_tick — тик таймера (IRQ 0)"
 check sched_tick "Процессор занят (текущий RUNNING)?" else=.idle "sched_idle_ticks++"
-step  -          "ticks++ процессу; квант−−; кончился — need_resched = 1"
+step  @slice     "ticks++ процессу; квант−−; кончился — need_resched = 1"
 loop  .next      "Спящие со сроком: срок вышел?"
-step  -          "→ READY, WAKE_TIMEOUT; need_resched = 1"
+step  @timeout   "→ READY, WAKE_TIMEOUT; need_resched = 1"
 ret   "возврат (переключение — при возврате процесса в кольцо 3)"
 end
 
 proc sched_user_return kernel/sched.inc.asm sched_user_return "sched_user_return — точка вытеснения"
 | Ядро не вытесняемое: процесс меняется только здесь (на пути в кольцо 3) или когда сам засыпает.
-check sched_user_return "Процесс не убит?" fail=- "proc_exit(−1)"
-check .resched   "need_resched = 0?" else=- "schedule, потом проверить снова"
+check sched_user_return "Процесс не убит?" fail=@killed "proc_exit(−1)"
+check .resched   "need_resched = 0?" else=@reschedule "schedule, потом проверить снова"
 ret   "возврат к IRETD"
 end
 
 proc proc_spawn kernel/sched.inc.asm proc_spawn "proc_spawn — создать процесс"
 | После exec_open процесс уже не засыпает: таблицу процессов никто не изменит посередине.
 call  exec_open  "Найти образ: встроенный или файл (единственный шаг, где можно уснуть)"
-check -          "Найден?" fail=.fail_code "E_NOPROC / код fs"
+check @found     "Найден?" fail=.fail_code "E_NOPROC / код fs"
 call  pe_check   "Проверить заголовки PE"
-check -          "Годится для AsmOS?" fail=.noexec "E_NOEXEC"
+check @pe_ok     "Годится для AsmOS?" fail=.noexec "E_NOEXEC"
 loop  .slot      "Свободный слот в таблице procs (1..31)"
 step  .have_slot "proc — kzalloc"
-step  -          "Каталог: записи 0..255 (ядро) — копия каталога ядра, 256..1023 — пусто"
+step  @page_dir  "Каталог: записи 0..255 (ядро) — копия каталога ядра, 256..1023 — пусто"
 call  pe_map     "Заголовки и секции — в кадры с USER_BASE; brk = конец образа"
-step  -          "Страница стека под USER_STACK_TOP"
-step  -          "Стек ядра: 2 страницы подряд (pmm_alloc_pages)"
-step  -          "На нём кадр прерывания: EIP = точка входа PE, CS = 1Bh, EFLAGS = IF, ESP = USER_STACK_TOP, SS = DS = 23h"
-step  -          "Под ним кадр sched_switch: 4 нуля и адрес proc_first_run"
-step  -          "Дескрипторы 0..2, имя, родитель; pid; READY; в таблицу"
-step  -          "exec_close: буфер файла — в кучу"
+step  @user_stack "Страница стека под USER_STACK_TOP"
+step  @kstack    "Стек ядра: 2 страницы подряд (pmm_alloc_pages)"
+step  @iret_frame "На нём кадр прерывания: EIP = точка входа PE, CS = 1Bh, EFLAGS = IF, ESP = USER_STACK_TOP, SS = DS = 23h"
+step  @switch_frame "Под ним кадр sched_switch: 4 нуля и адрес proc_first_run"
+step  @fds       "Дескрипторы 0..2, имя, родитель; pid; READY; в таблицу"
+step  @release   "exec_close: буфер файла — в кучу"
 ret   "EAX = pid"
 end
 
 proc proc_exit kernel/sched.inc.asm proc_exit "proc_exit — завершить текущий процесс"
 step  proc_exit  "exit_code; STI"
 loop  .fd        "fs_lock: закрыть открытые файлы"
-step  -          "wm_proc_exit: убрать окна процесса"
-step  -          "proc_free_user: кадры и таблицы программы — в PMM"
+step  @windows   "wm_proc_exit: убрать окна процесса"
+step  @free_user "proc_free_user: кадры и таблицы программы — в PMM"
 loop  .child     "Потомки — сироты: родитель 0, autoreap"
-step  -          "Был на переднем плане — клавиатура монитору"
-step  -          "Фоновый (autoreap) — сообщить код возврата"
+step  @foreground "Был на переднем плане — клавиатура монитору"
+step  @autoreap  "Фоновый (autoreap) — сообщить код возврата"
 step  .zombie    "ZOMBIE; sched_wakeup(адрес proc) — будит родителя"
 call  schedule   "Навсегда"
 end
 
 proc proc_wait kernel/sched.inc.asm proc_wait "proc_wait — дождаться потомка"
 check proc_wait  "Процесс есть?" fail=.noproc "E_NOPROC"
-check -          "Он наш потомок?" fail=.notchild "E_NOTCHILD"
+check @child_check "Он наш потомок?" fail=.notchild "E_NOTCHILD"
 loop  .check     "CLI; уже ZOMBIE?"
-check -          "Нас не убивают?" fail=.intr "E_INTR"
-step  -          "sched_sleep(адрес потомка)"
+check @killed    "Нас не убивают?" fail=.intr "E_INTR"
+step  @sleep     "sched_sleep(адрес потомка)"
 step  .zombie    "Забрать код; proc_free: каталог, стек ядра, proc"
 ret   "EAX = код возврата"
 end
 
 proc proc_kill kernel/sched.inc.asm proc_kill "proc_kill — убить процесс"
 check proc_kill  "Не процесс 0?" fail=.denied "E_DENIED"
-step  -          "killed = 1"
-check -          "Спит?" else=.done "Завершится сам на пути в кольцо 3"
-step  -          "Разбудить: → READY"
+step  @mark      "killed = 1"
+check @blocked   "Спит?" else=.done "Завершится сам на пути в кольцо 3"
+step  @wake      "Разбудить: → READY"
 ret   "возврат"
 end
 
 proc page_fault kernel/sched.inc.asm page_fault "page_fault — обработчик #PF"
 check page_fault "Адрес в пространстве ядра (< 1 ГиБ)?" else=.user_space "Пространство программы — ниже"
-check -          "В каталоге процесса записи нет, а в каталоге ядра есть?" fail=.fatal "Настоящая ошибка"
-step  -          "Скопировать запись каталога ядра (куча выросла после создания процесса)"
+check @sync_check "В каталоге процесса записи нет, а в каталоге ядра есть?" fail=.fatal "Настоящая ошибка"
+step  @copy_pde  "Скопировать запись каталога ядра (куча выросла после создания процесса)"
 ret   "Повторить команду"
 check .user_space "Страницы нет и адрес в области стека (1 МиБ под USER_STACK_TOP)?" fail=.fatal "Настоящая ошибка"
-step  -          "user_grow_stack: обнулённая страница"
+step  @grow_stack "user_grow_stack: обнулённая страница"
 ret   "Повторить команду"
-check .fatal     "Ошибка в кольце 3?" else=- "int_panic — ошибка ядра"
+check .fatal     "Ошибка в кольце 3?" else=@kernel_error "int_panic — ошибка ядра"
 call  proc_fault "Завершить программу"
 end
 
 proc proc_fault kernel/sched.inc.asm proc_fault "proc_fault — исключение в программе"
 step  proc_fault "«[pid имя] killed: #XX at EIP …, address …»"
-step  -          "Код возврата 80h + вектор"
+step  @exit_code "Код возврата 80h + вектор"
 next  proc_exit  "proc_exit"
 end
 
 proc fs_lock_acquire kernel/sched.inc.asm fs_lock_acquire "fs_lock — блокировка файловой системы"
 | Процесс может уснуть посреди операции fs (ждёт диск), а её буферы общие.
 loop  .again     "CLI; владелец есть?"
-step  -          "Да — sched_sleep(fs_lock_owner)"
+step  @sleep     "Да — sched_sleep(fs_lock_owner)"
 step  .take      "Нет — владелец = текущий процесс"
 ret   "fs_lock_release: владелец = 0, sched_wakeup"
 end
@@ -1233,16 +1239,16 @@ end
 # ============================================================================
 proc syscall_init kernel/syscall.inc.asm syscall_init "syscall_init — шлюз и #PF"
 step  syscall_init "Обработчик вектора 80h — syscall_entry"
-step  -          "Тип шлюза 80h — EEh (DPL 3): INT 80h разрешена кольцу 3"
-step  -          "Обработчик вектора 14 — page_fault"
+step  @dpl3      "Тип шлюза 80h — EEh (DPL 3): INT 80h разрешена кольцу 3"
+step  @pf        "Обработчик вектора 14 — page_fault"
 ret   "возврат"
 end
 
 proc syscall_entry kernel/syscall.inc.asm syscall_entry "syscall_entry — INT 80h"
 | Процессор уже на стеке ядра процесса (TSS.ESP0); кадр — как у любого прерывания.
 check syscall_entry "EAX < SYS_COUNT?" fail=.bad "EAX = −E_BADCALL"
-step  -          "Аргументы из кадра: EBX, ECX, EDX, ESI, EDI"
-step  -          "STI: вызов может ждать"
+step  @args      "Аргументы из кадра: EBX, ECX, EDX, ESI, EDI"
+step  @sti       "STI: вызов может ждать"
 call  sys_write  "call sys_table[EAX], например write"
 call  sys_read   "или read"
 call  sys_win_draw "или рисование в окне"
@@ -1250,7 +1256,7 @@ call  sys_win_event "или ожидание события окна"
 call  sys_spawn  "или запуск программы (шаг 19: с каналом / в фоне)"
 call  sys_pipe   "или канал"
 call  pipe_write "(запись в канал — из sys_write)"
-step  -          "CF = 1 — результат = −код"
+step  @error     "CF = 1 — результат = −код"
 step  .ok        "Результат — в EAX кадра"
 ret   "возврат в isr_common (там — точка вытеснения)"
 end
@@ -1258,14 +1264,14 @@ end
 proc user_check kernel/syscall.inc.asm user_check "user_check — проверка указателя программы"
 check user_check "Буфер целиком в [USER_BASE, USER_STACK_TOP)?" fail=.fail "CF = 1"
 loop  .page      "Каждая страница: vmm_translate по каталогу процесса"
-check -          "Отображена?" else=- "user_grow_stack: в области стека — отобразить; иначе CF = 1"
+check @mapped    "Отображена?" else=@grow "user_grow_stack: в области стека — отобразить; иначе CF = 1"
 check .present   "U/S и (если ядро пишет) R/W?" fail=.fail "CF = 1"
 ret   "CF = 0"
 end
 
 proc sys_write kernel/syscall.inc.asm sys_write "sys_write — запись"
 call  user_check "fd_get, проверить буфер"
-check -          "Консоль?" else=- "Канал (fd_is_pipe) — pipe_write; иначе файл: fs_lock; порциями по 4 КиБ программа → sys_bounce → fs_write"
+check @is_console "Консоль?" else=@pipe_or_file "Канал (fd_is_pipe) — pipe_write; иначе файл: fs_lock; порциями по 4 КиБ программа → sys_bounce → fs_write"
 step  .console   "con_putc по байту"
 ret   "EAX = записано"
 end
@@ -1273,19 +1279,19 @@ end
 proc sys_read kernel/syscall.inc.asm sys_read "sys_read — чтение"
 | Диск пишет данные из обработчика IRQ — возможно, при чужом CR3. Поэтому файл читается в буфер ядра, а в буфер программы копирует сам процесс.
 call  user_check "fd_get, проверить буфер (запись)"
-check -          "Клавиатура?" else=- "Канал — pipe_read (не ждёт: сколько есть); иначе файл: fs_lock; fs_read → sys_bounce → программа"
+check @is_keyboard "Клавиатура?" else=@pipe_or_file "Канал — pipe_read (не ждёт: сколько есть); иначе файл: fs_lock; fs_read → sys_bounce → программа"
 loop  .kbd_next  "CLI; kbd_poll: символы нажатий — в буфер"
-check .kbd_empty "Хоть один символ есть?" else=- "Убит — E_INTR; не передний план — E_DENIED; иначе sched_sleep(kbd_buffer)"
+check .kbd_empty "Хоть один символ есть?" else=@wait "Убит — E_INTR; не передний план — E_DENIED; иначе sched_sleep(kbd_buffer)"
 ret   "EAX = прочитано"
 end
 
 proc sys_spawn kernel/syscall.inc.asm sys_spawn "SYS_SPAWN — запустить программу"
 | ECX — режим: 0 — родитель ждёт (SYS_WAIT), вывод на консоль; fd канала (конец для чтения) — вывод потомка в канал; SPAWN_DETACHED — потомка уберёт ядро.
 check sys_spawn  "ECX — fd канала?" else=.name "0 или SPAWN_DETACHED"
-step  -          "fd_get, fd_is_pipe: канал, конец — для чтения (иначе E_BADFD)"
+step  @pipe_fd   "fd_get, fd_is_pipe: канал, конец — для чтения (иначе E_BADFD)"
 step  .name      "Имя — в ядро (user_strcpy)"
 call  proc_spawn "Процесс: путь от корня, родитель — вызывающий; DETACHED — autoreap"
-step  -          "Канал: STDOUT и STDERR потомка = канал | PIPE_WRITE, writers += 2 (потомок ещё не выполнялся)"
+step  @pipe_out  "Канал: STDOUT и STDERR потомка = канал | PIPE_WRITE, writers += 2 (потомок ещё не выполнялся)"
 ret   "EAX = pid"
 end
 
@@ -1298,8 +1304,8 @@ end
 
 proc pipe_write kernel/pipe.inc.asm pipe_write "pipe_write — запись в канал"
 loop  .next      "Байт за байтом"
-check -          "Читателей нет?" else=- "Данные выбрасываются (как SIGPIPE, но без сигнала)"
-check -          "Место есть?" else=- "sched_sleep(канал); убит — E_INTR"
+check @readers   "Читателей нет?" else=@discard "Данные выбрасываются (как SIGPIPE, но без сигнала)"
+check @room      "Место есть?" else=@full "sched_sleep(канал); убит — E_INTR"
 step  .put       "Байт в буфер; голова++"
 step  .ok        "sched_wakeup(канал) — читателю"
 ret   "EAX = записано"
@@ -1308,10 +1314,10 @@ end
 proc cmd_run kernel/proccmd.inc.asm cmd_run "run — запустить программу"
 step  cmd_run    "Имя или путь (можно в кавычках); «&» — в фоне"
 call  proc_spawn "Создать процесс: путь — от текущего каталога монитора (родитель — ядро; фоновый — autoreap)"
-check -          "Без &?" else=- "«[pid] started in background», монитор работает дальше"
+check @background "Без &?" else=@started "«[pid] started in background», монитор работает дальше"
 step  .foreground "foreground = pid: клавиатура и Ctrl+C — программе"
 call  proc_wait  "Монитор спит, пока программа работает"
-step  -          "foreground = 0; «[pid] exited with code N»"
+step  @exited    "foreground = 0; «[pid] exited with code N»"
 ret   "возврат"
 end
 
@@ -1319,7 +1325,7 @@ proc fs_device_prefix kernel/fat.inc.asm fs_device_prefix "fs_device_prefix — 
 check fs_device_prefix "Путь абсолютный и начинается с «/hd» + цифры + разделитель?" else=.none "Нет — путь как есть («/hdd», «/hd0x» — обычные имена)"
 step  .digit     "Номер диска"
 check .digits_end "Номер 0?" fail=.nodev "FS_E_NODEV"
-step  -          "Отбросить «/hd0»; остался пустой путь — «/»"
+step  @strip     "Отбросить «/hd0»; остался пустой путь — «/»"
 ret   "ESI -> путь без префикса"
 end
 
@@ -1328,9 +1334,9 @@ end
 # ============================================================================
 proc exec_open kernel/exec.inc.asm exec_open "exec_open — найти образ программы"
 check exec_open  "В имени нет «/»?" else=.file "Только файл"
-step  -          "prog_find: встроенная программа с таким именем? (таблица prog_table)"
-check -          "Нашлась?" else=.file "Нет — искать файл"
-step  -          "Образ — прямо в памяти ядра (INCBIN), буфер не наш"
+step  @builtin   "prog_find: встроенная программа с таким именем? (таблица prog_table)"
+check @found     "Нашлась?" else=.file "Нет — искать файл"
+step  @image     "Образ — прямо в памяти ядра (INCBIN), буфер не наш"
 ret   "EAX -> образ, ECX = размер, EDX = 0"
 step  .file      "fs_lock (если ещё не наш)"
 call  exec_find_file "Открыть файл, перебирая варианты пути"
@@ -1341,33 +1347,33 @@ end
 
 proc exec_find_file kernel/exec.inc.asm exec_find_file "exec_find_file — варианты пути"
 step  exec_find_file "1. Путь как есть (относительный — от каталога-основы)"
-check -          "Открылся?" else=- "Ошибка, но не «нет файла» — вернуть её"
-step  -          "2. Путь + «.EXE», если в последнем компоненте нет точки"
+check @opened    "Открылся?" else=@other_error "Ошибка, но не «нет файла» — вернуть её"
+step  @add_exe   "2. Путь + «.EXE», если в последнем компоненте нет точки"
 step  .no_ext    "3. Имя без «/»: /BIN/имя, /BIN/имя.EXE"
-check -          "Хоть один открылся?" fail=.noproc "E_NOPROC"
+check @last_try  "Хоть один открылся?" fail=.noproc "E_NOPROC"
 ret   "EAX = FILE_ID"
 end
 
 proc exec_read_file kernel/exec.inc.asm exec_read_file "exec_read_file — файл в память"
 step  exec_read_file "fs_info: тип и размер"
-check -          "Обычный файл, не пустой, не больше 1 МиБ?" fail=.close_err "E_NOEXEC (причина — в pe_check_reason)"
-step  -          "kmalloc; fs_read в буфер ядра (IRQ диска пишет туда при любом CR3)"
-check -          "Прочитано столько, сколько сказано?" fail=.short "FS_E_IO"
+check @kind      "Обычный файл, не пустой, не больше 1 МиБ?" fail=.close_err "E_NOEXEC (причина — в pe_check_reason)"
+step  @read      "kmalloc; fs_read в буфер ядра (IRQ диска пишет туда при любом CR3)"
+check @length    "Прочитано столько, сколько сказано?" fail=.short "FS_E_IO"
 ret   "fs_close; EAX -> буфер, ECX = размер"
 end
 
 proc pe_check kernel/exec.inc.asm pe_check "pe_check — можно ли загрузить образ"
 | Файл может быть каким угодно: каждое поле, по которому считаются адреса, проверяется на выход за файл и за образ.
 check pe_check   "Не меньше 64 байт и «MZ»?" fail=.fail "«no MZ signature»"
-check -          "e_lfanew внутри файла и там «PE\0\0»?" fail=.fail "«no PE signature»"
-check -          "COFF: i386, EXECUTABLE, не DLL, Optional Header PE32, 1..16 секций?" fail=.fail "причина — в pe_check_reason"
-check -          "Таблица секций — в файле и в заголовках?" fail=.fail "«section table out of …»"
-check -          "ImageBase = 0x40000000, SectionAlignment = 4096, FileAlignment 512..4096, подсистема NATIVE?" fail=.fail "релокаций нет — только по базе"
-check -          "SizeOfHeaders ≤ страницы, SizeOfImage кратен странице и ≤ 16 МиБ?" fail=.fail "«image too large» и т. п."
-check -          "Таблица импорта пуста?" fail=.fail "«imports are not supported»"
+check @pe_sig    "e_lfanew внутри файла и там «PE\0\0»?" fail=.fail "«no PE signature»"
+check @coff      "COFF: i386, EXECUTABLE, не DLL, Optional Header PE32, 1..16 секций?" fail=.fail "причина — в pe_check_reason"
+check @table     "Таблица секций — в файле и в заголовках?" fail=.fail "«section table out of …»"
+check @opt       "ImageBase = 0x40000000, SectionAlignment = 4096, FileAlignment 512..4096, подсистема NATIVE?" fail=.fail "релокаций нет — только по базе"
+check @sizes     "SizeOfHeaders ≤ страницы, SizeOfImage кратен странице и ≤ 16 МиБ?" fail=.fail "«image too large» и т. п."
+check @imports   "Таблица импорта пуста?" fail=.fail "«imports are not supported»"
 loop  .section   "Секции: RVA кратен странице, по возрастанию, внутри SizeOfImage; данные — внутри файла (без переполнения)"
 loop  .entry     "Точка входа — внутри секции с MEM_EXECUTE?"
-check -          "Нашлась?" fail=.fail "«entry point not in an executable section»"
+check @no_entry  "Нашлась?" fail=.fail "«entry point not in an executable section»"
 ret   "CF = 0; EBX -> Optional Header, EDI -> секции, EDX = их число"
 end
 
@@ -1375,9 +1381,9 @@ proc pe_map kernel/exec.inc.asm pe_map "pe_map — образ в адресно�
 | Как у Windows: заголовки — по ImageBase, секции — по своим RVA. Права — по флагам секции.
 step  pe_map     "Страница по базе 0x40000000 — копия заголовков, только чтение"
 loop  .section   "Каждая непустая секция"
-step  -          "Права: MEM_WRITE — запись, иначе только чтение (NX на 386 нет)"
+step  @rights    "Права: MEM_WRITE — запись, иначе только чтение (NX на 386 нет)"
 loop  .page      "Страница: proc_map_page (кадр обнулён), скопировать свою часть данных из файла"
-step  -          "Хвост за данными файла и вся .bss — нули"
+step  @tail      "Хвост за данными файла и вся .bss — нули"
 step  .next      "brk_start = brk = база + SizeOfImage"
 ret   "EAX = база + AddressOfEntryPoint"
 end
@@ -1406,42 +1412,43 @@ call  user_clock "clock — часы в окне"
 call  user_wpaint "wpaint — рисовалка в окне"
 call  user_wintest "wintest — проверка оконных вызовов"
 call  user_term  "term — терминал (шаг 19)"
+call  user_events "events — просмотр событий окна (шаг 20)"
 end
 
 proc user_lib user/lib.inc.asm pe_mz "lib.inc.asm — начало каждой программы"
 | Компоновщика нет: NASM в формате -f bin раскладывает секции (.pehdr, .text, .data, .bss) по смещениям в файле и адресам в памяти, а заголовки MZ/PE строят макросы.
 step  pe_mz      "Заголовок MZ: «MZ», e_lfanew = 0x80"
 step  pe_dos_msg "Заглушка DOS: «This is an AsmOS program.» и выход"
-step  -          "«PE\0\0», COFF: i386, 3 секции, без релокаций"
-step  -          "Optional Header PE32: точка входа — метка start, база 0x40000000, подсистема NATIVE"
-step  -          "Таблица секций: .text (чтение, исполнение), .data (запись), .bss (запись, нули)"
-step  -          "PE_END в конце программы: метки концов секций, выравнивание до 512"
+step  @pe_sig    "«PE\0\0», COFF: i386, 3 секции, без релокаций"
+step  @optional  "Optional Header PE32: точка входа — метка start, база 0x40000000, подсистема NATIVE"
+step  @sections  "Таблица секций: .text (чтение, исполнение), .data (запись), .bss (запись, нули)"
+step  @pe_end    "PE_END в конце программы: метки концов секций, выравнивание до 512"
 call  user_print "print — строка на консоль"
 call  user_print_uint "print_uint — число"
 end
 
 proc user_print user/lib.inc.asm print "print — строка ASCIIZ на консоль"
 step  print      "Длина: REPNE SCASB до нуля"
-step  -          "SYS_WRITE(STDOUT, строка, длина)"
+step  @write     "SYS_WRITE(STDOUT, строка, длина)"
 ret   "регистры сохраняются"
 end
 
 proc user_print_uint user/lib.inc.asm print_uint "print_uint — десятичное число"
 loop  .digit     "Делить на 10, цифры — в буфер на стеке с конца"
-step  -          "print"
+step  @print     "print"
 ret   "регистры сохраняются"
 end
 
 proc user_hello user/hello.asm start "hello — первая программа кольца 3"
 step  start      "PRINT «Hello from ring 3! I am process »"
-step  -          "SYS_GETPID; print_uint"
-halt  -          "SYS_EXIT(0)"
+step  @getpid    "SYS_GETPID; print_uint"
+halt  @exit      "SYS_EXIT(0)"
 end
 
 proc user_tick user/tick.asm start "tick — фоновый счётчик"
 step  start      "SYS_GETPID — свой номер"
 loop  .loop      "«[tick pid] n»; SYS_SLEEP(500 мс) — 10 раз"
-halt  -          "SYS_EXIT(0)"
+halt  @exit      "SYS_EXIT(0)"
 end
 
 proc user_spin user/spin.asm start "spin — бесконечный цикл"
@@ -1451,9 +1458,9 @@ end
 
 proc user_keys user/keys.asm start "keys — эхо клавиатуры"
 loop  .loop      "SYS_READ(STDIN, 16 байт): ждёт хотя бы один символ"
-check -          "Прочитано (≥ 0)?" fail=.error "«read error» (фоновый процесс: −E_DENIED), SYS_EXIT(1)"
-step  -          "SYS_WRITE(STDOUT, прочитанное)"
-check -          "Среди символов нет «q»?" else=- "«bye», SYS_EXIT(0)"
+check @read_ok   "Прочитано (≥ 0)?" fail=.error "«read error» (фоновый процесс: −E_DENIED), SYS_EXIT(1)"
+step  @echo      "SYS_WRITE(STDOUT, прочитанное)"
+check @find_q    "Среди символов нет «q»?" else=@bye "«bye», SYS_EXIT(0)"
 end
 
 proc user_memhog user/memhog.asm start "memhog — куча программы"
@@ -1461,61 +1468,61 @@ step  start      "SYS_SBRK(0) — текущий конец кучи"
 loop  .grow      "SYS_SBRK(+256 КиБ) × 4"
 loop  .fill      "В каждое слово — его адрес"
 loop  .verify    "Сверить"
-step  -          "SYS_SBRK(−1 МиБ); конец — снова начальный; ниже начала — −E_INVAL"
-halt  -          "SYS_EXIT(0) или номер проверки"
+step  @release   "SYS_SBRK(−1 МиБ); конец — снова начальный; ниже начала — −E_INVAL"
+halt  @exit      "SYS_EXIT(0) или номер проверки"
 end
 
 proc user_stack user/stack.asm start "stack — рост стека"
 step  start      "sum(300): 300 уровней по 1 КиБ"
 call  user_stack_sum "Рекурсия"
-check -          "Сумма = 300·301/2?" else=- "SYS_EXIT(1)"
-halt  -          "SYS_EXIT(0)"
+check @sum_check "Сумма = 300·301/2?" else=.bad "SYS_EXIT(1)"
+halt  @ok        "SYS_EXIT(0)"
 end
 
 proc user_stack_sum user/stack.asm sum "sum — уровень рекурсии"
 step  sum        "SUB ESP, 1020 — новая страница стека: #PF, ядро её отображает"
-check -          "n > 0?" else=.done "0"
-step  -          "sum(n − 1) + n"
+check @n_check   "n > 0?" else=.done "0"
+step  @recurse   "sum(n − 1) + n"
 ret   "EAX"
 end
 
 proc user_files user/files.asm start "files — файлы из программы"
 step  start      "SYS_SBRK: буфер 8 КиБ; образец i mod 251"
-step  -          "SYS_OPEN(/PTEST.TXT, O_WRITE), SYS_WRITE 6000 байт"
-step  -          "SYS_OPEN(O_APPEND), ещё 100 байт"
-step  -          "SYS_OPEN(O_READ), SYS_READ 8192 → 6100, сверить"
-step  -          "SYS_SEEK(4096), 4 байта"
-step  -          "SYS_REMOVE открытого — −FS_E_BUSY; SYS_MKDIR / SYS_REMOVE /PDIR"
-step  -          "SYS_REMOVE файла; открыть снова — −FS_E_NOTFOUND"
-halt  -          "SYS_EXIT(0) или номер шага (fail)"
+step  @create    "SYS_OPEN(/PTEST.TXT, O_WRITE), SYS_WRITE 6000 байт"
+step  @append    "SYS_OPEN(O_APPEND), ещё 100 байт"
+step  @read      "SYS_OPEN(O_READ), SYS_READ 8192 → 6100, сверить"
+step  @seek      "SYS_SEEK(4096), 4 байта"
+step  @remove_busy "SYS_REMOVE открытого — −FS_E_BUSY; SYS_MKDIR / SYS_REMOVE /PDIR"
+step  @remove    "SYS_REMOVE файла; открыть снова — −FS_E_NOTFOUND"
+halt  @exit      "SYS_EXIT(0) или номер шага (fail)"
 end
 
 proc user_systest user/systest.asm start "systest — проверка системных вызовов"
 | Код возврата — номер первой неудавшейся проверки (CHECK n), 0 — все прошли.
 step  start      "getpid, write, неизвестный вызов, дескрипторы вне таблицы и закрытые"
-step  -          "Указатели в память ядра и за конец пространства — −E_FAULT"
-step  -          "open: путь в ядре, нет файла, неверный режим"
-step  -          "kill(0) — −E_DENIED, wait(9999), spawn(nosuch)"
-step  -          "spawn(hello) и wait — код 0; дважды wait — −E_NOPROC"
-step  -          "sleep 100 мс по SYS_TIME; yield; close(STDERR)"
-step  -          "Буфер в нетронутом стеке — законен; ниже 1 МиБ стека — нет"
-halt  -          "SYS_EXIT(0)"
+step  @fault_ptrs "Указатели в память ядра и за конец пространства — −E_FAULT"
+step  @open      "open: путь в ядре, нет файла, неверный режим"
+step  @procs     "kill(0) — −E_DENIED, wait(9999), spawn(nosuch)"
+step  @spawn_hello "spawn(hello) и wait — код 0; дважды wait — −E_NOPROC"
+step  @sleep     "sleep 100 мс по SYS_TIME; yield; close(STDERR)"
+step  @stack_buf "Буфер в нетронутом стеке — законен; ниже 1 МиБ стека — нет"
+halt  @exit      "SYS_EXIT(0)"
 end
 
 proc user_faults user/nullptr.asm start "nullptr, kread, cli — ошибки программ"
 | Ядро завершает программу с кодом 0x80 + номер исключения; система работает дальше.
-step  start      "nullptr: запись по адресу 0 — #PF, 0x8E"
-step  -          "kread (user/kread.asm): чтение 0x100000 (страница ядра без U/S) — #PF, 0x8E"
-step  -          "cli (user/cli.asm): CLI при IOPL = 0 — #GP, 0x8D"
+step  @nullptr   "nullptr: запись по адресу 0 — #PF, 0x8E"
+step  @kread     "kread (user/kread.asm): чтение 0x100000 (страница ядра без U/S) — #PF, 0x8E"
+step  @cli       "cli (user/cli.asm): CLI при IOPL = 0 — #GP, 0x8D"
 end
 
 proc user_sections user/sections.asm start "sections — секции PE"
 | Только на диске (/BIN/SECTIONS.EXE): проверяет загрузку файла и раскладку образа.
 step  start      "1. По базе — заголовки файла: «MZ», «PE\0\0»"
-step  -          "2. .data — значения из файла, запись разрешена"
-step  -          "3. .bss — 64 КиБ нулей, запись разрешена"
-step  -          "4. SYS_SBRK(0) — сразу за образом (SizeOfImage)"
-halt  -          "SYS_EXIT(0) или номер проверки (fail)"
+step  @data      "2. .data — значения из файла, запись разрешена"
+step  @bss       "3. .bss — 64 КиБ нулей, запись разрешена"
+step  @heap      "4. SYS_SBRK(0) — сразу за образом (SizeOfImage)"
+halt  @exit      "SYS_EXIT(0) или номер проверки (fail)"
 end
 
 proc user_wrcode user/wrcode.asm start "wrcode — запись в собственный код"
@@ -1530,16 +1537,16 @@ proc vga_init kernel/vga.inc.asm vga_init "vga_init — состояние по�
 check vga_init   "Цветной текст 80×25 (con_mono = 0, 80 столбцов, 25 строк)?" fail=.done "vga_mode = NONE: режимы не переключаются"
 call  vga_read_regs "Регистры, оставленные BIOS, — в vga_bios_regs (для команды vga)"
 call  vga_plane2_open "Плоскость 2 — в окно A0000h"
-step  -          "Шрифт: 256 символов по 32 байта → vga_font (8 КиБ)"
-step  -          "vga_plane2_close; vga_mode = TEXT"
+step  @font      "Шрифт: 256 символов по 32 байта → vga_font (8 КиБ)"
+step  @close     "vga_plane2_close; vga_mode = TEXT"
 ret   "возврат"
 end
 
 proc vga_set_mode kernel/vga.inc.asm vga_set_mode "vga_set_mode — включить режим"
 | Не спит и не требует прерываний: годится и для паники.
 check vga_set_mode "VGA есть и режим известен?" fail=.fail "CF = 1"
-check -          "В графику?" else=.text "В текст — ниже"
-step  -          "CLI: экран консоли → vga_shadow; con_vram = vga_shadow"
+check @which     "В графику?" else=.text "В текст — ниже"
+step  @shadow    "CLI: экран консоли → vga_shadow; con_vram = vga_shadow"
 call  vga_write_regs "Таблица vga_mode_gfx (режим 12h)"
 call  vga_set_palette "16 цветов в DAC"
 call  gfx_fill   "gfx_clear(0): все 4 плоскости — нули; gfx_end"
@@ -1547,29 +1554,29 @@ ret   "CF = 0"
 step  .text      "В текст:"
 call  vga_write_regs "Таблица vga_mode_text (режим 03h)"
 call  vga_plane2_open "Шрифт из vga_font — обратно в плоскость 2"
-step  -          "vga_plane2_close"
-step  -          "CLI: vga_shadow → B8000h; con_vram = B8000h; курсор"
+step  @close     "vga_plane2_close"
+step  @restore   "CLI: vga_shadow → B8000h; con_vram = B8000h; курсор"
 ret   "CF = 0"
 end
 
 proc vga_write_regs kernel/vga.inc.asm vga_write_regs "vga_write_regs — записать режим"
 | Таблица — 61 байт: MISC, SEQ 0..4, CRTC 0..24, GC 0..8, AC 0..20.
 step  vga_write_regs "SEQ 0 = 01h: синхронный сброс на время смены частоты"
-step  -          "MISC (3C2h): частота пикселей, полярность синхронизации"
+step  @misc      "MISC (3C2h): частота пикселей, полярность синхронизации"
 loop  .seq       "SEQ 1..4 (3C4h/3C5h), затем SEQ 0 из таблицы — снять сброс"
-step  -          "CRTC: бит 7 рег. 03h = 1, бит 7 рег. 11h = 0 — снять защиту 0..7"
+step  @unlock    "CRTC: бит 7 рег. 03h = 1, бит 7 рег. 11h = 0 — снять защиту 0..7"
 loop  .crtc      "CRTC 0..24 (3D4h/3D5h): развёртка, символ, курсор"
 loop  .gc        "GC 0..8 (3CEh/3CFh): чтение/запись плоскостей, окно памяти"
 loop  .ac        "AC 0..20: чтение 3DAh — триггер на индекс; индекс и данные в 3C0h"
-step  -          "AC: индекс 20h (PAS) — палитра снова у экрана"
+step  @pas       "AC: индекс 20h (PAS) — палитра снова у экрана"
 ret   "возврат"
 end
 
 proc vga_plane2_open kernel/vga.inc.asm vga_plane2_open "vga_plane2_open — доступ к шрифту"
 | В тексте память «чёт-нечет»: чётные адреса — плоскость 0 (символы), нечётные — 1 (атрибуты), окно B8000h. Шрифт — в плоскости 2.
 step  vga_plane2_open "Запомнить SEQ 2, SEQ 4, GC 4, GC 5, GC 6"
-step  -          "SEQ 2 = 04h (писать в плоскость 2), SEQ 4 = 06h (плоская адресация)"
-step  -          "GC 4 = 2 (читать плоскость 2), GC 5 = 0, GC 6 = 04h (окно A0000h)"
+step  @seq       "SEQ 2 = 04h (писать в плоскость 2), SEQ 4 = 06h (плоская адресация)"
+step  @gc        "GC 4 = 2 (читать плоскость 2), GC 5 = 0, GC 6 = 04h (окно A0000h)"
 ret   "vga_plane2_close вернёт пять регистров"
 end
 
@@ -1579,13 +1586,13 @@ step  gfx_fill   "Обрезать по краям экрана"
 step  .y_ok      "Левый и правый байт строки, маски краёв"
 step  .colors    "gfx_begin: Set/Reset = цвет"
 loop  .row       "Строка: левый байт (маска, чтение — защёлки, запись)"
-step  -          "Полные байты: маска FFh, REP STOSB"
+step  @middle    "Полные байты: маска FFh, REP STOSB"
 step  .right     "Правый байт (маска)"
 ret   "возврат"
 end
 
 proc gfx_char kernel/vga.inc.asm gfx_char "gfx_char — символ 8×16"
-check gfx_char   "Фон прозрачный?" else=- "gfx_fill 8×16 цветом фона"
+check gfx_char   "Фон прозрачный?" else=@background "gfx_fill 8×16 цветом фона"
 step  .glyph     "Строки символа — из vga_font; сдвиг = x mod 8"
 loop  .row       "Строка шрифта << 8 >> сдвиг: левая часть — в байт x/8, правая — в следующий (маски GC 8)"
 ret   "возврат"
@@ -1593,16 +1600,16 @@ end
 
 proc cmd_gfx kernel/vgacmd.inc.asm cmd_gfx "gfx — графика в мониторе"
 call  vga_set_mode "VGA_MODE_GFX"
-check -          "Включилась?" else=- "«VGA is not available»"
+check @enabled   "Включилась?" else=@no_vga "«VGA is not available»"
 step  .draw      "gfx_demo: 16 цветов, веер линий, шрифт, рамки, текст не по границе байта"
-step  -          "kbd_wait_event: нажатие любой клавиши (вывод консоли тем временем — в теневой буфер)"
+step  @wait_key  "kbd_wait_event: нажатие любой клавиши (вывод консоли тем временем — в теневой буфер)"
 call  vga_set_mode "VGA_MODE_TEXT: регистры, шрифт, экран"
 ret   "возврат"
 end
 
 proc vga_read_regs kernel/vga.inc.asm vga_read_regs "vga_read_regs — прочитать регистры"
 step  vga_read_regs "MISC — из 3CCh (запись — в 3C2h)"
-step  -          "SEQ, CRTC, GC: индекс в порт, значение — из следующего"
+step  @groups    "SEQ, CRTC, GC: индекс в порт, значение — из следующего"
 loop  .ac        "AC: индекс с битом PAS (экран не гаснет), данные — из 3C1h"
 ret   "буфер в формате таблицы режима"
 end
@@ -1619,46 +1626,46 @@ end
 proc mouse_init kernel/mouse.inc.asm mouse_init "mouse_init — найти и включить мышь"
 | Мышь — на втором (AUX) порту того же 8042, что и клавиатура. Байт для мыши — через команду D4h, мышь подтверждает каждый байт FAh.
 step  mouse_init "CLI: A8h — включить порт мыши; конфигурация 8042: часы порта вкл., IRQ 12 пока выкл."
-check -          "A9h — проверка порта: 00h?" fail=.fail_cli "Мыши нет: mouse_present = 0"
+check @aux_test  "A9h — проверка порта: 00h?" fail=.fail_cli "Мыши нет: mouse_present = 0"
 call  mouse_command "FFh — сброс: FAh, AAh (самотест), ID"
-step  -          "Частоты 200, 100, 80 и F2h: ID 3 — IntelliMouse, пакеты по 4 байта"
+step  @wheel     "Частоты 200, 100, 80 и F2h: ID 3 — IntelliMouse, пакеты по 4 байта"
 step  .rate      "100 пакетов/с, 4 отсчёта на мм, F4h — слать пакеты"
-step  -          "Обработчик IRQ 12; CLI: конфигурация 8042 — IRQ 12 вкл.; PIC — размаскировать"
+step  @irq       "Обработчик IRQ 12; CLI: конфигурация 8042 — IRQ 12 вкл.; PIC — размаскировать"
 ret   "mouse_present = 1"
 end
 
 proc mouse_command kernel/mouse.inc.asm mouse_command "mouse_command — байт мыши"
 loop  .try       "D4h в порт 64h, байт — в порт 60h"
 call  mouse_read "Ответ мыши (опрос, бит AUX, предел — 1 с)"
-check -          "FAh?" else=- "FEh — ещё раз (до 3 попыток), иначе CF = 1"
+check @ack       "FAh?" else=@resend "FEh — ещё раз (до 3 попыток), иначе CF = 1"
 ret   "CF = 0"
 end
 
 proc mouse_read kernel/mouse.inc.asm mouse_read "mouse_read — байт от мыши опросом"
 loop  .wait      "Порт 64h: OBF и AUX? (байты клавиатуры не трогаем)"
-check -          "Не вышло время (timer_ticks)?" fail=.timeout "CF = 1"
+check @timeout_check "Не вышло время (timer_ticks)?" fail=.timeout "CF = 1"
 step  .read      "Порт 60h"
 ret   "AL = байт"
 end
 
 proc mouse_irq kernel/mouse.inc.asm mouse_irq "mouse_irq — обработчик IRQ 12"
 check mouse_irq  "Байт есть и он от мыши (AUX)?" else=.spurious "mouse_spurious++"
-step  -          "Прочитать порт 60h"
+step  @read      "Прочитать порт 60h"
 next  mouse_byte "Байт пакета"
 end
 
 proc mouse_byte kernel/mouse.inc.asm mouse_byte "mouse_byte — сборка пакета"
-check mouse_byte "Это не байт 0 или у него бит 3 = 1?" else=- "Граница пакета потеряна: выбросить байт, mouse_resyncs++"
+check mouse_byte "Это не байт 0 или у него бит 3 = 1?" else=@resync "Граница пакета потеряна: выбросить байт, mouse_resyncs++"
 step  .store     "mouse_packet[cycle++] = байт"
-check -          "Пакет собран (3 или 4 байта)?" else=.more "Ждать следующий"
+check @complete  "Пакет собран (3 или 4 байта)?" else=.more "Ждать следующий"
 call  mouse_packet_done "Разобрать"
 ret   "возврат"
 end
 
 proc mouse_packet_done kernel/mouse.inc.asm mouse_packet_done "mouse_packet_done — разбор пакета"
-check mouse_packet_done "Нет бита переполнения X/Y?" else=- "Пакет выбросить: mouse_overflows++"
+check mouse_packet_done "Нет бита переполнения X/Y?" else=@overflow "Пакет выбросить: mouse_overflows++"
 step  .no_overflow "dx = байт 1 − 256·Xs, dy = −(байт 2 − 256·Ys) (у мыши вверх — плюс)"
-step  .dy        "Колесо: младшие 4 бита байта 3 со знаком"
+step  @wheel     "Колесо: младшие 4 бита байта 3 со знаком"
 step  .move      "x += dx, y += dy — в пределах 0..639, 0..479"
 step  .y_ok      "Кнопки: новые и изменившиеся"
 call  mouse_queue_event "Событие в очередь"
@@ -1666,9 +1673,9 @@ end
 
 proc mouse_queue_event kernel/mouse.inc.asm mouse_queue_event "mouse_queue_event — событие в очередь"
 check mouse_queue_event "Простое движение и последнее непрочитанное — тоже движение?" else=.new "Новое событие"
-step  -          "Склеить: сдвиги сложить, координата — новая"
+step  @merge     "Склеить: сдвиги сложить, координата — новая"
 ret   "sched_wakeup(mouse_queue)"
-check .new       "В очереди есть место?" fail=- "mouse_q_lost++"
+check .new       "В очереди есть место?" fail=@lost "mouse_q_lost++"
 step  .room      "Записать событие: x, y, dx, dy, кнопки, изменения, колесо"
 step  .coords    "sched_wakeup(mouse_queue): разбудить читателя"
 ret   "возврат"
@@ -1679,24 +1686,24 @@ proc cursor_show kernel/mouse.inc.asm cursor_show "cursor_show — указат�
 check cursor_show "Указатель уже на экране?" else=.save "Нет"
 call  cursor_hide "Убрать со старого места"
 loop  .plane     "Сохранить фон: по каждой из 4 плоскостей (GC 4) 19 строк × 3 байта"
-step  -          "Нарисовать: чёрные точки, затем белые (Set/Reset, маска — строка стрелки со сдвигом x mod 8)"
+step  @draw      "Нарисовать: чёрные точки, затем белые (Set/Reset, маска — строка стрелки со сдвигом x mod 8)"
 ret   "cursor_visible = 1"
 end
 
 proc cursor_hide kernel/mouse.inc.asm cursor_hide "cursor_hide — вернуть фон"
 check cursor_hide "Указатель на экране?" else=.done "Нечего убирать"
-step  -          "gfx_end: Set/Reset выкл., маска FFh"
+step  @gfx_end   "gfx_end: Set/Reset выкл., маска FFh"
 loop  .plane     "По плоскости: SEQ Map Mask = 1 << плоскость, сохранённые байты — на место"
 ret   "Map Mask = 0Fh; cursor_visible = 0"
 end
 
 proc cmd_mouse kernel/mousecmd.inc.asm cmd_mouse "mouse — рисование мышью"
-check cmd_mouse  "Не «mouse info»?" else=- "mouse_print_info"
+check cmd_mouse  "Не «mouse info»?" else=@info "mouse_print_info"
 step  .gfx       "Графика; заголовок, холст, палитра; cursor_show"
 loop  .loop      "CLI; нажата Esc? — выход (другие клавиши выбрасываются)"
-check .no_key    "Есть событие мыши (mouse_poll)?" else=- "sched_sleep(mouse_queue, 1 тик)"
+check .no_key    "Есть событие мыши (mouse_poll)?" else=@sleep "sched_sleep(mouse_queue, 1 тик)"
 step  .event     "cursor_hide; paint_handle: линия (левая), стёрка (правая), чистый холст (средняя), цвет (колесо, палитра)"
-step  -          "Координаты и кнопки в заголовке; cursor_show"
+step  @status    "Координаты и кнопки в заголовке; cursor_show"
 step  .exit      "cursor_hide; текст; mouse_print_info"
 end
 
@@ -1717,32 +1724,36 @@ loop  .loop      "CLI; клавиша?"
 call  wm_key     "Окну в фокусе (WE_KEY); F12 — выход"
 check .mouse     "Событие мыши?" else=.idle "Нет событий"
 call  wm_mouse   "Перетаскивание, размер, кнопки, панель задач, меню, события окнам"
-check -          "Не выбран «Exit to monitor» (wm_exit)?" else=.exit "Выход"
+check @exit_check "Не выбран «Exit to monitor» (wm_exit)?" else=.exit "Выход"
 step  .idle      "wm_clock_tick: раз в секунду — часы CMOS; минута сменилась — панель грязная"
-step  -          "wm_flush: грязные прямоугольники — на экран"
-step  -          "sched_sleep(mouse_queue, 1 тик)"
+step  @flush     "wm_flush: грязные прямоугольники — на экран"
+step  @sleep     "sched_sleep(mouse_queue, 1 тик)"
 end
 
 proc wm_mouse kernel/wm.inc.asm wm_mouse "wm_mouse — событие мыши"
-step  wm_mouse   "Указатель: старое и новое место — грязные"
-check -          "Ничего не тащим?" else=.move "Тащим — по режиму"
-check .none      "Нажата кнопка?" else=- "Движение: меню открыто — подсветка пункта; иначе окну под указателем (WE_MOUSE_MOVE)"
-check .press     "Меню «Пуск» закрыто?" else=- "wm_menu_click"
-check .no_menu   "Выше панели задач?" else=- "wm_taskbar_click"
+step  wm_mouse   "Указатель: старое и новое место — грязные; сдвинулся ли (wm_moved); кнопки, колесо"
+check @hover     "Ничего не тащим — следить за указателем?" else=@drag_mode "Тащим — не следить"
+call  wm_update_hover "Указатель над другим окном? — WE_MOUSE_LEAVE / WE_MOUSE_ENTER"
+check @drag_mode "Ничего не тащим?" else=.move "Тащим — по режиму"
+check .none      "Нажата кнопка?" else=@menu_hover "Движение: меню открыто — подсветка пункта; иначе, если сдвинулся, — окну под указателем (WE_MOUSE_MOVE)"
+check .press     "Меню «Пуск» закрыто?" else=@menu "wm_menu_click"
+check .no_menu   "Выше панели задач?" else=@taskbar "wm_taskbar_click"
 call  wm_hit     "Что под указателем"
 step  .windows   "Окно — наверх и в фокус (wm_raise)"
-step  -          "Заголовок — DRAG_MOVE, ×/□/_ — DRAG_BUTTON, уголок — DRAG_RESIZE, рабочая область — WE_MOUSE_DOWN и DRAG_CLIENT"
+step  @part      "Заголовок — DRAG_MOVE, ×/□/_ — DRAG_BUTTON, уголок — DRAG_RESIZE, рабочая область — WE_MOUSE_DOWN (wm_post_mouse) и DRAG_CLIENT"
 step  .move      "DRAG_MOVE: окно за указателем, заголовок не ниже рабочего стола"
 step  .resize    "DRAG_RESIZE: только контур; при отпускании — wm_resize, WE_RESIZE"
-step  .close     "DRAG_BUTTON: отпустили над той же кнопкой — × WE_CLOSE, _ wm_minimize, □ wm_toggle_max"
-step  .client    "DRAG_CLIENT: все события — этому окну, пока кнопки нажаты"
+step  .close     "DRAG_BUTTON: отпустили над той же кнопкой — × WE_CLOSE, _ wm_minimize (WE_STATE, WE_BLUR), □ wm_toggle_max"
+step  .client    "DRAG_CLIENT: все события — этому окну, пока кнопки нажаты (одно колесо, без движения и кнопок, — без WE_MOUSE_MOVE)"
+step  @wheel     "Колесо: окну под указателем (с захватом — захватившему, при перетаскивании — никому) — WE_WHEEL"
+call  wm_update_hover "Ничего не тащим (кнопку отпустили) — указатель над другим окном?"
 ret   "возврат"
 end
 
 proc wm_hit kernel/wm.inc.asm wm_hit "wm_hit — что под точкой"
 step  wm_hit     "Точка на панели задач (y ≥ 456) — не окно"
 loop  .next      "Окна сверху вниз (свёрнутые — пропустить): точка во внешнем прямоугольнике?"
-step  -          "Уголок (последние 14 точек по обеим осям) — HT_GRIP"
+step  @grip      "Уголок (последние 14 точек по обеим осям) — HT_GRIP"
 step  .not_grip  "Кнопки справа налево: × — HT_CLOSE, □ — HT_MAX, _ — HT_MIN"
 step  .not_button "Рабочая область — HT_CLIENT, полоса заголовка — HT_TITLE, иначе — HT_BORDER"
 step  .none      "Ни одно — рабочий стол (HT_NONE)"
@@ -1762,7 +1773,7 @@ proc wm_compose kernel/wm.inc.asm wm_compose "wm_compose — сборка пря
 step  wm_compose "Рабочий стол: заливка и надпись"
 loop  .window    "Окна снизу вверх (кроме свёрнутых): wm_draw_window — рамка, заголовок, _ □ ×, буфер окна (cv_blit), уголок"
 step  .overlay   "Панель задач (wm_draw_taskbar): «Start», кнопка на окно, часы чч:мм; меню (wm_draw_menu), если открыто"
-step  -   "Контур изменения размера (если тянем)"
+step  .outline "Контур изменения размера (если тянем)"
 step  .cursor    "Указатель: cv_mask — чёрный контур, белая заливка"
 ret   "возврат"
 end
@@ -1779,30 +1790,70 @@ proc wm_create kernel/wm.inc.asm wm_create "wm_create — новое окно"
 check wm_create  "Оконная система запущена, размер в пределах?" fail=.inval "E_NOWM / E_INVAL"
 loop  .slot      "Свободный слот (из 16)"
 step  .have_slot "win — kzalloc; буфер cw × ch (белый) — kmalloc; заголовок"
-step  -          "id = поколение << 8 | слот (старый id того же слота не подойдёт)"
-step  -          "Наверх (wm_z), в фокус; окно — грязное"
+step  @id        "id = поколение << 8 | слот (старый id того же слота не подойдёт)"
+step  @raise     "Наверх (wm_z); окно — грязное"
+call  wm_set_focus "В фокус: новому WE_FOCUS (первое событие окна), прежнему WE_BLUR"
 ret   "EAX = id"
 end
 
 proc wm_draw kernel/wm.inc.asm wm_draw "wm_draw — команда рисования"
 step  wm_draw    "Холст окна: буфер, cw × ch, отсечение — вся рабочая область"
-step  -          "По команде: cv_fill, cv_frame, cv_line, cv_pixel, cv_text, cv_blit"
+step  @dispatch  "По команде: cv_fill, cv_frame, cv_line, cv_pixel, cv_text, cv_blit"
 step  .dirty     "Прямоугольник рисунка — в экранные координаты, грязный"
 ret   "CF = 0"
 end
 
 proc wm_post kernel/wm.inc.asm wm_post "wm_post — событие окну"
-check wm_post    "Движение и последнее непрочитанное — тоже движение?" else=.new "Новое событие"
-step  -          "Заменить координаты"
-check .new       "В очереди (32) есть место?" fail=- "wm_lost_events++"
-step  .room      "Записать тип, id, x, y, данные"
+check wm_post    "Потерь не было, движение и последнее непрочитанное — тоже движение?" else=.new "Новое событие"
+step  @replace   "Заменить координаты и данные"
+step  .new       "Свободных мест: 31 − занятые (одно место очереди из 32 всегда пусто)"
+check @room      "Потерь не было (win.lost = 0)?" else=@lost_event "Нужно 2 места: WE_LOST (data = потеряно), затем событие; win.lost = 0"
+check .one       "Есть место?" fail=@lost "Событие потеряно: win.lost++, wm_lost_events++"
+step  .put       "Записать тип, id, x, y, данные; голова + 1"
 step  .wake      "sched_wakeup(&владелец.wm_chan)"
+ret   "возврат"
+end
+
+proc wm_set_focus kernel/wm.inc.asm wm_set_focus "wm_set_focus — фокус окну"
+| Шаг 20: окно узнаёт о фокусе событиями. Без WE_BLUR программа не знает, что клавиатура ушла к другому окну, — например, что отпускание Shift придёт уже не ей.
+check wm_set_focus "Фокус у другого окна (или ни у кого)?" else=.done "Уже в фокусе — ничего"
+step  @blur      "Прежнему (если есть): заголовок грязный, WE_BLUR"
+step  .new       "wm_focus = слот; заголовок и панель — грязные"
+step  @focus     "Новому — WE_FOCUS"
+ret   "возврат"
+end
+
+proc wm_post_mouse kernel/wm.inc.asm wm_post_mouse "wm_post_mouse — событие мыши окну"
+| data событий мыши — по байту: кнопки | щелчки или шаги колеса << 8 | модификаторы << 16 (шаг 20).
+step  wm_post_mouse "x, y — указатель в рабочей области окна; байт 0 data — кнопки"
+call  wm_click   "WE_MOUSE_DOWN: посчитать щелчки"
+step  .not_down  "WE_MOUSE_DOWN и WE_MOUSE_UP — байт 1: число щелчков"
+step  @wheel     "WE_WHEEL — байт 1: шаги колеса со знаком (> 0 — к себе)"
+step  @mods      "Байт 2: модификаторы клавиатуры (kbd_modifiers, KMOD_*)"
+call  wm_post    "В очередь окна"
+end
+
+proc wm_click kernel/wm.inc.asm wm_click "wm_click — одинарный, двойной, тройной щелчок"
+| Порог один на всю систему: программам не нужно считать время и расстояние самим.
+check wm_click   "Та же кнопка, что в прошлый раз, в том же окне?" else=.first "Счёт — 1"
+check @time      "Не позже 50 тиков (0,5 с) после прошлого нажатия?" else=.first "Счёт — 1"
+check @dist      "Не дальше 4 точек по x и по y?" else=.first "Счёт — 1"
+step  @again     "Счёт + 1 (до 255)"
+step  .save      "Запомнить кнопку, окно, время, место"
+ret   "wm_click_count"
+end
+
+proc wm_update_hover kernel/wm.inc.asm wm_update_hover "wm_update_hover — указатель вошёл / ушёл"
+step  wm_update_hover "Меню закрыто и под указателем рабочая область окна — это окно, иначе никакое"
+check .have      "Окно сменилось?" else=.done "Ничего"
+step  @leave     "Прежнему (если оно ещё есть) — WE_MOUSE_LEAVE"
+step  @enter     "Новому (если есть) — WE_MOUSE_ENTER"
 ret   "возврат"
 end
 
 proc sys_win_draw kernel/syscall.inc.asm sys_win_draw "SYS_WIN_DRAW"
 call  user_check "Команда wdraw — в памяти программы? Копия в ядро"
-step  -          "WD_TEXT: строку — в ядро (user_strcpy); WD_BLIT: w × h байт — проверить"
+step  @payload   "WD_TEXT: строку — в ядро (user_strcpy); WD_BLIT: w × h байт — проверить"
 step  .draw      "wm_get: окно — своё?"
 call  wm_draw    "Нарисовать"
 ret   "0 или −код"
@@ -1810,10 +1861,10 @@ end
 
 proc sys_win_event kernel/syscall.inc.asm sys_win_event "SYS_WIN_EVENT"
 call  user_check "Буфер события — для записи"
-step  -          "Срок: мс → тики (0 — без срока, «не ждать» — отдельно)"
+step  @deadline  "Срок: мс → тики (0 — без срока, «не ждать» — отдельно)"
 loop  .again     "CLI; событие в окне (или в любом своём)?"
-check -          "Пусто?" else=.got "Скопировать в буфер программы, EAX = 1"
-step  -          "Убивают — E_INTR; срок вышел — 0"
+check @empty     "Пусто?" else=.got "Скопировать в буфер программы, EAX = 1"
+step  @killed_or_late "Убивают — E_INTR; срок вышел — 0"
 step  .sleep     "sched_sleep(&proc.wm_chan, остаток срока)"
 end
 
@@ -1827,23 +1878,24 @@ end
 proc user_winhello user/winhello.asm start "winhello — окно с текстом"
 step  start      "win_create (40, 50) 300 × 130; redraw"
 loop  .loop      "win_wait: событие"
-step  -          "WE_KEY (нажатие с символом) — показать; WE_MOUSE_DOWN — место щелчка"
+step  @dispatch  "WE_KEY (нажатие с символом) — показать; WE_MOUSE_DOWN — место щелчка"
 step  .resize    "WE_RESIZE — новый размер, перерисовать всё"
 halt  .close     "WE_CLOSE — SYS_EXIT(0)"
 end
 
 proc user_clock user/clock.asm start "clock — часы в окне"
-loop  .loop      "now_seconds (SYS_DATETIME — часы CMOS): секунда сменилась — redraw"
-step  .wait      "win_wait с ожиданием 250 мс"
-step  -          "WE_RESIZE — новый размер; WE_CLOSE — выход"
+loop  .loop      "Свёрнуты — win_wait без срока (не опрашивать часы, не рисовать)"
+step  .poll      "now_seconds (SYS_DATETIME — часы CMOS): секунда сменилась — redraw; win_wait с ожиданием 250 мс"
+step  @event     "WE_RESIZE — новый размер; WE_CLOSE — выход"
+step  @state     "WE_STATE: запомнить WS_MIN; развернули — перерисовать сразу"
 call  user_clock_redraw "Перерисовка"
 end
 
 proc user_clock_redraw user/clock.asm redraw "clock: redraw"
 step  redraw     "Белый фон; центр и радиус по размеру окна"
 loop  .tick      "60 делений по таблице sin/cos (без FPU): точки, каждое пятое — чёрточка"
-step  -          "Часовая, минутная, секундная стрелки — wd_line"
-step  -          "Цифры чч:мм:сс внизу"
+step  @hands     "Часовая, минутная, секундная стрелки — wd_line"
+step  @digits    "Цифры чч:мм:сс внизу"
 ret   "возврат"
 end
 
@@ -1852,25 +1904,37 @@ loop  .loop      "win_wait"
 step  .down      "WE_MOUSE_DOWN: на палитре — цвет, на холсте — начало линии"
 step  .move      "WE_MOUSE_MOVE с нажатой кнопкой: линия от прошлой точки"
 step  .key       "C — очистить; WE_RESIZE — очистить в новом размере"
+step  @wheel     "WE_WHEEL — цвет ± шаги; WE_LOST — перестать рисовать (WE_MOUSE_UP мог потеряться)"
 halt  .close     "WE_CLOSE — выход"
+end
+
+proc user_events user/events.asm start "events — просмотр событий окна"
+| Пособие к doc/events.md: каждое событие — строка журнала с разобранными полями.
+step  start      "win_create (240, 70) 380 × 260"
+loop  .loop      "win_wait (без срока)"
+step  @track     "Состояние: WE_FOCUS/BLUR — фокус, WE_MOUSE_ENTER/LEAVE — указатель, WE_STATE — свёрнуто/развёрнуто, WE_RESIZE — размер; WE_CLOSE — выход"
+step  log_event  "Строка: имя события и поля по типу"
+step  @mouse     "Мышь: x, y со знаком, кнопки; DOWN/UP — щелчки; WHEEL — шаги; модификаторы"
+step  @store     "Движение после движения — заменить последнюю строку; журнал полон — сдвинуть"
+step  redraw     "Не свёрнуто — строка состояния и последние строки журнала"
 end
 
 proc user_wintest user/wintest.asm start "wintest — проверка оконных вызовов"
 | Запускает самопроверка ядра; × нажимает она же (событиями мыши в wm_mouse).
 step  start      "Чужое окно — −E_BADWIN; окно 2000 точек — −E_INVAL"
 step  .c4        "Окно 120 × 80 в (100, 100), красная заливка"
-step  -          "Текст по указателю в ядро — −E_FAULT; команда 99 — −E_INVAL; событий нет — 0"
+step  @bad_args  "Текст по указателю в ядро — −E_FAULT; команда 99 — −E_INVAL; первое событие — WE_FOCUS, других нет"
 loop  .wait      "Ждать WE_CLOSE (до 5 с)"
-halt  -          "win_destroy; второй раз — −E_BADWIN; SYS_EXIT(0)"
+halt  @destroy   "win_destroy; второй раз — −E_BADWIN; SYS_EXIT(0)"
 end
 
 proc wm_start kernel/wm.inc.asm wm_start "wm_start — включить оконную систему"
 step  wm_start   "Буфер экрана 640 × 480 (байт на точку) — kmalloc"
 call  vga_set_mode "Графика 640 × 480 × 16"
-step  -          "Холст экрана; окон нет, фокуса нет; указатель — где мышь"
+step  @canvas    "Холст экрана; окон нет, фокуса нет; указатель — где мышь"
 call  wm_menu_load "Меню «Пуск» из /MENU.TXT"
-step  -          "Часы: rtc_read"
-step  -          "Весь экран — грязный; wm_flush: пустой рабочий стол"
+step  @clock     "Часы: rtc_read"
+step  @redraw    "Весь экран — грязный; wm_flush: пустой рабочий стол"
 ret   "wm_active = 1"
 end
 
@@ -1884,11 +1948,11 @@ end
 #  Рабочий стол — kernel/wm.inc.asm (шаг 19)
 # ============================================================================
 proc wm_taskbar_click kernel/wm.inc.asm wm_taskbar_click "wm_taskbar_click — щелчок по панели задач"
-check wm_taskbar_click "Не кнопка «Start»?" else=- "Открыть меню (wm_menu_open = 1)"
+check wm_taskbar_click "Не кнопка «Start»?" else=@open_menu "Открыть меню (wm_menu_open = 1)"
 step  .windows   "Номер кнопки: (x − TB_BTN_X) / ширина кнопки (wm_tb_layout)"
 loop  .find      "Окна в порядке слотов — найти N-е"
-check .found     "Окно не свёрнуто?" else=- "wm_restore: показать, наверх, в фокус"
-check .shown     "Не в фокусе?" else=- "wm_minimize"
+check .found     "Окно не свёрнуто?" else=@restore "wm_restore: показать, WE_STATE, наверх, в фокус (WE_FOCUS)"
+check .shown     "Не в фокусе?" else=@minimize "wm_minimize: WE_STATE (WS_MIN); фокус — верхнему, окну — WE_BLUR"
 step  .raise     "wm_raise"
 ret   "возврат"
 end
@@ -1897,7 +1961,7 @@ proc wm_menu_load kernel/wm.inc.asm wm_menu_load "wm_menu_load — меню «П
 | Файл читает процесс 0 (монитор) при wm_start; fs_lock — если ещё не его.
 step  .locked    "fs_open /MENU.TXT; прочитать до 4 КиБ"
 check .no_file   "Файла нет?" else=.parse "Разобрать"
-step  .defaults  "Встроенный список: Terminal, Clock, Paint, Hello"
+step  .defaults  "Встроенный список: Terminal, Clock, Paint, Hello, Events"
 call  wm_menu_parse "Строки «Подпись=программа»"
 ret   "wm_menu_count пунктов (+ «Exit to monitor»)"
 end
@@ -1911,15 +1975,15 @@ end
 
 proc wm_menu_click kernel/wm.inc.asm wm_menu_click "wm_menu_click — щелчок при открытом меню"
 step  wm_menu_click "wm_menu_item: номер пункта под указателем (−1 — мимо); меню закрыть"
-check -          "Не «Exit to monitor»?" else=- "wm_exit = 1"
+check @exit_item "Не «Exit to monitor»?" else=@exit "wm_exit = 1"
 step  .launch    "proc_spawn(программа): путь от корня, родитель — ядро, autoreap"
 ret   "ошибка — wm_launch_errors++"
 end
 
 proc wm_toggle_max kernel/wm.inc.asm wm_toggle_max "wm_toggle_max — развернуть / вернуть"
 check wm_toggle_max "Не развёрнуто?" else=.restore "Вернуть save_x/y/w/h, wm_resize"
-step  -          "Запомнить место и размер; (0, 0), 632 × 430 — весь рабочий стол"
-step  -          "wm_resize — программе WE_RESIZE; флаг WF_MAX"
+step  @save      "Запомнить место и размер; (0, 0), 632 × 430 — весь рабочий стол"
+step  @resize    "wm_resize — программе WE_RESIZE; флаг WF_MAX, затем WE_STATE (WS_MAX); возврат — WE_RESIZE, WE_STATE (0)"
 ret   "возврат"
 end
 
@@ -1932,7 +1996,8 @@ end
 
 proc user_term_event user/term.asm handle_event "term: handle_event"
 step  handle_event "WE_CLOSE — выход; WE_RESIZE — set_size и redraw"
-step  -          "WE_KEY: символ — в строку и на экран; Backspace; Ctrl+C — «^C»"
+step  @focus     "WE_FOCUS / WE_BLUR — курсор светлый / тёмно-серый"
+step  @key       "WE_KEY: символ — в строку и на экран; Backspace; Ctrl+C — «^C»"
 step  .enter     "Enter — execute"
 call  user_term_exec "Выполнить строку"
 end
@@ -1940,17 +2005,17 @@ end
 proc user_term_exec user/term.asm execute "term: execute"
 step  execute    "Первое слово — команда, остальное — аргументы"
 loop  .find      "Таблица commands: help, ls, cat, echo, date, uptime, mkdir, rm, cls, exit"
-check -          "Нашлась?" else=.program "Иначе — программа"
+check @table_end "Нашлась?" else=.program "Иначе — программа"
 step  .found     "call обработчик (ls — SYS_OPEN + SYS_DIR_READ по номерам; date — SYS_DATETIME)"
 call  user_term_run "Запуск программы"
 ret   "приглашение"
 end
 
 proc user_term_run user/term.asm cmd_run "term: cmd_run — запуск программы"
-check cmd_run    "Не «имя &»?" else=- "SYS_SPAWN(SPAWN_DETACHED): «[pid] started in background»"
+check cmd_run    "Не «имя &»?" else=@detached "SYS_SPAWN(SPAWN_DETACHED): «[pid] started in background»"
 step  .foreground "SYS_PIPE; SYS_SPAWN(имя, fd канала)"
 loop  .wait      "drain: SYS_READ канала (не ждёт) — на экран; win_wait 20 мс"
 step  .key       "Ctrl+C — SYS_KILL потомка; WE_CLOSE — убить потомка и выйти"
-check .check     "SYS_WAIT(WAIT_NOHANG) = −E_AGAIN?" else=- "Завершился: дочитать канал, закрыть; код ≠ 0 — «[exit code N]»"
+check .check     "SYS_WAIT(WAIT_NOHANG) = −E_AGAIN?" else=@finished "Завершился: дочитать канал, закрыть; код ≠ 0 — «[exit code N]»"
 ret   "возврат"
 end

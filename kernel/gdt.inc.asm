@@ -89,10 +89,12 @@ gdt_init:
         mov     ecx, GDT_ENTRIES * 2
         rep     movsd
         ; TSS: стек ядра для переходов из кольца 3, карты портов нет
+..@gdt_init.tss:
         mov     dword [tss + TSS_SS0], KERNEL_DS
         mov     dword [tss + TSS_ESP0], kernel_stack_top
         mov     word [tss + TSS_IOMAP], TSS_SIZE
         ; Дескриптор TSS: база = tss, предел = 103, байтовая гранулярность
+..@gdt_init.tss_desc:
         mov     eax, tss
         mov     word [gdt_table + TSS_SEL + 0], TSS_SIZE - 1 ; предел 15..0
         mov     [gdt_table + TSS_SEL + 2], ax                ; база 15..0
@@ -101,9 +103,11 @@ gdt_init:
         mov     byte [gdt_table + TSS_SEL + 5], DESC_ACC_TSS
         mov     byte [gdt_table + TSS_SEL + 6], 0            ; предел 19..16, флаги
         mov     [gdt_table + TSS_SEL + 7], ah                ; база 31..24
+..@gdt_init.lgdt:
         mov     word [gdt_ptr], GDT_ENTRIES * 8 - 1
         mov     dword [gdt_ptr + 2], gdt_table
         lgdt    [gdt_ptr]
+..@gdt_init.reload:
         jmp     KERNEL_CS:.reload_cs
 .reload_cs:
         mov     ax, KERNEL_DS

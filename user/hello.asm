@@ -6,8 +6,10 @@
 
 start:
         PRINT   `Hello from ring 3! I am process `
+..@user_hello.getpid:
         SYSCALL SYS_GETPID
         call    print_uint
         PRINT   `.\n`
+..@user_hello.exit:
         EXIT    0
         PE_END

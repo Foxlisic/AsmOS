@@ -133,6 +133,7 @@ cmd_sector:
         xor     edx, edx
         call    event_wait
         jc      .failed
+..@cmd_sector.timing:
         call    timer_get_us
         sub     eax, [dt_time]
         KPRINTF ` done in %u us\n`, eax

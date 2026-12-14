@@ -48,6 +48,8 @@ WM_TASKBAR      equ 24                  ; панель задач внизу (ш
 WM_DESK_H       equ GFX_HEIGHT - WM_TASKBAR ; высота рабочего стола
 WM_MAX_H        equ WM_DESK_H - 2 * WM_BORDER - WM_TITLE
 WM_QUEUE        equ 32                  ; событий в очереди окна
+WM_DCLICK_TICKS equ 50                  ; двойной щелчок: не дольше 0,5 с
+WM_DCLICK_DIST  equ 4                   ; и не дальше 4 точек от прошлого
 WM_TITLE_LEN    equ 32
 WM_DIRTY_MAX    equ 16
 
@@ -67,9 +69,9 @@ HT_CLIENT       equ 5
 HT_MIN          equ 6                   ; кнопка «свернуть»
 HT_MAX          equ 7                   ; кнопка «развернуть»
 
-; Флаги окна
-WF_MIN          equ 1                   ; свёрнуто: только кнопка на панели
-WF_MAX          equ 2                   ; развёрнуто на весь рабочий стол
+; Флаги окна (значения — те же, что WS_* у события WE_STATE)
+WF_MIN          equ WS_MIN              ; свёрнуто: только кнопка на панели
+WF_MAX          equ WS_MAX              ; развёрнуто на весь рабочий стол
 
 ; Панель задач и меню «Пуск»
 TB_Y            equ WM_DESK_H
@@ -111,6 +113,7 @@ struc win
 .save_y     resd 1
 .save_w     resd 1
 .save_h     resd 1
+.lost       resd 1                      ; потеряно событий подряд (шаг 20)
 .title      resb WM_TITLE_LEN
 .queue      resb WM_QUEUE * wevent_size
 endstruc
@@ -136,6 +139,7 @@ wm_start:
         mov     al, VGA_MODE_GFX
         call    vga_set_mode
         jc      .no_vga
+..@wm_start.canvas:
         mov     ebp, wm_screen
         mov     eax, [wm_screen_buf]
         mov     ecx, GFX_WIDTH
@@ -143,6 +147,8 @@ wm_start:
         call    cv_init
         mov     dword [wm_zcount], 0
         mov     dword [wm_focus], -1
+        mov     dword [wm_hover], -1
+        mov     dword [wm_click_win], 0
         mov     dword [wm_drag], DRAG_NONE
         mov     dword [wm_dirty_count], 0
         mov     eax, [mouse_x]
@@ -157,7 +163,9 @@ wm_start:
         mov     [wm_clock_last], eax
         call    wm_menu_load
         mov     byte [wm_active], 1
+..@wm_start.clock:
         call    wm_clock_tick
+..@wm_start.redraw:
         call    wm_dirty_all
         call    wm_flush
 .ok:
@@ -273,12 +281,14 @@ wm_create:
         loopnz  .title
         mov     byte [edi], 0
         ; id = поколение << 8 | слот
+..@wm_create.id:
         inc     dword [wm_gen + ebp * 4]
         mov     eax, [wm_gen + ebp * 4]
         shl     eax, 8
         or      eax, ebp
         mov     [ebx + win.id], eax
         mov     [esp + 28], eax         ; результат
+..@wm_create.raise:
         mov     [wm_windows + ebp * 4], ebx
         mov     ecx, [wm_zcount]        ; наверх
         mov     [wm_z + ecx * 4], ebp
@@ -372,6 +382,10 @@ wm_destroy:
         jne     .no_drag
         mov     dword [wm_drag], DRAG_NONE
 .no_drag:
+        cmp     [wm_hover], ebp         ; указатель был над ним — забыть
+        jne     .no_hover
+        mov     dword [wm_hover], -1
+.no_hover:
         mov     dword [wm_windows + ebp * 4], 0
         mov     eax, [esi + win.buf]
         call    kfree
@@ -435,6 +449,7 @@ wm_raise:
         ret
 
 ; wm_set_focus: ESI -> win — фокус (заголовки старого и нового — перерисовать)
+; Старому окну — WE_BLUR, новому — WE_FOCUS (шаг 20).
 wm_set_focus:
         pushad
         mov     eax, [wm_focus]
@@ -447,6 +462,9 @@ wm_set_focus:
         test    esi, esi
         jz      .old_gone
         call    wm_dirty_window
+..@wm_set_focus.blur:
+        mov     eax, WE_BLUR
+        call    wm_post_plain
 .old_gone:
         pop     esi
 .new:
@@ -454,6 +472,9 @@ wm_set_focus:
         mov     [wm_focus], eax
         call    wm_dirty_window
         call    wm_dirty_taskbar
+..@wm_set_focus.focus:
+        mov     eax, WE_FOCUS
+        call    wm_post_plain
 .done:
         popad
         ret
@@ -553,6 +574,7 @@ wm_draw:
         mov     [wm_draw_win], esi
         mov     bl, [edi + wdraw.color]
         and     bl, 15
+..@wm_draw.dispatch:
         jmp     [.ops + eax * 4]
 .fill:
         call    .rect_args
@@ -638,10 +660,17 @@ wm_draw:
 ;  wm_post — событие в очередь окна, разбудить владельца
 ;  Вход: ESI -> win, EAX = тип, ECX = x, EDX = y, EBX = данные
 ;  Движение мыши склеивается с последним непрочитанным движением.
+;
+;  Очередь полна — событие теряется, окно считает потери (win.lost). Когда
+;  место появится, перед следующим событием встанет WE_LOST с числом
+;  потерянных: программа узнает, что пропустила, например, WE_MOUSE_UP, и
+;  сбросит своё состояние (шаг 20). Для этого нужно два свободных места.
 ; ----------------------------------------------------------------------------
 wm_post:
         pushad
         mov     edi, [esi + win.q_head]
+        cmp     dword [esi + win.lost], 0 ; были потери — не склеивать: новое
+        jne     .new                    ; движение — уже после дыры
         cmp     eax, WE_MOUSE_MOVE
         jne     .new
         cmp     edi, [esi + win.q_tail]
@@ -652,32 +681,93 @@ wm_post:
         lea     ebp, [esi + win.queue + ebp]
         cmp     dword [ebp + wevent.type], WE_MOUSE_MOVE
         jne     .new
+..@wm_post.replace:
         mov     [ebp + wevent.x], cx    ; заменить координаты
         mov     [ebp + wevent.y], dx
         mov     [ebp + wevent.data], ebx
         jmp     .wake
 .new:
+        ; свободных мест: WM_QUEUE − 1 − занятые (одно место всегда пусто:
+        ; так полная очередь отличается от пустой)
+        mov     ebp, edi
+        sub     ebp, [esi + win.q_tail]
+        and     ebp, WM_QUEUE - 1
+        neg     ebp
+        add     ebp, WM_QUEUE - 1
+..@wm_post.room:
+        cmp     dword [esi + win.lost], 0
+        je      .one
+        cmp     ebp, 2                  ; WE_LOST и само событие
+        jb      .lost
+..@wm_post.lost_event:
+        push    eax
+        push    ebx
+        push    ecx
+        push    edx
+        mov     eax, WE_LOST
+        mov     ebx, [esi + win.lost]
+        xor     ecx, ecx
+        xor     edx, edx
+        call    .put
+        mov     dword [esi + win.lost], 0
+        pop     edx
+        pop     ecx
+        pop     ebx
+        pop     eax
+        jmp     .store
+.one:
+        test    ebp, ebp
+        jz      .lost
+.store:
+        call    .put
+        jmp     .wake
+.lost:
+..@wm_post.lost:
+        inc     dword [esi + win.lost]  ; очередь полна
+        inc     dword [wm_lost_events]
+        jmp     .done
+; .put: EAX, ECX, EDX, EBX — событие в голову очереди ESI. Портит EDI, EBP
+.put:
+        mov     edi, [esi + win.q_head]
         lea     ebp, [edi + 1]
         and     ebp, WM_QUEUE - 1
-        cmp     ebp, [esi + win.q_tail]
-        jne     .room
-        inc     dword [wm_lost_events]  ; очередь полна
-        jmp     .done
-.room:
         mov     [esi + win.q_head], ebp
         shl     edi, 4
         lea     edi, [esi + win.queue + edi]
         mov     [edi + wevent.type], eax
-        mov     eax, [esi + win.id]
-        mov     [edi + wevent.win], eax
+        mov     ebp, [esi + win.id]
+        mov     [edi + wevent.win], ebp
         mov     [edi + wevent.x], cx
         mov     [edi + wevent.y], dx
         mov     [edi + wevent.data], ebx
+        ret
 .wake:
         mov     eax, [esi + win.owner]  ; канал — поле wm_chan владельца
         add     eax, proc.wm_chan
         call    sched_wakeup
 .done:
+        popad
+        ret
+
+; wm_post_plain: ESI -> win, EAX = тип — событие без координат и данных
+wm_post_plain:
+        pushad
+        xor     ecx, ecx
+        xor     edx, edx
+        xor     ebx, ebx
+        call    wm_post
+        popad
+        ret
+
+; wm_post_state: ESI -> win — WE_STATE с флагами WS_MIN / WS_MAX (шаг 20)
+wm_post_state:
+        pushad
+        mov     ebx, [esi + win.flags]
+        and     ebx, WF_MIN | WF_MAX
+        mov     eax, WE_STATE
+        xor     ecx, ecx
+        xor     edx, edx
+        call    wm_post
         popad
         ret
 
@@ -762,6 +852,7 @@ wm_hit:
         jge     .miss
         pop     eax                     ; (номер в порядке — не нужен)
         ; Уголок: последние WM_GRIP точек по обеим осям
+..@wm_hit.grip:
         mov     eax, ecx
         sub     eax, WM_GRIP
         cmp     edi, eax
@@ -1352,12 +1443,27 @@ wm_mouse:
         call    wm_dirty_cursor
         movzx   eax, word [ebp + mouse_event.x]
         movzx   edx, word [ebp + mouse_event.y]
+        cmp     eax, [wm_cur_x]         ; сдвинулся ли указатель (только колесо —
+        setne   cl                      ; не движение: WE_MOUSE_MOVE не нужен)
+        cmp     edx, [wm_cur_y]
+        setne   ch
+        or      cl, ch
+        mov     [wm_moved], cl
         mov     [wm_cur_x], eax
         mov     [wm_cur_y], edx
         call    wm_dirty_cursor
         movzx   ebx, byte [ebp + mouse_event.buttons]
         mov     [wm_buttons], ebx
         movzx   edi, byte [ebp + mouse_event.changed]
+        mov     [wm_changed], edi
+        movsx   ecx, byte [ebp + mouse_event.wheel]
+        mov     [wm_wheel], ecx
+..@wm_mouse.hover:
+        cmp     dword [wm_drag], DRAG_NONE ; указатель над другим окном? —
+        jne     .drag_mode              ; WE_MOUSE_LEAVE / WE_MOUSE_ENTER
+        call    wm_update_hover         ; (пока что-то тащим — не следим)
+.drag_mode:
+..@wm_mouse.drag_mode:
         mov     ecx, [wm_drag]
         jmp     [.modes + ecx * 4]
 
@@ -1366,11 +1472,14 @@ wm_mouse:
         mov     ecx, edi
         and     ecx, ebx                ; нажатые сейчас кнопки
         jnz     .press
+..@wm_mouse.menu_hover:
         cmp     byte [wm_menu_open], 0  ; меню открыто — подсветка пункта
         je      .move_over
         call    wm_menu_hover
         jmp     .done
 .move_over:
+        cmp     byte [wm_moved], 0      ; не сдвинулся — не движение
+        je      .done
         call    wm_hit                  ; просто движение: окну под указателем
         cmp     ecx, HT_CLIENT
         jne     .done
@@ -1380,11 +1489,13 @@ wm_mouse:
 .press:
         cmp     byte [wm_menu_open], 0  ; меню «Пуск» открыто — щелчок ему
         je      .no_menu
+..@wm_mouse.menu:
         call    wm_menu_click
         jmp     .done
 .no_menu:
         cmp     edx, WM_DESK_H          ; панель задач
         jl      .windows
+..@wm_mouse.taskbar:
         call    wm_taskbar_click
         jmp     .done
 .windows:
@@ -1394,6 +1505,7 @@ wm_mouse:
         call    wm_raise
         mov     eax, [esi + win.slot]
         mov     [wm_drag_slot], eax
+..@wm_mouse.part:
         cmp     ecx, HT_TITLE
         je      .start_move
         cmp     ecx, HT_CLOSE
@@ -1523,7 +1635,11 @@ wm_mouse:
         call    .drag_win
         mov     eax, WE_MOUSE_MOVE
         test    edi, edi
-        jz      .client_post
+        jnz     .client_button
+        cmp     byte [wm_moved], 0      ; ни кнопок, ни движения (колесо)
+        jne     .client_post
+        jmp     .done
+.client_button:
         mov     eax, WE_MOUSE_DOWN      ; изменились кнопки: нажали ещё одну
         test    edi, [wm_buttons]       ; или отпустили
         jnz     .client_post
@@ -1535,6 +1651,19 @@ wm_mouse:
 .release:
         mov     dword [wm_drag], DRAG_NONE
 .done:
+..@wm_mouse.wheel:
+        cmp     dword [wm_wheel], 0     ; колесо — окну под указателем
+        je      .no_wheel               ; (с захватом — захватившему)
+        call    wm_wheel_target
+        test    esi, esi
+        jz      .no_wheel
+        mov     eax, WE_WHEEL
+        call    wm_post_mouse
+.no_wheel:
+        cmp     dword [wm_drag], DRAG_NONE ; кнопку отпустили — указатель,
+        jne     .exit                   ; может быть, уже над другим окном
+        call    wm_update_hover
+.exit:
         popad
         ret
 ; .drag_win: ESI -> окно, которое тащим (wm_drag_slot)
@@ -1554,6 +1683,7 @@ wm_minimize:
         pushad
         call    wm_dirty_window
         or      dword [esi + win.flags], WF_MIN
+        call    wm_post_state           ; WE_STATE, затем (если был) WE_BLUR
         mov     eax, [esi + win.slot]
         cmp     eax, [wm_focus]
         jne     .done
@@ -1566,6 +1696,7 @@ wm_minimize:
 ; wm_restore: ESI -> win — развернуть из свёрнутого, наверх, в фокус
 wm_restore:
         and     dword [esi + win.flags], ~WF_MIN
+        call    wm_post_state           ; WE_STATE, затем WE_FOCUS
         call    wm_raise
         jmp     wm_dirty_taskbar
 
@@ -1578,6 +1709,7 @@ wm_toggle_max:
         call    wm_dirty_window
         test    dword [esi + win.flags], WF_MAX
         jnz     .restore
+..@wm_toggle_max.save:
         mov     eax, [esi + win.x]      ; запомнить место и размер
         mov     [esi + win.save_x], eax
         mov     eax, [esi + win.y]
@@ -1590,9 +1722,11 @@ wm_toggle_max:
         mov     dword [esi + win.y], 0
         mov     ecx, WM_MAX_W
         mov     edx, WM_MAX_H
+..@wm_toggle_max.resize:
         call    wm_resize
         jc      .done
         or      dword [esi + win.flags], WF_MAX
+        call    wm_post_state           ; после WE_RESIZE
         jmp     .done
 .restore:
         mov     eax, [esi + win.save_x]
@@ -1603,6 +1737,7 @@ wm_toggle_max:
         mov     edx, [esi + win.save_h]
         call    wm_resize
         and     dword [esi + win.flags], ~WF_MAX
+        call    wm_post_state
 .done:
         call    wm_dirty_window
         popad
@@ -1622,6 +1757,15 @@ wm_focus_top:
         call    wm_set_focus
         jmp     .done
 .nobody:
+        mov     eax, [wm_focus]         ; у прежнего (свёрнутого) — WE_BLUR
+        cmp     eax, -1
+        je      .no_old
+        mov     esi, [wm_windows + eax * 4]
+        test    esi, esi
+        jz      .no_old
+        mov     eax, WE_BLUR
+        call    wm_post_plain
+.no_old:
         mov     dword [wm_focus], -1
         call    wm_dirty_taskbar
 .done:
@@ -1804,6 +1948,7 @@ wm_taskbar_click:
         pushad
         cmp     eax, 2 + TB_START_W
         jae     .windows
+..@wm_taskbar_click.open_menu:
         mov     byte [wm_menu_open], 1  ; Пуск — открыть меню
         mov     dword [wm_menu_hot], -1
         call    wm_dirty_menu
@@ -1831,12 +1976,14 @@ wm_taskbar_click:
 .found:
         test    dword [esi + win.flags], WF_MIN
         jz      .shown
+..@wm_taskbar_click.restore:
         call    wm_restore
         jmp     .done
 .shown:
         mov     eax, [esi + win.slot]
         cmp     eax, [wm_focus]
         jne     .raise
+..@wm_taskbar_click.minimize:
         call    wm_minimize             ; в фокусе — свернуть
         jmp     .done
 .raise:
@@ -2118,8 +2265,10 @@ wm_menu_click:
         call    wm_dirty_taskbar
         cmp     ecx, -1
         je      .done
+..@wm_menu_click.exit_item:
         cmp     ecx, [wm_menu_count]
         jne     .launch
+..@wm_menu_click.exit:
         mov     byte [wm_exit], 1       ; «Выход» — как F12
         jmp     .done
 .launch:
@@ -2135,8 +2284,13 @@ wm_menu_click:
         popad
         ret
 
-; wm_post_mouse: ESI -> win, EAX = тип — координаты указателя в рабочей
-; области, кнопки
+; ----------------------------------------------------------------------------
+;  wm_post_mouse — событие мыши окну
+;  Вход: ESI -> win, EAX = тип (WE_MOUSE_*, WE_WHEEL)
+;  x, y — указатель в рабочей области. data — по байту (шаг 20):
+;    кнопки | число щелчков (DOWN/UP) или шаги колеса (WHEEL) << 8 |
+;    модификаторы клавиатуры << 16
+; ----------------------------------------------------------------------------
 wm_post_mouse:
         pushad
         mov     ecx, [wm_cur_x]
@@ -2146,8 +2300,156 @@ wm_post_mouse:
         sub     edx, [esi + win.y]
         sub     edx, WM_BORDER + WM_TITLE
         mov     ebx, [wm_buttons]
+        cmp     eax, WE_MOUSE_DOWN
+        jne     .not_down
+        call    wm_click                ; щелчок: первый, двойной, ...
+.not_down:
+        cmp     eax, WE_MOUSE_DOWN
+        je      .clicks
+        cmp     eax, WE_MOUSE_UP
+        je      .clicks
+        cmp     eax, WE_WHEEL
+        jne     .mods
+..@wm_post_mouse.wheel:
+        movzx   edi, byte [wm_wheel]    ; шаги колеса со знаком — байт 1
+        jmp     .byte1
+.clicks:
+        movzx   edi, byte [wm_click_count]
+.byte1:
+        shl     edi, 8
+        or      ebx, edi
+.mods:
+..@wm_post_mouse.mods:
+        push    eax
+        call    kbd_modifiers           ; AL = KMOD_*
+        movzx   edi, al
+        pop     eax
+        shl     edi, 16
+        or      ebx, edi
         call    wm_post
         popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_click — посчитать щелчки (шаг 20). Вход: ESI -> win, нажатие кнопки
+;  Нажата та же кнопка в том же окне, не позже WM_DCLICK_TICKS после
+;  прошлого нажатия и не дальше WM_DCLICK_DIST точек — wm_click_count + 1
+;  (двойной, тройной щелчок…), иначе 1. Порог один на всю систему.
+; ----------------------------------------------------------------------------
+wm_click:
+        pushad
+        mov     ebx, [wm_changed]       ; какая кнопка нажата сейчас
+        and     ebx, [wm_buttons]
+        mov     eax, [timer_ticks]
+        cmp     ebx, [wm_click_btn]
+        jne     .first
+        mov     ecx, [esi + win.id]
+        cmp     ecx, [wm_click_win]
+        jne     .first
+..@wm_click.time:
+        mov     ecx, eax
+        sub     ecx, [wm_click_time]
+        cmp     ecx, WM_DCLICK_TICKS
+        ja      .first
+..@wm_click.dist:
+        mov     ecx, [wm_cur_x]         ; |dx| ≤ DIST: dx + DIST в [0, 2·DIST]
+        sub     ecx, [wm_click_x]
+        add     ecx, WM_DCLICK_DIST
+        cmp     ecx, 2 * WM_DCLICK_DIST
+        ja      .first
+        mov     ecx, [wm_cur_y]
+        sub     ecx, [wm_click_y]
+        add     ecx, WM_DCLICK_DIST
+        cmp     ecx, 2 * WM_DCLICK_DIST
+        ja      .first
+        cmp     byte [wm_click_count], 255
+        je      .save
+..@wm_click.again:
+        inc     byte [wm_click_count]
+        jmp     .save
+.first:
+        mov     byte [wm_click_count], 1
+.save:
+        mov     [wm_click_btn], ebx
+        mov     ecx, [esi + win.id]
+        mov     [wm_click_win], ecx
+        mov     [wm_click_time], eax
+        mov     ecx, [wm_cur_x]
+        mov     [wm_click_x], ecx
+        mov     ecx, [wm_cur_y]
+        mov     [wm_click_y], ecx
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  wm_update_hover — над рабочей областью какого окна указатель (шаг 20)
+;  Сменилось окно — прежнему WE_MOUSE_LEAVE, новому WE_MOUSE_ENTER. Над
+;  рамкой, заголовком, панелью, открытым меню — ни над каким.
+; ----------------------------------------------------------------------------
+wm_update_hover:
+        pushad
+        mov     ebx, -1                 ; новое окно: слот или -1
+        cmp     byte [wm_menu_open], 0
+        jne     .have
+        mov     eax, [wm_cur_x]
+        mov     edx, [wm_cur_y]
+        call    wm_hit
+        cmp     ecx, HT_CLIENT
+        jne     .have
+        mov     ebx, [esi + win.slot]
+.have:
+        mov     eax, [wm_hover]
+        cmp     eax, ebx
+        je      .done
+        mov     [wm_hover], ebx
+        cmp     eax, -1
+        je      .enter
+..@wm_update_hover.leave:
+        mov     esi, [wm_windows + eax * 4]
+        test    esi, esi
+        jz      .enter
+        mov     eax, WE_MOUSE_LEAVE
+        call    wm_post_mouse
+.enter:
+        cmp     ebx, -1
+        je      .done
+..@wm_update_hover.enter:
+        mov     esi, [wm_windows + ebx * 4]
+        mov     eax, WE_MOUSE_ENTER
+        call    wm_post_mouse
+.done:
+        popad
+        ret
+
+; wm_wheel_target: -> ESI -> окно для колеса или 0. С захватом (кнопка
+; нажата в рабочей области) — захватившее; иначе окно под указателем, если
+; указатель над его рабочей областью
+wm_wheel_target:
+        push    eax
+        push    ecx
+        push    edx
+        xor     esi, esi
+        mov     eax, [wm_drag]
+        cmp     eax, DRAG_CLIENT
+        je      .captured
+        cmp     eax, DRAG_NONE
+        jne     .done                   ; тащим окно — колесо никому
+        cmp     byte [wm_menu_open], 0
+        jne     .done
+        mov     eax, [wm_cur_x]
+        mov     edx, [wm_cur_y]
+        call    wm_hit
+        cmp     ecx, HT_CLIENT
+        je      .done
+        xor     esi, esi
+        jmp     .done
+.captured:
+        mov     eax, [wm_drag_slot]
+        mov     esi, [wm_windows + eax * 4]
+.done:
+        pop     edx
+        pop     ecx
+        pop     eax
         ret
 
 ; wm_dirty_cursor: EAX = x, EDX = y — место указателя
@@ -2222,14 +2524,17 @@ wm_run:
         sti
         mov     esi, wm_mouse_event
         call    wm_mouse
+..@wm_run.exit_check:
         cmp     byte [wm_exit], 0       ; «Выход» в меню
         jne     .exit
         jmp     .loop
 .idle:
         sti
         call    wm_clock_tick
+..@wm_run.flush:
         call    wm_flush                ; события разобраны — на экран
         cli
+..@wm_run.sleep:
         mov     eax, mouse_queue        ; до события мыши, но не дольше тика:
         mov     edx, 1                  ; клавиатура и программы будят
         call    sched_sleep             ; не этот канал
@@ -2245,7 +2550,7 @@ str_wm_menu_exit db 'Exit to monitor', 0
 str_wm_menu_file db '/MENU.TXT', 0
 str_wm_menu_default:
         db      'Terminal=term', 10, 'Clock=clock', 10, 'Paint=wpaint', 10
-        db      'Hello=winhello', 10, 0
+        db      'Hello=winhello', 10, 'Events=events', 10, 0
 str_wm_desktop  db 'AsmOS desktop - programs: Start menu; F12: back to the monitor', 0
 
         section .bss
@@ -2287,6 +2592,14 @@ wm_menu_hot     resd 1                  ; пункт меню под указа�
 wm_menu_count   resd 1
 wm_clock_last   resd 1
 wm_launch_errors resd 1
+wm_changed      resd 1                  ; кнопки, изменившиеся в событии мыши
+wm_wheel        resd 1                  ; шаги колеса в событии мыши
+wm_hover        resd 1                  ; слот окна под указателем или -1
+wm_click_btn    resd 1                  ; прошлое нажатие: кнопка, окно,
+wm_click_win    resd 1                  ; время, место — для двойного щелчка
+wm_click_time   resd 1
+wm_click_x      resd 1
+wm_click_y      resd 1
 wm_menu         resb WM_MENU_MAX * WM_MENU_ENTRY
 wm_menu_text    resb WM_MENU_FILE_MAX
 wm_tb_text      resb WM_TITLE_LEN
@@ -2295,5 +2608,7 @@ wm_menu_open    resb 1
 wm_exit         resb 1                  ; «Выход» из меню
 wm_clock_hour   resb 1
 wm_clock_minute resb 1
+wm_click_count  resb 1                  ; щелчков подряд
+wm_moved        resb 1                  ; указатель сдвинулся в этом событии
 
         section .text

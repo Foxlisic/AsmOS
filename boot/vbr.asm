@@ -100,6 +100,7 @@ start:
         mov     bp, VBR_ADDR
         mov     [bp + VAR_USE_EDD], al  ; AL = 0: пока считаем, что EDD нет
 
+..@vbr.drive:
         ; Номер диска в BPB записан mkfs.fat «на всякий случай».
         ; Истинный номер — тот, что передал BIOS через MBR.
         mov     [bp + BPB_DRIVE_NUM], dl
@@ -107,6 +108,7 @@ start:
 ; ----------------------------------------------------------------------------
 ;  Способ чтения диска: LBA (EDD) или CHS — так же, как в MBR
 ; ----------------------------------------------------------------------------
+..@vbr.edd_check:
 %ifndef FORCE_CHS
         mov     ah, 0x41                ; проверка расширений INT 13h
         mov     bx, 0x55AA
@@ -190,6 +192,7 @@ start:
         jb      .check_entry
         inc     eax                     ; следующий сектор каталога
         loop    .read_dir_sector
+..@vbr.found_check:
         jmp     error_not_found
 
 ; ----------------------------------------------------------------------------
@@ -211,6 +214,7 @@ start:
         ; Номера 0, 1 и 0xFFF7 (повреждён) недопустимы. Вычитаем 2:
         ; допустимые кластеры 2..0xFFF6 дают 0..0xFFF4, а 0, 1 и 0xFFF7
         ; превращаются в 0xFFFE, 0xFFFF и 0xFFF5 — их ловит одно сравнение.
+..@vbr.cluster_ok:
         dec     ax
         dec     ax
         cmp     ax, FAT16_BAD - FAT16_FIRST_DATA
@@ -276,6 +280,7 @@ read_sector:
         cmp     byte [bp + VAR_USE_EDD], 0
         jne     .lba
 
+..@vbr_read.chs:
         ; --- CHS ---
         ;   сектор  = LBA mod SPT + 1
         ;   головка = (LBA / SPT) mod HEADS

@@ -88,6 +88,7 @@ kheap_init:
         mov     ecx, KHEAP_INITIAL
         call    kheap_grow
         jnc     .ok
+..@kheap_init.no_memory:
         KPANIC  `kheap_init: no memory for the kernel heap`
 .ok:
         pop     ecx
@@ -106,11 +107,13 @@ kmalloc:
         push    edi
         pushfd
         cli
+..@kmalloc.range:
         test    ecx, ecx
         jz      .fail
         cmp     ecx, KHEAP_MAX_ALLOC
         ja      .fail
         ; Нужный размер блока: данные + 12, вверх до 8, не меньше 24
+..@kmalloc.round:
         add     ecx, HEAP_OVERHEAD + HEAP_ALIGN - 1
         and     ecx, HEAP_SIZE_MASK
         cmp     ecx, HEAP_MIN_BLOCK
@@ -145,11 +148,13 @@ kmalloc:
 
 .found:                                 ; EDI = свободный блок >= ECX
         call    heap_bin_remove
+..@kmalloc.remainder:
         mov     eax, [edi + hblk.size]
         mov     edx, eax
         sub     edx, ecx                ; остаток
         cmp     edx, HEAP_MIN_BLOCK
         jb      .whole                  ; мал для блока — отдаём целиком
+..@kmalloc.split:
         mov     eax, ecx
         call    heap_set_used           ; наш блок — нужного размера
         push    edi
@@ -204,6 +209,7 @@ kzalloc:
 ;  Неверный адрес — паника (см. kheap_check_ptr).
 ; ----------------------------------------------------------------------------
 kfree:
+..@kfree.null_check:
         test    eax, eax
         jz      .null
         pushad
@@ -211,6 +217,7 @@ kfree:
         cli
         call    kheap_check_ptr
         jnc     .valid
+..@kfree.bad_block:
         KPANIC  `kfree(%p): %s`, eax, esi
 .valid:
         lea     edi, [eax - HEAP_HEADER] ; EDI = блок
@@ -219,14 +226,17 @@ kfree:
         ; Сигнатуру меняем сразу: если блок сейчас вольётся в предыдущий,
         ; его заголовок останется внутри с 'FREE', и повторный kfree по
         ; старому адресу будет пойман как двойное освобождение
+..@kfree.mark_free:
         mov     dword [edi + hblk.magic], HEAP_MAGIC_FREE
 
         ; --- Следующий блок свободен? Влить его в наш ---
+..@kfree.next_free:
         lea     edx, [edi + eax]
         cmp     edx, [heap_end]
         jae     .no_next                ; мы последние
         test    dword [edx + hblk.size], HEAP_USED
         jnz     .no_next
+..@kfree.merge_next:
         push    edi
         mov     edi, edx
         call    heap_bin_remove
@@ -240,11 +250,13 @@ kfree:
         mov     edx, [edi - HEAP_FOOTER]
         test    edx, HEAP_USED
         jnz     .no_prev
+..@kfree.merge_prev:
         sub     edi, edx
         call    heap_bin_remove
         add     eax, edx
 .no_prev:
         call    heap_trim               ; большой хвост — страницы в PMM
+..@kfree.insert:
         call    heap_set_free
         call    heap_bin_insert
         popfd
@@ -330,6 +342,7 @@ kheap_grow:
 .size_ok:
         add     ecx, PAGE_SIZE - 1
         shr     ecx, PAGE_SHIFT         ; страниц
+..@kheap_grow.enough:
         cmp     ecx, [pmm_free_count]   ; хватит кадров?
         ja      .fail
         mov     eax, KHEAP_END
@@ -399,6 +412,7 @@ heap_trim:
         push    ebx
         push    ecx
         push    edx
+..@heap_trim.last:
         lea     ecx, [edi + eax]
         cmp     ecx, [heap_end]
         jne     .done                   ; не последний
@@ -406,6 +420,7 @@ heap_trim:
         jb      .done
         ; Новый конец: начало блока + минимум, вверх до страницы,
         ; но не ниже KHEAP_START + KHEAP_INITIAL
+..@heap_trim.new_end:
         lea     ecx, [edi + HEAP_MIN_BLOCK + PAGE_SIZE - 1]
         and     ecx, PG_ADDR_MASK
         cmp     ecx, KHEAP_START + KHEAP_INITIAL

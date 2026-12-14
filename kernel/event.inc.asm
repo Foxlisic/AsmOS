@@ -99,6 +99,7 @@ event_find:
         and     edi, EVENT_SLOT_MASK
         shl     edi, 4                  ; event_size = 16
         add     edi, events
+..@event_find.id_match:
         cmp     [edi + event.id], eax
         jne     .bad
         cmp     dword [edi + event.state], EVENT_FREE
@@ -123,10 +124,13 @@ event_signal:
         cli
         call    event_find
         jc      .done
+..@event_signal.pending:
         cmp     dword [edi + event.state], EVENT_PENDING
         jne     .twice
+..@event_signal.result:
         mov     [edi + event.result], edx ; сначала результат,
         mov     dword [edi + event.state], EVENT_SIGNALED ; потом состояние
+..@event_signal.wakeup:
         call    sched_wakeup            ; канал — ID (он в EAX)
         popfd
         pop     edi
@@ -193,8 +197,10 @@ event_wait:
         pushfd
         test    dword [esp], EFLAGS_IF
         jnz     .if_ok
+..@event_wait.no_irq:
         KPANIC  `event_wait with interrupts disabled`
 .if_ok:
+..@event_wait.deadline:
         ; Срок в тиках: вверх до тика и ещё один — неполный первый тик
         xor     ecx, ecx                ; 0 — без срока
         test    edx, edx
@@ -217,6 +223,7 @@ event_wait:
         cli
         call    event_find
         jc      .invalid
+..@event_wait.check:
         cmp     dword [edi + event.state], EVENT_SIGNALED
         je      .signaled
         test    ecx, ecx

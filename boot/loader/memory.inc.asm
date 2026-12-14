@@ -43,8 +43,10 @@ detect_memory:
 %if MEM_TEST <= 1
         call    mem_e820
         mov     bl, MEM_E820
+..@detect_memory.e820_ok:
         jnc     .found
 %endif
+..@detect_memory.fallback:
 %if MEM_TEST <= 2
         call    mem_e801
         mov     bl, MEM_E801
@@ -88,10 +90,12 @@ mem_e820:
         int     0x15
         jc      .end                    ; CF после первого вызова — функции
                                         ; нет; после остальных — конец списка
+..@mem_e820.smap:
         cmp     eax, SMAP_SIGNATURE
         jne     .end                    ; BIOS не знает E820
 
         ; Фильтр записей
+..@mem_e820.filter:
         test    byte [di + mmap_entry.attr], 1
         jz      .skip                   ; запись помечена недействительной
         mov     eax, [di + mmap_entry.length_lo]

@@ -93,6 +93,7 @@ con_init:
         mov     byte [con_mono], 0
         cmp     word [BDA_CRTC_PORT], CRTC_PORT_MONO
         jne     .size
+..@con_init.mono:
         mov     dword [con_vram], VRAM_MONO
         mov     word [con_crtc], CRTC_PORT_MONO
         mov     byte [con_mono], 1
@@ -123,6 +124,7 @@ con_init:
         mov     [con_rows], eax
 
         ; Позиция курсора, оставленная BIOS
+..@con_init.cursor:
         movzx   eax, byte [BDA_CURSOR_ROW]
         cmp     eax, [con_rows]
         jb      .row_ok

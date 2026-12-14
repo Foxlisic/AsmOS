@@ -225,19 +225,36 @@ Colours: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 light gr
 
 Clipped to the client area. Text: 8 px per char, 16 px per line.
 
-`wevent` (`SYS_WIN_EVENT`): `.type dd, .win dd, .x dw, .y dw, .data dd`.
+`wevent` (`SYS_WIN_EVENT`): `.type dd, .win dd, .x dw, .y dw, .data dd`. Full
+reference (Russian): `doc/events.md` — every type, field layout, ordering, examples.
 
 | type | Meaning | fields |
 |---|---|---|
-| `WE_MOUSE_MOVE` 1 | pointer moved over client (or anywhere while a button is held after a client press) | x, y (client coords, may be negative when captured), data = buttons |
-| `WE_MOUSE_DOWN` 2 / `WE_MOUSE_UP` 3 | button change | x, y, data = buttons (1 left, 2 right, 4 middle) |
+| `WE_MOUSE_MOVE` 1 | pointer moved over client (or anywhere while a button is held after a client press) | x, y (client coords, signed: may be negative when captured), data = mouse |
+| `WE_MOUSE_DOWN` 2 / `WE_MOUSE_UP` 3 | button change | x, y, data = mouse + click count |
 | `WE_KEY` 4 | key, focused window only | data = key event (below) |
 | `WE_CLOSE` 5 | user pressed × | you must exit (or destroy the window) yourself |
 | `WE_RESIZE` 6 | client resized (also maximize/restore) | x = new width, y = new height; buffer is white except old content in the top-left: redraw everything |
+| `WE_FOCUS` 7 / `WE_BLUR` 8 | window got / lost keyboard focus; `WE_FOCUS` is the first event of every new window | — |
+| `WE_WHEEL` 9 | wheel over the client (or captured) — goes to the window under the pointer, not the focused one | x, y, data = mouse + steps |
+| `WE_MOUSE_ENTER` 10 / `WE_MOUSE_LEAVE` 11 | pointer entered / left the client area (not sent while a button is held) | x, y |
+| `WE_STATE` 12 | minimized / maximized / restored | data = `WS_MIN` 1 \| `WS_MAX` 2 (0 = normal) |
+| `WE_LOST` 13 | queue (31 events) overflowed; queued before the next event | data = number of lost events: reset drag/press state |
+
+Mouse `data` bytes: `[wev + WEV_BUTTONS]` buttons held now (1 left, 2 right, 4 middle;
+on `WE_MOUSE_UP` the released button is already gone), `[wev + WEV_CLICKS]` click number
+for DOWN/UP (1, 2 = double, 3…; same button, same window, ≤ 0.5 s and ≤ 4 px from the
+previous press), `[wev + WEV_WHEEL]` signed wheel steps for `WE_WHEEL` (> 0 = towards the
+user / down), `[wev + WEV_MODS]` keyboard modifiers `KMOD_*`.
+
+Typical order: maximize → `WE_RESIZE`, `WE_STATE`; minimize → `WE_STATE`, `WE_BLUR`;
+restore from taskbar → `WE_STATE`, `WE_FOCUS`; press, drag out, release → `DOWN`, `MOVE`,
+`UP`, `WE_MOUSE_LEAVE`. Consecutive unread `WE_MOUSE_MOVE` are merged; a wheel-only
+packet produces no `WE_MOUSE_MOVE`. Skip unknown event types.
 
 Key event dword: bits 0–7 ASCII char (0 for keys without a char), bits 8–15 key code
 `KEY_*` (scan code set 1, E0-prefixed keys have bit 7 set, e.g. `KEY_UP` = 0xC8),
-bits 16–23 modifiers `KMOD_SHIFT 1, KMOD_CTRL 2, KMOD_ALT 4, KMOD_CAPS 8`,
+bits 16–23 modifiers `KMOD_SHIFT 1, KMOD_CTRL 2, KMOD_ALT 4, KMOD_CAPS 8, KMOD_NUM 16`,
 bit 31 = released. **Ignore events with bit 31 set** unless you need key-up. Enter = 10,
 Backspace = 8, Tab = 9, Esc = 27, Ctrl+C = 3 (delivered as a normal key on the desktop),
 F12 is taken by the desktop (exit).
@@ -398,7 +415,7 @@ Event-loop rules:
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 399 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 404 tests,
    must print `SELFTEST PASSED`).
 
 ## 7. Autonomous testing (QEMU, no display)
@@ -519,3 +536,45 @@ Other useful checks:
 - Big buffers: `.bss` (up to the 16 MiB image limit) or `SYS_SBRK`.
 - Total RAM in QEMU is 16 MiB; the screen buffer and each window buffer come from the
   kernel heap (a 600×400 window = 240 KB).
+
+## 9. Execution schema anchors (`doc/schema.txt`)
+
+`doc/schema.txt` describes the execution flow (boot stages, kernel procedures, user
+programs) as flowcharts; `make schema` renders `doc/schema.html`. Every node points to
+a place in the sources. The build checks those links, so **any change to control flow
+must keep the schema in sync — otherwise `make` fails.**
+
+A node points either at an existing label (`.scan`, `read_sector`) or at an **anchor**:
+a zero-size label that exists only for the schema.
+
+```nasm
+        call    read_sector
+..@mbr.read_ok:                         ; anchor of node "@read_ok" in proc "mbr"
+        jc      error_read
+```
+
+```
+proc mbr boot/mbr.asm start "MBR"
+check @read_ok "Read OK?" fail=error_read "«MBR: read error»"
+```
+
+Facts:
+
+- Syntax: own line, column 0, `..@PROC.POINT:` where `PROC` is the schema `proc` ID.
+  In `schema.txt`: `@POINT` (current proc) or `@PROC.POINT`.
+- `..@` labels do **not** break NASM local-label scope (`.done` after an anchor still
+  belongs to the enclosing global label) and emit **no bytes**.
+- The build fails, with file and line, when: a node names a missing anchor; an anchor
+  exists in two files; an anchor exists but no node uses it; a local label referenced
+  by a proc is only found inside the next proc of the same file.
+
+Rules when you edit kernel, boot or user code:
+
+1. Move anchors together with the code they mark.
+2. Deleting a step: delete its anchor **and** its node in `schema.txt`.
+3. New meaningful step (check, call, branch): add a node and an anchor
+   `..@PROC.POINT:` right before the first instruction of the step (for a check —
+   before the compare; for a `fail=`/`else=` branch — before its first instruction).
+4. Never remove `..@` lines as "unused labels"; never rename them without the schema.
+5. `-` instead of a label only for steps done by the CPU or BIOS (no code in the repo).
+6. Run `make`; schema errors are build errors. See `doc/schema.md` («Якоря»).

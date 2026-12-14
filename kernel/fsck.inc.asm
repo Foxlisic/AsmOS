@@ -183,6 +183,7 @@ fsck_dir:
         je      .dir
         ; --- Файл: длина цепочки = ceil(размер / кластер) ---
         inc     dword [fsck_files]
+..@fsck_dir.file_chain:
         mov     eax, [fsck_stat + fs_stat.first_cluster]
         call    fsck_chain              ; ECX = кластеров
         mov     eax, [fsck_stat + fs_stat.size]

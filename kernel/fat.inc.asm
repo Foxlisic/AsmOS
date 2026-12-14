@@ -159,6 +159,7 @@ fs_init:
         jc      .bad
 
         ; --- Проверка BPB ---
+..@fs_init.bpb:
         mov     esi, str_fs_e_bpb
         cmp     word [edi + 510], 0xAA55
         jne     .bad
@@ -215,6 +216,7 @@ fs_init:
         mov     [fs_clusters], eax
         ; FAT16 — по числу кластеров, а не по надписи 'FAT16': так
         ; определяет тип и сама Microsoft
+..@fs_init.fat16:
         mov     esi, str_fs_e_type
         cmp     eax, 4085
         jb      .bad
@@ -565,6 +567,7 @@ fs_seek_cluster:
         push    ecx
         push    edx
         mov     ecx, eax                ; нужный номер
+..@fs_seek_cluster.cached:
         cmp     dword [ebx + fsh.clus], 0
         je      .from_first
         cmp     ecx, [ebx + fsh.clus_index]
@@ -582,6 +585,7 @@ fs_seek_cluster:
         cmp     edx, ecx
         je      .found
         call    fat_next
+..@fs_seek_cluster.chain_end:
         jc      .short
         inc     edx
         mov     [ebx + fsh.clus], eax
@@ -650,8 +654,10 @@ fs_build_index:
         call    fs_raw
         jc      .error
         mov     al, [esi]
+..@fs_build_index.end_mark:
         cmp     al, DIR_END_MARK
         je      .done                   ; дальше записей нет
+..@fs_build_index.kind:
         cmp     al, DIR_DELETED_MARK
         je      .forget
         mov     ah, [esi + DIR_ATTR]
@@ -749,6 +755,7 @@ fs_fill:
         call    fs_format_short         ; ESI -> запись
         pop     edi
         ; Контрольная сумма короткого имени — для проверки длинного
+..@fs_fill.checksum:
         call    fs_short_checksum       ; ESI -> запись -> AL
         mov     [fs_fill_sum], al
 
@@ -803,6 +810,7 @@ fs_read_lfn:
         add     eax, ecx
         call    fs_raw
         jc      .bad
+..@fs_read_lfn.match:
         cmp     byte [esi + DIR_ATTR], ATTR_LFN
         jne     .bad
         mov     al, [esi + LFN_CHECKSUM]
@@ -839,6 +847,7 @@ fs_read_lfn:
         inc     ecx
         cmp     ecx, ebp
         jb      .part
+..@fs_read_lfn.store:
         cmp     byte [fs_lfn_buf], 0
         je      .bad                    ; пустое имя
         mov     esi, fs_lfn_buf         ; имя цело — в дескриптор
@@ -952,6 +961,7 @@ fs_open:
         je      .novolume
         call    fs_device_prefix        ; «/hd0» — отбросить
         jc      .fail
+..@fs_open.absolute:
         mov     cl, [esi]
         cmp     cl, '/'
         je      .from_root
@@ -1005,6 +1015,7 @@ fs_open:
         cmp     byte [ebx + fsh.type], FS_TYPE_DIR
         jne     .notdir
         call    fs_dir_find_h           ; ESI -> имя -> курсор
+..@fs_open.found:
         jc      .notfound
         mov     eax, edx
         call    fs_open_at              ; EAX = новый
@@ -1098,6 +1109,7 @@ fs_device_prefix:
         jne     .none                   ; «/hd0x» — обычное имя
         test    edx, edx
         jnz     .nodev
+..@fs_device_prefix.strip:
         mov     esi, edi                ; «/hd0/a» -> «/a»
         cmp     byte [esi], 0
         jne     .none
@@ -1221,6 +1233,7 @@ fs_open_at:
         jc      .fail
         cmp     byte [ebx + fsh.type], FS_TYPE_DIR
         jne     .notdir
+..@fs_open_at.cursor:
         mov     ecx, [ebx + fsh.cursor]
         cmp     ecx, [ebx + fsh.count]
         jae     .empty
@@ -1232,6 +1245,7 @@ fs_open_at:
         call    fs_fill
         mov     ebx, edi
         jc      .free
+..@fs_open_at.is_dir:
         cmp     byte [ebx + fsh.type], FS_TYPE_DIR
         jne     .opened
         call    fs_build_index
@@ -1513,6 +1527,7 @@ fs_dir_find_h:
         call    fs_fill                 ; имена элемента ECX
         pop     esi
         jc      .skip
+..@fs_dir_find_h.name_eq:
         lea     edi, [fs_scratch + fsh.name]
         call    fs_name_eq
         je      .found
@@ -1595,6 +1610,7 @@ fs_read:
         push    ebp
         call    fs_get
         jc      .fail
+..@fs_read.is_file:
         cmp     byte [ebx + fsh.type], FS_TYPE_FILE
         jne     .isdir
         mov     eax, [ebx + fsh.size]   ; не дальше конца файла
@@ -1617,12 +1633,14 @@ fs_read:
         mov     esi, edx
         shr     esi, 9
         add     eax, esi                ; EAX = LBA сектора под позицией
+..@fs_read.aligned:
         and     edx, ATA_SECTOR - 1     ; EDX = смещение в секторе
         jnz     .partial
         cmp     ecx, ATA_SECTOR
         jb      .partial
         ; --- Целые секторы — прямо в буфер. Изменённый буфер дескриптора
         ;     сначала на диск: прямое чтение его бы не увидело ---
+..@fs_read.whole:
         push    eax
         call    fs_buf_flush
         pop     eax

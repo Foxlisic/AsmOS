@@ -152,14 +152,18 @@ pipe_write:
         test    ecx, ecx
         jz      .ok
         cli
+..@pipe_write.readers:
         cmp     dword [ebx + pipe.readers], 0
+..@pipe_write.discard:
         je      .ok                     ; читать некому — выбросить
+..@pipe_write.room:
         mov     edx, [ebx + pipe.head]
         inc     edx
         and     edx, PIPE_SIZE - 1
         cmp     edx, [ebx + pipe.tail]
         jne     .put
         ; Полон: спать, пока читатель не заберёт
+..@pipe_write.full:
         push    eax
         mov     eax, [cur_proc]
         cmp     dword [eax + proc.killed], 0

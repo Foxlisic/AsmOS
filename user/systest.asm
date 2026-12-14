@@ -44,6 +44,7 @@ start:
         mov     ebx, 7
         SYSCALL SYS_WRITE
         CHECK   5, -E_BADFD
+..@user_systest.fault_ptrs:
         ; 6. буфер в памяти ядра
         mov     ebx, STDOUT
         mov     ecx, 0x100000
@@ -62,6 +63,7 @@ start:
         mov     edx, 1
         SYSCALL SYS_READ
         CHECK   8, -E_BADFD
+..@user_systest.open:
         ; 9. путь в памяти ядра
         mov     ebx, 0x100000
         mov     ecx, O_READ
@@ -77,6 +79,7 @@ start:
         mov     ecx, 77
         SYSCALL SYS_OPEN
         CHECK   11, -E_INVAL
+..@user_systest.procs:
         ; 12. процесс ядра не убить
         xor     ebx, ebx
         SYSCALL SYS_KILL
@@ -91,6 +94,7 @@ start:
         xor     ecx, ecx                ; вывод — на консоль, ждать будем
         SYSCALL SYS_SPAWN
         CHECK   14, -E_NOPROC
+..@user_systest.spawn_hello:
         ; 15. запустить hello и дождаться: код 0
         mov     ebx, hello
         xor     ecx, ecx
@@ -113,6 +117,7 @@ start:
         xor     ecx, ecx                ; ждать (не WAIT_NOHANG)
         SYSCALL SYS_WAIT
         CHECK   18, -E_NOPROC
+..@user_systest.sleep:
         ; 19. sleep 100 мс: время идёт, процесс спит не меньше
         SYSCALL SYS_TIME
         mov     esi, eax
@@ -137,6 +142,7 @@ start:
         mov     edx, 1
         SYSCALL SYS_WRITE
         CHECK   23, -E_BADFD
+..@user_systest.stack_buf:
         ; 24. буфер в ещё не отображённой части стека — законен
         mov     ebx, STDOUT
         lea     ecx, [esp - 64 * 1024]
@@ -259,6 +265,7 @@ start:
         SYSCALL SYS_SPAWN
         CHECK   32, -E_BADFD
         PRINT   `systest: all checks passed\n`
+..@user_systest.exit:
         EXIT    0
 
 fail:

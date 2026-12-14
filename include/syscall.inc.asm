@@ -134,21 +134,43 @@ WD_BLIT         equ 5       ; картинка: байт на точку, стр
 WD_COUNT        equ 6
 WD_TRANSPARENT  equ 0xFF
 
-; Событие окна (SYS_WIN_EVENT)
+; Событие окна (SYS_WIN_EVENT). Полная справка — doc/events.md.
 struc wevent
 .type       resd 1      ; WE_*
 .win        resd 1      ; id окна
 .x          resw 1      ; мышь: координаты в рабочей области; WE_RESIZE: размер
 .y          resw 1
-.data       resd 1      ; мышь: кнопки (1 левая, 2 правая, 4 средняя);
-endstruc                ; WE_KEY: событие клавиатуры (символ | клавиша << 8 |
-                        ; модификаторы << 16 | 80000000h при отпускании)
+.data       resd 1      ; зависит от типа (ниже)
+endstruc
 
-WE_MOUSE_MOVE   equ 1
-WE_MOUSE_DOWN   equ 2
-WE_MOUSE_UP     equ 3
-WE_KEY          equ 4
+WE_MOUSE_MOVE   equ 1       ; указатель сдвинулся над рабочей областью
+WE_MOUSE_DOWN   equ 2       ; кнопка нажата (data: + число щелчков)
+WE_MOUSE_UP     equ 3       ; кнопка отпущена (data: + число щелчков)
+WE_KEY          equ 4       ; клавиша: data = символ | клавиша << 8 |
+                            ; модификаторы << 16 | 80000000h при отпускании
 WE_CLOSE        equ 5       ; нажата кнопка ×: программа решает, закрывать ли
 WE_RESIZE       equ 6       ; размер рабочей области изменён (x, y — новый)
+; шаг 20
+WE_FOCUS        equ 7       ; окно получило фокус (клавиатура — ему)
+WE_BLUR         equ 8       ; окно потеряло фокус
+WE_WHEEL        equ 9       ; колесо мыши над окном (data: + шаги)
+WE_MOUSE_ENTER  equ 10      ; указатель вошёл в рабочую область
+WE_MOUSE_LEAVE  equ 11      ; указатель ушёл из рабочей области
+WE_STATE        equ 12      ; свёрнуто / развёрнуто: data = WS_*
+WE_LOST         equ 13      ; очередь переполнялась: data = потеряно событий
+
+; Поля data у событий мыши (WE_MOUSE_*, WE_WHEEL) — по байту:
+;   [wev + WEV_BUTTONS]  кнопки: 1 левая, 2 правая, 4 средняя
+;   [wev + WEV_CLICKS]   WE_MOUSE_DOWN/UP: 1 — щелчок, 2 — двойной, 3 — тройной…
+;   [wev + WEV_WHEEL]    WE_WHEEL: шаги со знаком (> 0 — к себе, вниз)
+;   [wev + WEV_MODS]     модификаторы KMOD_* (как у WE_KEY; include/keys.inc.asm)
+WEV_BUTTONS     equ wevent.data
+WEV_CLICKS      equ wevent.data + 1
+WEV_WHEEL       equ wevent.data + 1
+WEV_MODS        equ wevent.data + 2
+
+; Состояние окна (WE_STATE)
+WS_MIN          equ 1       ; свёрнуто
+WS_MAX          equ 2       ; развёрнуто на весь рабочий стол
 
 %endif

@@ -82,6 +82,7 @@ pmm_init:
 .size_next:
         add     esi, mmap_entry_size
         loop    .size_loop
+..@pmm_init.above_1mb:
         cmp     edi, LOW_MEM_FRAMES     ; хотя бы что-то выше 1 МиБ
         ja      .have_memory
 .no_memory:
@@ -93,6 +94,7 @@ pmm_init:
         mov     [pmm_bitmap_dwords], edi ; размер карты, двойных слов
 
         ; --- 2. Где карта: сразу за ядром, с границы страницы ---
+..@pmm_init.bitmap:
         mov     eax, bss_end + PAGE_SIZE - 1
         and     eax, ~(PAGE_SIZE - 1)
         mov     [pmm_bitmap], eax
@@ -102,16 +104,19 @@ pmm_init:
         mov     [pmm_bitmap_end], edx
 
         ; Карта должна поместиться в память, которая точно есть
+..@pmm_init.fits:
         mov     ecx, [ebx + boot_info.ext_mem_kb]
         shl     ecx, 10
         add     ecx, 0x100000           ; конец непрерывной памяти от 1 МиБ
         cmp     edx, ecx
         jbe     .bitmap_fits
+..@pmm_init.no_room:
         KPANIC  `Not enough memory for the page bitmap (needs up to %p, memory ends at %p)`, \
                 edx, ecx
 .bitmap_fits:
 
         ; --- 3. Всё занято ---
+..@pmm_init.fill:
         mov     edi, eax
         mov     ecx, [pmm_bitmap_dwords]
         or      eax, -1
@@ -146,6 +151,7 @@ pmm_init:
         loop    .mark_loop
 
         ; --- 6. Первый мегабайт, ядро и сама карта ---
+..@pmm_init.reserve_low:
         xor     eax, eax
         mov     edx, [pmm_bitmap_end]
         shr     edx, PAGE_SHIFT
@@ -282,22 +288,27 @@ pmm_alloc_page:
         pushfd
         cli
 
+..@pmm_alloc_page.words_left:
         mov     edx, [pmm_bitmap]
         mov     eax, [pmm_hint]
         mov     ecx, [pmm_bitmap_dwords]
         sub     ecx, eax                ; сколько слов осталось проверить
         jbe     .none                   ; ECX = 0: REPE SCASD с нулём не
                                         ; сравнит ничего и не изменит ZF
+..@pmm_alloc_page.skip_full:
         lea     edi, [edx + eax * 4]
         or      eax, -1                 ; образец: слово «всё занято»
         repe    scasd                   ; пропустить полные слова
+..@pmm_alloc_page.found:
         je      .none                   ; последнее сравнение — тоже полное
 
         ; EDI — уже за словом, где есть свободный кадр
+..@pmm_alloc_page.bit:
         sub     edi, 4
         mov     eax, [edi]
         not     eax                     ; свободные кадры -> единицы
         bsf     eax, eax                ; EAX = номер бита
+..@pmm_alloc_page.take:
         sub     edi, edx
         shr     edi, 2                  ; EDI = номер слова
         mov     [pmm_hint], edi
@@ -332,13 +343,17 @@ pmm_alloc_page:
 pmm_check_free:
         push    eax
         push    edx
+..@pmm_check_free.aligned:
         test    eax, PAGE_SIZE - 1
         jnz     .misaligned
+..@pmm_check_free.range:
         shr     eax, PAGE_SHIFT
         cmp     eax, [pmm_total_frames]
         jae     .out_of_range
+..@pmm_check_free.kernel:
         cmp     eax, [pmm_first_frame]
         jb      .kernel
+..@pmm_check_free.used:
         mov     edx, [pmm_bitmap]
         bt      [edx], eax
         jnc     .double_free
@@ -377,15 +392,19 @@ pmm_free_page:
         cli
         call    pmm_check_free
         jnc     .ok
+..@pmm_free_page.bad:
         KPANIC  `pmm_free_page(%p): %s`, eax, esi
 .ok:
+..@pmm_free_page.release:
         shr     eax, PAGE_SHIFT
         mov     edx, [pmm_bitmap]
         btr     [edx], eax
         inc     dword [pmm_free_count]
+..@pmm_free_page.hint_check:
         shr     eax, 5                  ; слово с этим кадром
         cmp     eax, [pmm_hint]
         jae     .done
+..@pmm_free_page.hint:
         mov     [pmm_hint], eax         ; теперь свободное есть раньше
 .done:
         popfd
@@ -413,6 +432,7 @@ pmm_alloc_pages:
         push    edi
         pushfd
         cli
+..@pmm_alloc_pages.count:
         test    ecx, ecx
         jz      .none
         mov     ebx, [pmm_bitmap]
@@ -459,6 +479,7 @@ pmm_alloc_pages:
         add     edi, 32                 ; 32 свободных кадра разом
         jmp     .extend
 .extend_bit:
+..@pmm_alloc_pages.free_bit:
         bt      [ebx], edi
         jc      .busy
         inc     edi

@@ -23,6 +23,9 @@
 BEGIN {
     nprocs = 0
     errors = 0
+    nanchors = 0
+    ndup = 0
+    nlocal = 0
 }
 
 # ----------------------------------------------------------------------------
@@ -33,7 +36,21 @@ FNR == NR {
     n = split($0, part, ":")
     if (n < 3) next
     file = part[1]; line = part[2] + 0; label = part[3]
-    if (label !~ /^[.A-Za-z_][A-Za-z0-9_.]*$/) next
+    if (label !~ /^[.A-Za-z_][A-Za-z0-9_.@]*$/) next
+    # Якорь схемы ..@процедура.точка — отдельный учёт: имя уникально
+    # во всех исходниках, а на механизм локальных меток NASM он не влияет
+    if (substr(label, 1, 3) == "..@") {
+        name = substr(label, 4)
+        if (name in anchor_file) {
+            dup_anchor[++ndup] = name
+            dup_where[ndup] = file ":" line
+        } else {
+            anchor_file[name] = file
+            anchor_line[name] = line
+            anchor_order[++nanchors] = name
+        }
+        next
+    }
     cnt = ++label_count[file, label]
     label_line[file, label, cnt] = line
     next
@@ -98,6 +115,8 @@ FNR == NR {
     node_fail_line[cur, k] = 0
     node_fail_text[cur, k] = ""
     node_fail_kind[cur, k] = ""
+    node_file[cur, k] = ""
+    node_fail_file[cur, k] = ""
 
     if (kw == "step" || kw == "loop" || kw == "halt") {
         # step МЕТКА "текст"
@@ -120,7 +139,10 @@ FNR == NR {
         node_fail_kind[cur, k] = (substr(tok[4], 1, 5) == "fail=") ? "fail" : "alt"
         fl = substr(tok[4], 6)
         node_fail_label[cur, k] = fl
-        if (fl != "-") node_fail_line[cur, k] = find_label(proc_file[cur], fl, proc_line[cur])
+        if (fl != "-") {
+            node_fail_line[cur, k] = find_label(proc_file[cur], fl, proc_line[cur])
+            if (found_file != proc_file[cur]) node_fail_file[cur, k] = found_file
+        }
         node_fail_text[cur, k] = tok[5]
     } else if (kw == "ret") {
         # ret "текст"
@@ -149,6 +171,36 @@ END {
         }
     }
     if (nprocs == 0) error("не описано ни одной процедуры")
+
+    # Локальная метка ищется после начала процедуры. Если её убрали из
+    # процедуры, поиск нашёл бы одноимённую метку следующей процедуры того
+    # же файла — молча и неверно. Поэтому найденная строка не должна лежать
+    # за началом другой процедуры этого файла.
+    for (i = 1; i <= nlocal; i++) {
+        for (j = 1; j <= nprocs; j++) {
+            q = proc_order[j]
+            if (q == local_proc[i] || proc_file[q] != local_file[i]) continue
+            if (proc_line[q] > local_after[i] && proc_line[q] <= local_found[i]) {
+                src_line = local_src[i]
+                error("локальная метка " local_label[i] " найдена в " local_file[i] ":" local_found[i] \
+                      " — это уже процедура " q " (" proc_label[q] ", строка " proc_line[q] ")")
+                break
+            }
+        }
+    }
+
+    # Якоря: имя уникально, и каждый якорь упомянут в схеме. Иначе
+    # скопированный или осиротевший якорь остался бы незамеченным.
+    for (i = 1; i <= ndup; i++)
+        src_error(dup_where[i], "якорь ..@" dup_anchor[i] " уже есть в " \
+                  anchor_file[dup_anchor[i]] ":" anchor_line[dup_anchor[i]])
+    for (i = 1; i <= nanchors; i++) {
+        a = anchor_order[i]
+        if (!(a in anchor_used))
+            src_error(anchor_file[a] ":" anchor_line[a], "якорь ..@" a \
+                      " не упомянут в doc/schema.txt (удалите его или добавьте узел @" a ")")
+    }
+
     if (errors > 0) exit 1
 
     print "// Сгенерировано tools/schema/schema.awk из doc/schema.txt. Не редактировать."
@@ -168,11 +220,13 @@ END {
             s = "        { kind: " js(node_kind[p, k])
             s = s ", text: " js(node_text[p, k])
             if (node_label[p, k] != "")  s = s ", label: " js(node_label[p, k]) ", line: " node_line[p, k]
+            if (node_file[p, k] != "")   s = s ", file: " js(node_file[p, k])
             if (node_target[p, k] != "") s = s ", target: " js(node_target[p, k])
             if (node_kind[p, k] == "check") {
                 s = s ", fail: { kind: " js(node_fail_kind[p, k]) ", text: " js(node_fail_text[p, k])
                 if (node_fail_label[p, k] != "-")
                     s = s ", label: " js(node_fail_label[p, k]) ", line: " node_fail_line[p, k]
+                if (node_fail_file[p, k] != "") s = s ", file: " js(node_fail_file[p, k])
                 s = s " }"
             }
             if (node_desc[p, k] != "") s = s ", desc: " js(node_desc[p, k])
@@ -195,23 +249,56 @@ function error(msg) {
     errors++
 }
 
+# Ошибка, привязанная к строке исходника, а не schema.txt
+function src_error(where, msg) {
+    printf "%s: %s\n", where, msg > "/dev/stderr"
+    errors++
+}
+
 # Метка узла: "-" — без метки
 function set_label(k, lbl) {
     if (lbl == "-") return
     node_label[cur, k] = lbl
     node_line[cur, k] = find_label(proc_file[cur], lbl, proc_line[cur])
+    if (found_file != proc_file[cur]) node_file[cur, k] = found_file
+}
+
+# Якорь: @точка — это ..@<текущая процедура>.точка,
+#        @проц.точка — ..@проц.точка (якорь другой процедуры того же файла)
+function find_anchor(file, lbl,    name) {
+    name = substr(lbl, 2)
+    if (name !~ /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)?$/) { error("неверное имя якоря " lbl); return 0 }
+    if (index(name, ".") == 0) name = cur "." name
+    if (!(name in anchor_file)) {
+        error("якорь ..@" name ": не найден в исходниках (ожидается строка «..@" name ":» в " file ")")
+        return 0
+    }
+    anchor_used[name] = 1
+    # Якорь может лежать и в другом файле (шаг процедуры, выполняемый
+    # другой программой или модулем) — тогда у узла будет свой файл
+    found_file = anchor_file[name]
+    return anchor_line[name]
 }
 
 # Номер строки метки в файле. Локальная метка (.имя) в NASM относится
 # к последней глобальной, поэтому ищется первое вхождение ПОСЛЕ строки
 # after — начала процедуры. Глобальная метка ищется по всему файлу.
 function find_label(file, lbl, after,    c, j) {
+    found_file = file
     if (file == "-" || file == "") { error("у процедуры нет файла, метка " lbl " не найдётся"); return 0 }
+    if (substr(lbl, 1, 1) == "@") return find_anchor(file, lbl)
     c = label_count[file, lbl] + 0
     if (c == 0) { error("метка " lbl " не найдена в " file); return 0 }
     if (substr(lbl, 1, 1) != ".") return label_line[file, lbl, 1]
     for (j = 1; j <= c; j++)
-        if (label_line[file, lbl, j] > after) return label_line[file, lbl, j]
+        if (label_line[file, lbl, j] > after) {
+            # запомнить для проверки границы процедуры (см. END)
+            nlocal++
+            local_proc[nlocal] = cur; local_file[nlocal] = file; local_label[nlocal] = lbl
+            local_after[nlocal] = after; local_found[nlocal] = label_line[file, lbl, j]
+            local_src[nlocal] = src_line
+            return label_line[file, lbl, j]
+        }
     error("локальная метка " lbl " не найдена в " file " после строки " after)
     return 0
 }

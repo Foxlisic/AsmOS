@@ -35,6 +35,7 @@ start:
         jne     .fail2
         add     edi, 4
         loop    .verify
+..@user_memhog.release:
         ; Отдать всё
         mov     ebx, -(CHUNK * CHUNKS)
         SYSCALL SYS_SBRK
@@ -49,6 +50,7 @@ start:
         SYSCALL SYS_SBRK
         cmp     eax, -E_INVAL
         jne     .fail5
+..@user_memhog.exit:
         PRINT   `memhog: 1 MiB allocated, checked and released\n`
         EXIT    0
 .fail1: EXIT    1

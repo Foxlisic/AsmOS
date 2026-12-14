@@ -59,14 +59,17 @@ timer_init:
 
         pushfd                          ; делитель пишется двумя байтами:
         cli                             ; прерывание между ними недопустимо
+..@timer_init.mode:
         mov     al, PIT_CMD_CH0 | PIT_CMD_LOHI | PIT_CMD_RATE
         out     PIT_COMMAND, al
+..@timer_init.divisor:
         mov     ax, TIMER_DIVISOR
         out     PIT_CHANNEL0, al        ; младший байт
         mov     al, ah
         out     PIT_CHANNEL0, al        ; старший байт
         popfd
 
+..@timer_init.irq:
         mov     eax, IRQ_TIMER
         mov     edx, timer_irq
         call    irq_set_handler
@@ -97,11 +100,13 @@ timer_irq:
         jb      .hook
 
         ; Отложенное выключение динамика (см. speaker_beep)
+..@timer_irq.speaker_check:
         mov     eax, [speaker_off_tick]
         test    eax, eax
         jz      .done
         cmp     [timer_ticks], eax      ; знак разности — см. timer_sleep
         js      .done
+..@timer_irq.speaker_off:
         mov     dword [speaker_off_tick], 0
         call    speaker_off
 .done:
@@ -175,6 +180,7 @@ timer_get_us:
         cli
         mov     al, PIT_CMD_CH0 | PIT_CMD_LATCH
         out     PIT_COMMAND, al
+..@timer_get_us.read_count:
         in      al, PIT_CHANNEL0        ; младший байт
         mov     cl, al
         in      al, PIT_CHANNEL0        ; старший байт
@@ -182,6 +188,7 @@ timer_get_us:
         movzx   ecx, cx                 ; ECX = счётчик (TIMER_DIVISOR..1)
         mov     ebx, [timer_ticks]
 
+..@timer_get_us.irr:
         mov     al, OCW3_READ_IRR       ; есть необработанный IRQ 0?
         out     PIC1_COMMAND, al
         in      al, PIC1_COMMAND
@@ -189,6 +196,7 @@ timer_get_us:
         jz      .compute
         cmp     ecx, TIMER_DIVISOR / 2
         jbe     .compute
+..@timer_get_us.lost_tick:
         inc     ebx                     ; тик уже наступил, но не сосчитан
 .compute:
         popfd

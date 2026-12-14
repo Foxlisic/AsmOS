@@ -79,6 +79,7 @@ pic_init:
         out     PIC2_COMMAND, al
         IO_WAIT
 
+..@pic_init.icw2:
         mov     al, IRQ_BASE            ; ICW2: базы векторов
         out     PIC1_DATA, al
         IO_WAIT
@@ -86,6 +87,7 @@ pic_init:
         out     PIC2_DATA, al
         IO_WAIT
 
+..@pic_init.icw3:
         mov     al, 1 << IRQ_CASCADE    ; ICW3: ведомый на линии 2
         out     PIC1_DATA, al
         IO_WAIT
@@ -93,6 +95,7 @@ pic_init:
         out     PIC2_DATA, al
         IO_WAIT
 
+..@pic_init.icw4:
         mov     al, ICW4_8086           ; ICW4
         out     PIC1_DATA, al
         IO_WAIT
@@ -101,6 +104,7 @@ pic_init:
 
         ; Маски: всё закрыто, кроме каскада — иначе ни одно прерывание
         ; ведомого не дошло бы до процессора
+..@pic_init.masks:
         mov     al, ~(1 << IRQ_CASCADE) & 0xFF
         out     PIC1_DATA, al
         mov     al, 0xFF

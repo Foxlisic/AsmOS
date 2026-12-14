@@ -24,6 +24,7 @@ start:
         call    win_wait
         cmp     eax, 1
         jne     .fail
+..@user_winhello.dispatch:
         mov     eax, [wev + wevent.type]
         cmp     eax, WE_CLOSE
         je      .close

@@ -26,6 +26,7 @@ disk_init:
         mov     ax, [si + BPB_NUM_HEADS]
         mov     [disk_heads], ax
 
+..@disk_init.edd:
         mov     byte [disk_edd], 0
         mov     ah, 0x41
         mov     bx, 0x55AA
@@ -57,10 +58,12 @@ disk_read:
         cmp     byte [disk_edd], 0
         je      .chs
 
+..@disk_read.lba:
         mov     si, dap                 ; LBA: DS:SI -> пакет
         mov     dl, [disk_drive]
         mov     ah, 0x42
         int     0x13
+..@disk_read.lba_ok:
         jnc     .ok
         jmp     .retry
 

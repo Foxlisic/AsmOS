@@ -35,7 +35,9 @@ detect_cpu:
         popfd                           ; возвращаем исходные флаги
         pop     ecx
 
+..@detect_cpu.changed:
         test    eax, EFLAGS_AC
+..@detect_cpu.is386:
         mov     al, CPU_386             ; MOV не меняет флаги
         jz      .done                   ; бит не изменился — это 386
         mov     al, CPU_486

@@ -38,6 +38,7 @@ start:
         inc     ecx
         cmp     ecx, TOTAL
         jb      .pattern
+..@user_files.create:
         ; 2. создать и записать первую часть
         mov     ebx, path
         mov     ecx, O_WRITE
@@ -53,6 +54,7 @@ start:
         jne     fail
         mov     ebx, esi
         SYSCALL SYS_CLOSE
+..@user_files.append:
         ; 4. дописать вторую
         mov     ebx, path
         mov     ecx, O_APPEND
@@ -68,6 +70,7 @@ start:
         jne     fail
         mov     ebx, esi
         SYSCALL SYS_CLOSE
+..@user_files.read:
         ; 6. прочитать всё в верхнюю половину буфера... в стек нельзя
         ; столько — берём ещё кучи
         mov     ebx, 8192
@@ -96,6 +99,7 @@ start:
         pop     esi
         mov     ebx, 9
         jne     fail
+..@user_files.seek:
         ; 10. позиция 4096, прочитать 4 байта
         mov     ebx, esi
         mov     ecx, 4096
@@ -114,6 +118,7 @@ start:
         cmp     eax, [ebp + 4096]
         mov     ebx, 12
         jne     fail
+..@user_files.remove_busy:
         ; 13. удалить открытый нельзя
         mov     ebx, path
         SYSCALL SYS_REMOVE
@@ -129,6 +134,7 @@ start:
         mov     ebx, dir
         SYSCALL SYS_REMOVE
         STEP    15
+..@user_files.remove:
         ; 16. файл удалить; потом его нет
         mov     ebx, path
         SYSCALL SYS_REMOVE
@@ -139,6 +145,7 @@ start:
         cmp     eax, -FS_E_NOTFOUND
         mov     ebx, 17
         jne     fail
+..@user_files.exit:
         PRINT   `files: create, write, append, read, seek, mkdir, remove ok\n`
         EXIT    0
 

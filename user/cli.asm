@@ -7,6 +7,7 @@
 
 start:
         PRINT   `cli: disabling interrupts...\n`
+..@user_faults.cli:
         cli
         PRINT   `cli: interrupts are off?!\n`
         EXIT    0

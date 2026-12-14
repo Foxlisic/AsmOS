@@ -114,6 +114,7 @@ pe_dos_msg:
         bits    32
         times   PE_HEADERS_OFFSET - ($ - pe_mz) db 0
 
+..@user_lib.pe_sig:
         ; «PE\0\0» и IMAGE_FILE_HEADER
         dd      PE_SIGNATURE
         dw      PE_MACHINE_I386
@@ -125,6 +126,7 @@ pe_dos_msg:
                 IMAGE_FILE_LINE_NUMS_STRIPPED | IMAGE_FILE_LOCAL_SYMS_STRIPPED | \
                 IMAGE_FILE_32BIT_MACHINE | IMAGE_FILE_DEBUG_STRIPPED
 
+..@user_lib.optional:
         ; IMAGE_OPTIONAL_HEADER32
         dw      PE_OPT_MAGIC
         db      0, 0                    ; версия «компоновщика»
@@ -151,6 +153,7 @@ pe_dos_msg:
         dd      PE_DIR_COUNT
         times   PE_DIR_COUNT dd 0, 0    ; каталоги данных пусты
 
+..@user_lib.sections:
         ; Таблица секций
         PE_SECTION ".text", PE_TEXT_RVA, PE_TEXT_VSIZE, \
                 PE_TEXT_RAW, PE_TEXT_FILE, \
@@ -162,6 +165,7 @@ pe_dos_msg:
                 0, 0, \
                 IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
 
+..@user_lib.pe_end:
 ; PE_END — последняя строка программы: метки концов секций и выравнивание
 ; .text и .data в файле до FileAlignment
 %macro PE_END 0
@@ -214,6 +218,7 @@ print:
         repne   scasb
         not     ecx
         dec     ecx                     ; длина без нуля
+..@user_print.write:
         mov     edx, ecx
         mov     ecx, esi
         mov     ebx, STDOUT
@@ -253,6 +258,7 @@ print_uint:
         mov     [edi], dl
         test    eax, eax
         jnz     .digit
+..@user_print_uint.print:
         mov     esi, edi
         call    print
         add     esp, 12

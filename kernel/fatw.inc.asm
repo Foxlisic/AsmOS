@@ -205,6 +205,7 @@ fat_alloc:
         mov     ecx, edx
         sub     ecx, eax                ; от подсказки до конца
         call    .scan
+..@fat_alloc.found_check:
         jnc     .found
         mov     ecx, eax                ; от начала до подсказки
         sub     ecx, FAT16_FIRST_DATA
@@ -370,9 +371,11 @@ fs_make_names:
         pop     esi
 
         ; --- Можно ли обойтись коротким именем? ---
+..@fs_make_names.try83:
         call    fs_try_83
         jnc     .done                   ; да: fs_new_lfn = 0
         ; --- Нет: длинное имя и ОСНОВА~N ---
+..@fs_make_names.lfn_count:
         mov     eax, [fs_new_len]
         add     eax, 12
         mov     ecx, 13
@@ -380,7 +383,9 @@ fs_make_names:
         div     ecx
         mov     [fs_new_lfn], eax       ; записей по 13 символов
         mov     byte [fs_new_ntres], 0
+..@fs_make_names.basis:
         call    fs_make_basis
+..@fs_make_names.tail:
         call    fs_unique_tail
         jc      .bad
 .done:
@@ -681,8 +686,10 @@ fs_find_free:
         mov     eax, ecx
         call    fs_raw
         jnc     .have
+..@fs_find_free.ended:
         cmp     eax, FS_E_RANGE
         jne     .fail
+..@fs_find_free.root:
         cmp     dword [ebx + fsh.first_cluster], 0
         je      .dirfull
         call    fs_grow_dir             ; ещё кластер в цепочку
@@ -732,6 +739,7 @@ fs_grow_dir:
         call    fat_alloc
         jc      .fail
         mov     esi, eax                ; новый
+..@fs_grow_dir.zero:
         call    fs_zero_cluster
         jc      .undo
         ; Последний кластер цепочки
@@ -850,6 +858,7 @@ fs_put_entry:
         mov     eax, [fs_new_size]
         mov     [esi + DIR_FILE_SIZE], eax
         mov     dword [ebx + fsh.buf_dirty], 1
+..@fs_put_entry.flush:
         call    fs_buf_flush
         jc      .io
         popad
@@ -1066,6 +1075,7 @@ fs_open_parent:
         jae     .badname
         jmp     .scan
 .scanned:
+..@fs_open_parent.nonempty:
         test    ecx, ecx
         jz      .badname
         lea     eax, [ecx - 1]
@@ -1135,6 +1145,7 @@ fs_open_parent:
 ; Выход: CF = 1 — EAX = код. Имя не должно существовать.
 fs_new_entry:
         push    ecx
+..@fs_new_entry.unique:
         call    fs_dir_find_h
         jnc     .exists
         call    fs_make_names
@@ -1147,6 +1158,7 @@ fs_new_entry:
         jc      .fail
         call    fs_put_entry
         jc      .fail
+..@fs_new_entry.refresh:
         push    eax
         mov     eax, [ebx + fsh.first_cluster]
         call    fs_refresh_dirs         ; родитель (и его копии) видят новое
@@ -1346,6 +1358,7 @@ fs_remove:
         jc      .fail
         mov     ebp, eax                ; EBP = родитель
         call    fs_get                  ; EBX -> родитель
+..@fs_remove.dots:
         cmp     byte [esi], '.'         ; «.» и «..» не удаляются
         jne     .find
         cmp     byte [esi + 1], 0
@@ -1354,6 +1367,7 @@ fs_remove:
         je      .denied
 .find:
         call    fs_dir_find_h
+..@fs_remove.checks:
         jc      .notfound
         ; Сведения об элементе — во временный дескриптор
         mov     ecx, [ebx + fsh.cursor]
@@ -1364,6 +1378,7 @@ fs_remove:
         jnz     .denied
         call    fs_is_open              ; CF = 1 — открыт
         jc      .busy
+..@fs_remove.empty_dir:
         cmp     byte [fs_scratch + fsh.type], FS_TYPE_DIR
         jne     .remove
         ; Каталог: только пустой (один элемент — «..»)
@@ -1496,6 +1511,7 @@ fs_write:
         push    ebp
         call    fs_get
         jc      .fail
+..@fs_write.writable:
         cmp     byte [ebx + fsh.type], FS_TYPE_FILE
         jne     .isdir
         test    byte [ebx + fsh.attr], ATTR_READ_ONLY
@@ -1510,6 +1526,7 @@ fs_write:
         mov     eax, [ebx + fsh.pos]
         xor     edx, edx
         div     dword [fs_cluster_bytes]
+..@fs_write.has_cluster:
         cmp     dword [ebx + fsh.first_cluster], 0
         je      .first_cluster
         push    eax
@@ -1546,6 +1563,7 @@ fs_write:
         cmp     ecx, ATA_SECTOR
         jb      .partial
         ; --- Целые секторы — прямо с данных вызывающего ---
+..@fs_write.whole:
         call    fs_buf_flush
         jc      .io
         push    ecx

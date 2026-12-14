@@ -58,6 +58,12 @@ handle_event:
         je      .close
         cmp     eax, WE_RESIZE
         je      .resize
+..@user_term_event.focus:
+        cmp     eax, WE_FOCUS           ; курсор: светлый — клавиатура у нас,
+        je      .focus                  ; тёмно-серый — у другого окна
+        cmp     eax, WE_BLUR
+        je      .blur
+..@user_term_event.key:
         cmp     eax, WE_KEY
         jne     .done
         mov     eax, [wev + wevent.data]
@@ -110,6 +116,14 @@ handle_event:
         call    set_size
         call    redraw
         jmp     .done
+.focus:
+        mov     byte [cursor_bg], 7
+        call    cursor_on
+        jmp     .done
+.blur:
+        mov     byte [cursor_bg], 8
+        call    cursor_on
+        jmp     .done
 .close:
         EXIT    0
 .done:
@@ -153,6 +167,7 @@ execute:
         mov     ebx, commands
 .find:
         mov     edi, [ebx]
+..@user_term_exec.table_end:
         test    edi, edi
         jz      .program
         push    esi
@@ -319,6 +334,7 @@ cmd_run:
         mov     esi, [args]
         cmp     byte [esi], '&'
         jne     .foreground
+..@user_term_run.detached:
         mov     ebx, cmd
         mov     ecx, SPAWN_DETACHED
         SYSCALL SYS_SPAWN
@@ -354,13 +370,11 @@ cmd_run:
         mov     eax, [wev + wevent.type]
         cmp     eax, WE_CLOSE
         je      .close
-        cmp     eax, WE_RESIZE
-        jne     .key
-        call    handle_event
+        cmp     eax, WE_KEY
+        je      .key
+        call    handle_event            ; размер, фокус (не клавиши)
         jmp     .check
 .key:
-        cmp     eax, WE_KEY
-        jne     .check
         mov     eax, [wev + wevent.data]
         test    eax, 0x80000000
         jnz     .check
@@ -376,6 +390,7 @@ cmd_run:
         SYSCALL SYS_WAIT
         cmp     eax, -E_AGAIN
         je      .wait
+..@user_term_run.finished:
         push    eax                     ; завершился: дочитать вывод
         call    drain
         mov     ebx, [pipe_fd]
@@ -584,7 +599,7 @@ draw_cell:
 
 cursor_on:
         push    ebx
-        mov     bh, 7
+        mov     bh, [cursor_bg]         ; 7 — в фокусе, 8 — нет (шаг 20)
         call    draw_cell
         pop     ebx
         ret
@@ -790,6 +805,7 @@ streq:
 
         section .data
 title       db 'Terminal', 0
+cursor_bg   db 7                    ; фон курсора: 7 — окно в фокусе, 8 — нет
 banner      db 'AsmOS terminal. Type help for commands.', 10, 0
 str_prompt  db '> ', 0
 str_ctrl_c  db '^C', 10, 0

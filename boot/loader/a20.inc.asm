@@ -67,7 +67,9 @@ a20_check:
         mov     bh, [es:di]
         mov     byte [ds:si], 0x00
         mov     byte [es:di], 0xFF
+..@a20_check.compare:
         cmp     byte [ds:si], 0xFF      ; ZF = 1 — память «завернулась»
+..@a20_check.restore:
         mov     [es:di], bh             ; восстанавливаем (MOV не меняет
         mov     [ds:si], bl             ; флаги)
 
@@ -124,6 +126,7 @@ enable_a20:
 
 %if A20_TEST <= 2
         ; --- BIOS ---
+..@enable_a20.bios:
         mov     ax, 0x2401
         int     0x15                    ; результат не важен — проверим сами
         mov     al, A20_BIOS
@@ -171,8 +174,10 @@ a20_kbc:
         mov     al, KBC_CMD_DISABLE_KBD
         out     KBC_COMMAND, al
 
+..@a20_kbc.flush:
         call    kbc_flush               ; выбросить нажатые ранее клавиши
 
+..@a20_kbc.read_out:
         call    kbc_wait_write
         jc      .enable_kbd
         mov     al, KBC_CMD_READ_OUT
@@ -182,6 +187,7 @@ a20_kbc:
         in      al, KBC_DATA
         mov     ah, al                  ; AH = текущий выходной порт
 
+..@a20_kbc.write_out:
         call    kbc_wait_write
         jc      .enable_kbd
         mov     al, KBC_CMD_WRITE_OUT

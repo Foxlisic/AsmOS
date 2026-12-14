@@ -12,11 +12,14 @@
 cmd_gfx:
         mov     al, VGA_MODE_GFX
         call    vga_set_mode
+..@cmd_gfx.enabled:
         jnc     .draw
+..@cmd_gfx.no_vga:
         KPRINTF `VGA is not available (needs a colour 80x25 text mode at boot)\n`
         ret
 .draw:
         call    gfx_demo
+..@cmd_gfx.wait_key:
         call    kbd_wait_event          ; любая клавиша (отпускание тоже
 .wait:                                  ; событие — ждём нажатия)
         test    eax, KEV_RELEASED

@@ -13,17 +13,21 @@ start:
         mov     ecx, esp
         mov     edx, 16
         SYSCALL SYS_READ
+..@user_keys.read_ok:
         test    eax, eax
         js      .error
+..@user_keys.echo:
         mov     edx, eax                ; всё прочитанное — на экран
         mov     ecx, esp
         mov     ebx, STDOUT
         SYSCALL SYS_WRITE
+..@user_keys.find_q:
         mov     ecx, edx
         mov     edi, esp
         mov     al, 'q'
         repne   scasb
         jne     .loop
+..@user_keys.bye:
         PRINT   `\nkeys: bye\n`
         EXIT    0
 .error:

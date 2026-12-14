@@ -18,6 +18,7 @@ cmd_mouse:
         mov     edi, str_mouse_info
         call    kstrcmp
         jne     .demo
+..@cmd_mouse.info:
         jmp     mouse_print_info
 .demo:
         cmp     byte [mouse_present], 0
@@ -52,6 +53,7 @@ cmd_mouse:
         mov     edi, paint_event
         call    mouse_poll
         jnc     .event
+..@cmd_mouse.sleep:
         mov     eax, mouse_queue        ; спать до события мыши, но не
         mov     edx, 1                  ; дольше тика: клавиатура будит
         call    sched_sleep             ; другой канал
@@ -61,6 +63,7 @@ cmd_mouse:
         sti
         call    cursor_hide
         call    paint_handle
+..@cmd_mouse.status:
         movzx   eax, word [paint_event + mouse_event.x]
         movzx   edx, word [paint_event + mouse_event.y]
         mov     [paint_px], eax

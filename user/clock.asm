@@ -2,7 +2,8 @@
 ;  AsmOS — user/clock.asm
 ;  Часы в окне: циферблат, стрелки и цифры. Показывают время часов CMOS
 ;  (SYS_DATETIME). Раз в секунду — перерисовка; размер окна можно
-;  менять — циферблат подстраивается. Только на диске (/BIN/CLOCK.EXE).
+;  менять — циферблат подстраивается. Свёрнутые часы не рисуют и не
+;  опрашивают время (WE_STATE, шаг 20). Только на диске (/BIN/CLOCK.EXE).
 ; ============================================================================
 %include "lib.inc.asm"
 %include "win.inc.asm"
@@ -20,21 +21,28 @@ start:
         mov     dword [height], 200
         mov     dword [shown], -1
 .loop:
+        mov     edx, -1                 ; свёрнуты — не смотреть на часы и не
+        cmp     byte [minimized], 0     ; рисовать: спать до события (шаг 20)
+        jne     .wait
         call    now_seconds             ; EAX = секунды от полуночи
         cmp     eax, [shown]
-        je      .wait
+        je      .poll
         mov     [shown], eax
         call    redraw
-.wait:
+.poll:
         mov     edx, 250                ; часы CMOS — с точностью до секунды:
                                         ; смотрим на них 4 раза в секунду
+.wait:
         call    win_wait
         test    eax, eax
         js      .fail
         jz      .loop                   ; время вышло — проверить часы
+..@user_clock.event:
         mov     eax, [wev + wevent.type]
         cmp     eax, WE_CLOSE
         je      .close
+        cmp     eax, WE_STATE
+        je      .state
         cmp     eax, WE_RESIZE
         jne     .loop
         movzx   eax, word [wev + wevent.x]
@@ -42,6 +50,13 @@ start:
         movzx   eax, word [wev + wevent.y]
         mov     [height], eax
         mov     dword [shown], -1
+        jmp     .loop
+..@user_clock.state:
+.state:
+        mov     eax, [wev + wevent.data]
+        and     eax, WS_MIN
+        mov     [minimized], al
+        mov     dword [shown], -1       ; развернули — нарисовать сразу
         jmp     .loop
 .close:
         EXIT    0
@@ -124,6 +139,7 @@ redraw:
         inc     edi
         cmp     edi, 60
         jb      .tick
+..@user_clock_redraw.hands:
         ; Время
         mov     eax, [shown]
         xor     edx, edx
@@ -157,6 +173,7 @@ redraw:
         sub     ebp, 6
         mov     bl, 12
         call    hand
+..@user_clock_redraw.digits:
         ; Цифры: чч:мм:сс
         call    str_begin
         mov     eax, [hour]
@@ -282,5 +299,6 @@ hour        resd 1
 min         resd 1
 sec         resd 1
 now         resb datetime_size
+minimized   resb 1                  ; окно свёрнуто (WE_STATE)
 
         PE_END

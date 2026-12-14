@@ -176,6 +176,7 @@ ata_init:
         jb      .drive
 
         ; Обработчики и сторож
+..@ata_init.handlers:
         mov     eax, IRQ_ATA_PRIMARY
         mov     edx, ata_irq_primary
         call    irq_set_handler
@@ -222,6 +223,7 @@ ata_identify:
         movzx   esi, word [ebx + ata_drive.io]
 
         ; Канала нет вовсе: «плавающая» шина читается как FFh
+..@ata_identify.floating:
         lea     edx, [esi + ATA_REG_STATUS]
         in      al, dx
         cmp     al, 0xFF
@@ -250,6 +252,7 @@ ata_identify:
         lea     edx, [esi + ATA_REG_COMMAND]
         out     dx, al
         call    ata_delay400
+..@ata_identify.status:
         in      al, dx
         test    al, al                  ; 0 — устройства нет
         jz      .done
@@ -301,6 +304,7 @@ ata_identify:
 
         ; Разбор: слово 49 бит 9 — LBA; 60..61 — секторов в LBA28;
         ; 1, 3, 6 — цилиндры, головки, секторы на дорожке
+..@ata_identify.parse:
         mov     byte [ebx + ata_drive.type], ATA_TYPE_ATA
         mov     ax, [ata_ident + 1 * 2]
         mov     [ebx + ata_drive.cyls], ax
@@ -387,6 +391,7 @@ ata_submit:                             ; в стеке: команда, EBX
         push    esi
         push    edi
         ; --- Проверка аргументов ---
+..@ata_submit.args:
         cmp     edx, ATA_DRIVES
         jae     .no_drive
         imul    esi, edx, ata_drive_size
@@ -408,8 +413,10 @@ ata_submit:                             ; в стеке: команда, EBX
         ; --- В очередь ---
         pushfd
         cli
+..@ata_submit.room:
         cmp     dword [ata_q_count], ATA_QUEUE
         jae     .busy
+..@ata_submit.enqueue:
         mov     edx, eax                ; EDX = LBA
         call    event_alloc             ; EAX = ID
         jc      .busy
@@ -426,6 +433,7 @@ ata_submit:                             ; в стеке: команда, EBX
         mov     edx, [esp + 4 * 4]      ; команда (за EFLAGS, EDI, ESI, EDX)
         mov     [edi + ata_req.cmd], edx
         inc     dword [ata_q_count]
+..@ata_submit.idle:
         cmp     dword [ata_phase], ATA_PH_IDLE
         jne     .queued                 ; канал работает — дойдёт очередь
         mov     dword [ata_phase], ATA_PH_WAIT
@@ -500,11 +508,13 @@ ata_start:
         mov     ebx, [edi + ata_req.drive]
         movzx   esi, word [ebx + ata_drive.io]
         movzx   edx, word [ebx + ata_drive.ctrl]
+..@ata_start.channel_free:
         in      al, dx                  ; альтернативное состояние
         test    al, ATA_SR_BSY | ATA_SR_DRQ
         jnz     .done                   ; канал занят — попробует сторож
 
         ; --- Адрес: LBA или CHS ---
+..@ata_start.lba_mode:
         mov     eax, [edi + ata_req.lba]
         cmp     byte [ebx + ata_drive.lba], 0
         je      .chs
@@ -539,12 +549,15 @@ ata_start:
         mov     eax, [edi + ata_req.cmd]
         lea     edx, [esi + ATA_REG_COMMAND]
         out     dx, al
+..@ata_start.deadline:
         call    ata_renew_deadline
         mov     dword [ata_phase], ATA_PH_RUN
+..@ata_start.write:
         cmp     dword [edi + ata_req.cmd], ATA_CMD_WRITE
         jne     .done
         ; Запись: первый сектор диск ждёт сам, без прерывания —
         ; по готовности (DRQ) его надо отдать
+..@ata_start.first_sector:
         mov     dword [ata_phase], ATA_PH_WRITE_DRQ
         call    ata_write_first
 .done:
@@ -661,6 +674,7 @@ ata_irq:                                ; ECX = канал
         in      al, dx                  ; снять запрос прерывания
         mov     bl, al                  ; BL = состояние
 
+..@ata_irq.ours:
         cmp     dword [ata_phase], ATA_PH_RUN
         jne     .unexpected
         call    ata_head
@@ -668,9 +682,11 @@ ata_irq:                                ; ECX = канал
         cmp     [eax + ata_drive.channel], cl
         jne     .unexpected
 
+..@ata_irq.error:
         test    bl, ATA_SR_ERR | ATA_SR_DF
         jnz     .error
         call    ata_renew_deadline
+..@ata_irq.cmd:
         mov     eax, [edi + ata_req.cmd]
         cmp     eax, ATA_CMD_READ
         je      .read
@@ -804,6 +820,7 @@ ata_renew_deadline:
 ;    RESET      канал сбрасывается — ждать, пока снимется BSY
 ; ----------------------------------------------------------------------------
 ata_tick:
+..@ata_tick.phase:
         mov     eax, [ata_phase]
         cmp     eax, ATA_PH_IDLE
         je      .done
@@ -812,6 +829,7 @@ ata_tick:
         cmp     eax, ATA_PH_RESET
         je      .reset
         ; RUN или WRITE_DRQ: не истёк ли срок?
+..@ata_tick.expired:
         mov     edx, [timer_ticks]
         sub     edx, [ata_deadline]
         jns     .timeout

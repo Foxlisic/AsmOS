@@ -57,6 +57,7 @@ VECTOR_PANIC    equ -1
 ; ============================================================================
         section .text
 
+..@interrupt.stubs:
 %assign v 0
 %rep IDT_ENTRIES
 isr_stub_%[v]:
@@ -90,9 +91,11 @@ isr_common:
 
         ; Возврат в программу (кольцо 3)? Тогда это точка вытеснения:
         ; истёк квант или процесс убит — разбирается sched_user_return
+..@interrupt.ring_check:
         mov     ebx, esp
         test    byte [ebx + int_frame.cs], 3
         jz      isr_return
+..@interrupt.to_user:
         call    sched_user_return
 
         ; Сюда же приходит новый процесс: первый sched_switch на него
@@ -115,14 +118,17 @@ int_dispatch:
         inc     dword [int_counts + eax * 4]
 
         ; Аппаратное прерывание?
+..@int_dispatch.is_irq:
         mov     ecx, eax
         sub     ecx, IRQ_BASE
         cmp     ecx, IRQ_COUNT
         jb      .irq
 
+..@int_dispatch.handler:
         mov     edx, [int_handlers + eax * 4]
         test    edx, edx
         jz      .unhandled
+..@int_dispatch.call:
         call    edx
         ret
 
@@ -181,6 +187,7 @@ idt_init:
         cmp     ecx, IDT_ENTRIES
         jb      .gate
 
+..@idt_init.lidt:
         lidt    [idt_ptr]
         popad
         ret

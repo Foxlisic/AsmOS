@@ -35,6 +35,19 @@
         jne     %4
 %endmacro
 
+; ST_WWHEEL x, y, кнопки, шаги — событие колеса мыши (шаг 20)
+%macro ST_WWHEEL 4
+        mov     byte [st_wm_ev + mouse_event.wheel], %4
+        ST_WMOUSE %1, %2, %3, 0
+        mov     byte [st_wm_ev + mouse_event.wheel], 0
+%endmacro
+
+; ST_EV тип, маска, значение — строка таблицы для st_wm_expect:
+; (data & маска) = значение; маска 0 — data не проверять
+%macro ST_EV 3
+        dd      %1, %2, %3
+%endmacro
+
 ST_CV_W         equ 32
 ST_CV_H         equ 16
 
@@ -221,6 +234,16 @@ selftest_wm:
         ST_PX   180, 101, WM_INACTIVE, .raise_bad
 .raise_bad:
         ST_CHECK "wm_raise: A on top and focused; covered part shown from its buffer"
+        ; Фокус (шаг 20): A — создано, B создано поверх, A поднято
+        mov     esi, [st_wm_a]
+        mov     edi, st_ev_focus_a
+        call    st_wm_expect
+        jne     .focus_bad
+        mov     esi, [st_wm_b]
+        mov     edi, st_ev_focus_b
+        call    st_wm_expect
+.focus_bad:
+        ST_CHECK "focus: WE_FOCUS / WE_BLUR on create and raise, in order"
         ; Перетаскивание B за заголовок: (180, 101) -> (200, 161)
         ; (строка под кнопками заголовка: выше x = 180 — кнопка «развернуть»)
         ST_WMOUSE 180, 101, MP_LEFT, MP_LEFT
@@ -239,6 +262,7 @@ selftest_wm:
 .move_bad:
         ST_CHECK "drag by the title moves the window (and raises it)"
         ; Уголок B: внешний (120, 140) 108 × 86 -> тянем на (+40, +20)
+        call    st_wm_drain_ab
         ST_WMOUSE 225, 223, MP_LEFT, MP_LEFT
         cmp     dword [wm_drag], DRAG_RESIZE
         jne     .resize_bad
@@ -273,17 +297,18 @@ selftest_wm:
         cmp     dword [st_wev + wevent.type], WE_CLOSE
         jne     .close_bad
         ST_WMOUSE 250, 150, MP_LEFT, MP_LEFT ; нажали и увели — не закрывать
-        ST_WMOUSE 200, 200, 0, MP_LEFT
+        ST_WMOUSE 200, 200, 0, MP_LEFT  ; (отпустили над рабочей областью B)
         mov     esi, [st_wm_b]
-        call    st_wm_take
-        jnc     .close_bad_f
-        cmp     eax, eax
+        mov     edi, st_ev_close
+        call    st_wm_expect
         jmp     .close_bad
 .close_bad_f:
         or      esp, esp                ; ZF = 0: провал
 .close_bad:
         ST_CHECK "close button: WE_CLOSE only when released over it"
-        ; Рабочая область B: начало (124, 162)
+        ; Рабочая область B: начало (124, 162); указатель уже над ней
+        call    st_wm_drain_ab
+        mov     dword [wm_click_win], 0 ; щелчки — с нуля
         ST_WMOUSE 130, 170, MP_LEFT, MP_LEFT
         ST_WMOUSE 20, 10, MP_LEFT, 0    ; за пределами окна — всё равно ему
         ST_WMOUSE 25, 12, MP_LEFT, 0    ; (склеится с предыдущим)
@@ -297,26 +322,26 @@ selftest_wm:
         jne     .client_bad
         cmp     word [st_wev + wevent.y], 8
         jne     .client_bad
-        cmp     dword [st_wev + wevent.data], MP_LEFT
+        cmp     byte [st_wev + WEV_BUTTONS], MP_LEFT
         jne     .client_bad
+        cmp     byte [st_wev + WEV_CLICKS], 1
+        jne     .client_bad
+        test    byte [st_wev + WEV_MODS], KMOD_SHIFT | KMOD_CTRL | KMOD_ALT
+        jnz     .client_bad
         call    st_wm_take
         jc      .client_bad_f
         cmp     dword [st_wev + wevent.type], WE_MOUSE_MOVE
         jne     .client_bad
         cmp     word [st_wev + wevent.x], 25 - 124
         jne     .client_bad
-        call    st_wm_take
-        jc      .client_bad_f
-        cmp     dword [st_wev + wevent.type], WE_MOUSE_UP
-        jne     .client_bad
-        call    st_wm_take
-        jnc     .client_bad_f
-        cmp     eax, eax
+        mov     edi, st_ev_client       ; отпустили снаружи — LEAVE
+        call    st_wm_expect
         jmp     .client_bad
 .client_bad_f:
         or      esp, esp                ; ZF = 0: провал
 .client_bad:
-        ST_CHECK "client: down, captured (merged) move outside the window, up"
+        ST_CHECK "client: down, captured (merged) move outside, up, then WE_MOUSE_LEAVE"
+        call    st_wm_drain_ab
         mov     eax, 'q' | (KEY_Q << 8)
         call    wm_key
         jc      .key_bad_f
@@ -336,6 +361,142 @@ selftest_wm:
         or      esp, esp                ; ZF = 0: провал
 .key_bad:
         ST_CHECK "keyboard: WE_KEY to the focused window, F12 asks to leave"
+
+        ; --- События шага 20 ---
+        ; Указатель: рабочая область A (видна из-под B) -> B -> рабочий стол
+        call    st_wm_drain_ab
+        ST_WMOUSE 60, 100, 0, 0
+        ST_WMOUSE 130, 170, 0, 0
+        ST_WMOUSE 10, 10, 0, 0
+        mov     esi, [st_wm_a]
+        call    st_wm_take
+        jc      .hover_bad_f
+        cmp     dword [st_wev + wevent.type], WE_MOUSE_ENTER
+        jne     .hover_bad
+        cmp     word [st_wev + wevent.x], 60 - 54
+        jne     .hover_bad
+        cmp     word [st_wev + wevent.y], 100 - 72
+        jne     .hover_bad
+        mov     edi, st_ev_hover_a
+        call    st_wm_expect
+        jne     .hover_bad
+        mov     esi, [st_wm_b]
+        mov     edi, st_ev_hover_b
+        call    st_wm_expect
+        jmp     .hover_bad
+.hover_bad_f:
+        or      esp, esp                ; ZF = 0: провал
+.hover_bad:
+        ST_CHECK "pointer: WE_MOUSE_ENTER / LEAVE between two windows and the desktop"
+
+        ; Щелчки: двойной рядом; далеко — заново; другая кнопка — заново
+        ; (и обратно — тоже); через 0,6 с — заново; с Shift — модификатор
+        call    st_wm_drain_ab
+        mov     dword [wm_click_win], 0
+        ST_WMOUSE 130, 170, MP_LEFT, MP_LEFT
+        ST_WMOUSE 130, 170, 0, MP_LEFT
+        ST_WMOUSE 132, 171, MP_LEFT, MP_LEFT
+        ST_WMOUSE 132, 171, 0, MP_LEFT
+        ST_WMOUSE 150, 171, MP_LEFT, MP_LEFT    ; dx = 18
+        ST_WMOUSE 150, 171, 0, MP_LEFT
+        ST_WMOUSE 150, 171, MP_RIGHT, MP_RIGHT
+        ST_WMOUSE 150, 171, 0, MP_RIGHT
+        ST_WMOUSE 150, 171, MP_LEFT, MP_LEFT
+        ST_WMOUSE 150, 171, 0, MP_LEFT
+        ST_WMOUSE 150, 180, MP_LEFT, MP_LEFT    ; dy = 9
+        ST_WMOUSE 150, 180, 0, MP_LEFT
+        mov     eax, 600
+        call    timer_sleep
+        ST_WMOUSE 150, 180, MP_LEFT, MP_LEFT
+        ST_WMOUSE 150, 180, 0, MP_LEFT
+        mov     byte [kbd_shift_l], 1
+        ST_WMOUSE 150, 180, MP_LEFT, MP_LEFT
+        mov     byte [kbd_shift_l], 0
+        ST_WMOUSE 150, 180, 0, MP_LEFT
+        mov     esi, [st_wm_b]
+        mov     edi, st_ev_clicks
+        call    st_wm_expect
+.clicks_bad:
+        ST_CHECK "clicks: count 1, 2 (double), restart on distance, other button, time; Shift"
+
+        ; Колесо: над B — ему (+2, −1); над рабочим столом — никому;
+        ; с нажатой в B кнопкой — B, даже снаружи
+        call    st_wm_drain_ab
+        ST_WWHEEL 150, 180, 0, 2
+        mov     esi, [st_wm_b]
+        call    st_wm_take
+        jc      .wheel_bad_f
+        cmp     dword [st_wev + wevent.type], WE_WHEEL
+        jne     .wheel_bad
+        cmp     word [st_wev + wevent.x], 150 - 124
+        jne     .wheel_bad
+        cmp     word [st_wev + wevent.y], 180 - 162
+        jne     .wheel_bad
+        movsx   eax, byte [st_wev + WEV_WHEEL]
+        cmp     eax, 2
+        jne     .wheel_bad
+        ST_WWHEEL 150, 180, 0, -1
+        ST_WWHEEL 10, 10, 0, 1
+        ST_WMOUSE 150, 180, MP_LEFT, MP_LEFT
+        ST_WWHEEL 10, 10, MP_LEFT, 1
+        ST_WMOUSE 10, 10, 0, MP_LEFT
+        mov     esi, [st_wm_b]
+        mov     edi, st_ev_wheel
+        call    st_wm_expect
+        jne     .wheel_bad
+        mov     esi, [st_wm_a]          ; A колеса не получало
+        call    st_wm_take
+        jnc     .wheel_bad_f
+        cmp     eax, eax
+        jmp     .wheel_bad
+.wheel_bad_f:
+        or      esp, esp                ; ZF = 0: провал
+.wheel_bad:
+        ST_CHECK "wheel: to the window under the pointer, steps signed; captured; not to others"
+
+        ; Переполнение очереди A: 40 событий в 31 место — 9 потеряно; одно
+        ; место освободилось — потеряно ещё одно (нужно два); два — WE_LOST
+        ; с числом 10, затем само событие
+        call    st_wm_drain_ab
+        mov     esi, [st_wm_a]
+        mov     ebp, 40
+.lost_fill:
+        mov     eax, WE_KEY
+        xor     ecx, ecx
+        xor     edx, edx
+        mov     ebx, ebp
+        call    wm_post
+        dec     ebp
+        jnz     .lost_fill
+        cmp     dword [esi + win.lost], 40 - (WM_QUEUE - 1)
+        jne     .lost_bad
+        call    st_wm_take
+        mov     eax, WE_KEY
+        mov     ebx, 0x1234
+        call    wm_post                 ; одно место — потеряно
+        cmp     dword [esi + win.lost], 10
+        jne     .lost_bad
+        call    st_wm_take
+        mov     eax, WE_KEY
+        mov     ebx, 0x1234
+        call    wm_post                 ; два места — WE_LOST и событие
+        cmp     dword [esi + win.lost], 0
+        jne     .lost_bad
+        mov     ebp, WM_QUEUE - 3       ; оставшиеся клавиши из 40
+.lost_keys:
+        call    st_wm_take
+        jc      .lost_bad_f
+        cmp     dword [st_wev + wevent.type], WE_KEY
+        jne     .lost_bad
+        dec     ebp
+        jnz     .lost_keys
+        mov     edi, st_ev_lost
+        call    st_wm_expect
+        jmp     .lost_bad
+.lost_bad_f:
+        or      esp, esp                ; ZF = 0: провал
+.lost_bad:
+        ST_CHECK "full queue: events counted as lost, then WE_LOST (10) before the next"
         mov     esi, [st_wm_a]
         call    wm_destroy
         mov     esi, [st_wm_b]
@@ -408,7 +569,11 @@ selftest_wm:
         call    wm_hit
         test    esi, esi
         jnz     .tb_bad
-        cmp     dword [wm_menu_count], 4 ; /MENU.TXT: 4 пункта (+ «Выход»)
+        cmp     dword [wm_menu_count], 1 ; меню прочитано; первый пункт —
+        jl      .tb_bad                 ; терминал (тест ниже запускает его)
+        mov     esi, wm_menu + WM_MENU_LABEL
+        mov     edi, st_wm_term
+        call    kstrcmp
 .tb_bad:
         ST_CHECK "taskbar drawn below the desktop, menu read from /MENU.TXT"
         mov     eax, 50                 ; окно C: (50, 50), 100 × 60
@@ -422,6 +587,7 @@ selftest_wm:
         mov     ebx, proc0
         call    wm_get
         mov     [st_wm_a], esi
+        call    st_wm_drain             ; (WE_FOCUS нового окна)
         ; «развернуть»: внешний x1 = 158 -> кнопка в (119..134, 55..70)
         ST_WMOUSE 125, 60, MP_LEFT, MP_LEFT
         ST_WMOUSE 125, 60, 0, MP_LEFT
@@ -438,6 +604,9 @@ selftest_wm:
         jne     .max_bad
         cmp     word [st_wev + wevent.x], WM_MAX_W
         jne     .max_bad
+        mov     edi, st_ev_max          ; WE_STATE (WS_MAX); указатель теперь
+        call    st_wm_expect            ; над рабочей областью — ENTER
+        jne     .max_bad
         call    wm_flush
         ST_PX   300, WM_DESK_H - 6, WM_CLIENT_BG, .max_bad ; окно — до панели
         ST_PX   300, WM_DESK_H + 12, WM_FRAME, .max_bad   ; панель — поверх
@@ -453,14 +622,21 @@ selftest_wm:
         jne     .max_bad
         test    dword [esi + win.flags], WF_MAX
         jnz     .max_bad
+        call    st_wm_take              ; LEAVE: указатель на заголовке
+        jc      .max_fail
+        cmp     dword [st_wev + wevent.type], WE_MOUSE_LEAVE
+        jne     .max_bad
         call    st_wm_take              ; WE_RESIZE 100 × 60
         jc      .max_fail
         cmp     word [st_wev + wevent.x], 100
+        jne     .max_bad
+        mov     edi, st_ev_unmax        ; WE_STATE (0)
+        call    st_wm_expect
         jmp     .max_bad
 .max_fail:
         or      esp, esp                ; ZF = 0: провал
 .max_bad:
-        ST_CHECK "maximize: 632 x 430 above the taskbar, WE_RESIZE; again - restored"
+        ST_CHECK "maximize: 632 x 430 above the taskbar, WE_RESIZE + WE_STATE; again - restored"
         ; «свернуть»: кнопка в (101..116, 55..70)
         ST_WMOUSE 105, 60, MP_LEFT, MP_LEFT
         ST_WMOUSE 105, 60, 0, MP_LEFT
@@ -485,13 +661,16 @@ selftest_wm:
         mov     eax, [esi + win.slot]
         cmp     eax, [wm_focus]
         jne     .min_bad
+        mov     edi, st_ev_min          ; STATE (MIN), BLUR, STATE (0), FOCUS
+        call    st_wm_expect
+        jne     .min_bad
         call    wm_flush
         ST_PX   60, 60, WM_ACTIVE, .min_bad
         jmp     .min_bad
 .min_fail:
         or      esp, esp
 .min_bad:
-        ST_CHECK "minimize hides the window; its taskbar button restores it"
+        ST_CHECK "minimize hides the window, WE_STATE + WE_BLUR; taskbar button restores it"
         mov     esi, [st_wm_a]
         call    wm_destroy
         ; Меню: «Пуск» открывает, щелчок мимо закрывает
@@ -503,7 +682,7 @@ selftest_wm:
         ST_WMOUSE 400, 100, 0, MP_LEFT
         cmp     byte [wm_menu_open], 0
         jne     .menu_bad
-        ; «Выход» — последний пункт: y = 456 − 5 · 18 − 4 + 2 + 4 · 18
+        ; «Выход» — последний пункт: всегда y = 456 − 18 − 2 = 436..453
         ST_WMOUSE 20, WM_DESK_H + 12, MP_LEFT, MP_LEFT
         ST_WMOUSE 20, WM_DESK_H + 12, 0, MP_LEFT
         ST_WMOUSE 40, WM_DESK_H - 10, MP_LEFT, MP_LEFT
@@ -514,11 +693,16 @@ selftest_wm:
         cmp     byte [wm_menu_open], 0
 .menu_bad:
         ST_CHECK "Start menu: opens, closes on a click elsewhere, Exit item"
-        ; Пункт «Terminal» (первый, y = 364..381): терминал с диска
+        ; Пункт «Terminal» (первый): верх меню 456 − (N + 1) · 18 − 4, пункт —
+        ; на 2 ниже; щёлкаем на 6 точек ниже его верха. Терминал — с диска
         ST_WMOUSE 20, WM_DESK_H + 12, MP_LEFT, MP_LEFT
         ST_WMOUSE 20, WM_DESK_H + 12, 0, MP_LEFT
-        ST_WMOUSE 40, 370, MP_LEFT, MP_LEFT
-        ST_WMOUSE 40, 370, 0, MP_LEFT
+        mov     eax, [wm_menu_count]
+        inc     eax
+        imul    eax, -WM_MENU_ITEM
+        add     eax, WM_DESK_H - 4 + 2 + 6
+        ST_WMOUSE 40, ax, MP_LEFT, MP_LEFT
+        ST_WMOUSE 40, ax, 0, MP_LEFT
         cmp     dword [wm_launch_errors], 0
         jne     .term_bad
         mov     eax, 500
@@ -598,6 +782,51 @@ st_wm_take:
         pop     edi
         ret
 
+; st_wm_drain: ESI -> win — выбросить все события из очереди
+st_wm_drain:
+        call    st_wm_take
+        jnc     st_wm_drain
+        ret
+
+; st_wm_drain_ab: очереди окон A и B — пустые
+st_wm_drain_ab:
+        push    esi
+        mov     esi, [st_wm_a]
+        call    st_wm_drain
+        mov     esi, [st_wm_b]
+        call    st_wm_drain
+        pop     esi
+        ret
+
+; st_wm_expect: ESI -> win, EDI -> таблица ST_EV (конец — dd 0)
+; ZF = 1 — в очереди ровно эти события, по порядку
+st_wm_expect:
+        pushad
+.next:
+        mov     eax, [edi]
+        test    eax, eax
+        jz      .end
+        call    st_wm_take
+        jc      .bad
+        cmp     [st_wev + wevent.type], eax
+        jne     .bad
+        mov     eax, [st_wev + wevent.data]
+        and     eax, [edi + 4]
+        cmp     eax, [edi + 8]
+        jne     .bad
+        add     edi, 12
+        jmp     .next
+.end:
+        call    st_wm_take
+        jnc     .bad                    ; лишние события
+        cmp     eax, eax                ; ZF = 1
+        popad
+        ret
+.bad:
+        or      esp, esp                ; ZF = 0
+        popad
+        ret
+
 ; st_wm_count: EAX = число окон
 st_wm_count:
         push    ecx
@@ -620,6 +849,67 @@ st_wm_title_b   db 'B', 0
 st_wm_keys      db 'exit', 13, 0
 st_wm_hello     db 'hello', 13, 0
 st_wm_prog      db '/BIN/WINTEST.EXE', 0
+st_wm_term      db 'term', 0
+; Ожидаемые очереди (шаг 20): тип, маска data, значение
+st_ev_focus_a:  ST_EV WE_FOCUS, 0, 0
+                ST_EV WE_BLUR, 0, 0
+                ST_EV WE_FOCUS, 0, 0
+                dd    0
+st_ev_focus_b:  ST_EV WE_FOCUS, 0, 0
+                ST_EV WE_BLUR, 0, 0
+                dd    0
+st_ev_close:    ST_EV WE_MOUSE_ENTER, 0, 0
+                dd    0
+st_ev_client:   ST_EV WE_MOUSE_UP, 0xFFFF, 1 << 8               ; кнопок уже нет
+                ST_EV WE_MOUSE_LEAVE, 0, 0
+                dd    0
+st_ev_hover_a:  ST_EV WE_MOUSE_MOVE, 0, 0
+                ST_EV WE_MOUSE_LEAVE, 0, 0
+                dd    0
+st_ev_hover_b:  ST_EV WE_MOUSE_ENTER, 0, 0
+                ST_EV WE_MOUSE_MOVE, 0, 0
+                ST_EV WE_MOUSE_LEAVE, 0, 0
+                dd    0
+st_ev_clicks:   ST_EV WE_MOUSE_ENTER, 0, 0
+                ST_EV WE_MOUSE_DOWN, 0xFFFF, MP_LEFT | 1 << 8
+                ST_EV WE_MOUSE_UP, 0xFFFF, 1 << 8
+                ST_EV WE_MOUSE_DOWN, 0xFFFF, MP_LEFT | 2 << 8   ; двойной
+                ST_EV WE_MOUSE_UP, 0xFFFF, 2 << 8
+                ST_EV WE_MOUSE_DOWN, 0xFFFF, MP_LEFT | 1 << 8   ; на 18 правее
+                ST_EV WE_MOUSE_UP, 0xFF00, 1 << 8
+                ST_EV WE_MOUSE_DOWN, 0xFFFF, MP_RIGHT | 1 << 8  ; другая кнопка
+                ST_EV WE_MOUSE_UP, 0xFF00, 1 << 8
+                ST_EV WE_MOUSE_DOWN, 0xFFFF, MP_LEFT | 1 << 8   ; и обратно
+                ST_EV WE_MOUSE_UP, 0xFF00, 1 << 8
+                ST_EV WE_MOUSE_DOWN, 0xFFFF, MP_LEFT | 1 << 8   ; на 9 ниже
+                ST_EV WE_MOUSE_UP, 0xFF00, 1 << 8
+                ST_EV WE_MOUSE_DOWN, 0xFF00, 1 << 8             ; через 0,6 с
+                ST_EV WE_MOUSE_UP, 0xFF00, 1 << 8
+                ST_EV WE_MOUSE_DOWN, 0x01FF00, KMOD_SHIFT << 16 | 2 << 8
+                ST_EV WE_MOUSE_UP, 0x01FF00, 2 << 8             ; Shift отпущен
+                dd    0
+st_ev_wheel:    ST_EV WE_WHEEL, 0xFF00, 0xFF << 8               ; −1
+                ST_EV WE_MOUSE_LEAVE, 0, 0
+                ST_EV WE_MOUSE_ENTER, 0, 0
+                ST_EV WE_MOUSE_DOWN, 0xFF, MP_LEFT
+                ST_EV WE_MOUSE_MOVE, 0, 0
+                ST_EV WE_WHEEL, 0xFF00, 1 << 8
+                ST_EV WE_MOUSE_UP, 0, 0
+                ST_EV WE_MOUSE_LEAVE, 0, 0
+                dd    0
+st_ev_lost:     ST_EV WE_LOST, -1, 10
+                ST_EV WE_KEY, -1, 0x1234
+                dd    0
+st_ev_max:      ST_EV WE_STATE, -1, WS_MAX
+                ST_EV WE_MOUSE_ENTER, 0, 0
+                dd    0
+st_ev_unmax:    ST_EV WE_STATE, -1, 0
+                dd    0
+st_ev_min:      ST_EV WE_STATE, -1, WS_MIN
+                ST_EV WE_BLUR, 0, 0
+                ST_EV WE_STATE, -1, 0
+                ST_EV WE_FOCUS, 0, 0
+                dd    0
 st_cv_src       db 0x00, 0x01, 0x02, 0x03
                 db 0x10, 0x11, 0x12, 0x13
                 db 0x20, 0x21, 0x22, 0x23

@@ -128,10 +128,12 @@ vga_init:
         mov     edi, vga_bios_regs      ; регистры BIOS — для команды vga
         call    vga_read_regs
         call    vga_plane2_open         ; шрифт — из плоскости 2
+..@vga_init.font:
         mov     esi, GFX_VRAM
         mov     edi, vga_font
         mov     ecx, VGA_FONT_CHARS * VGA_FONT_STRIDE / 4
         rep     movsd
+..@vga_init.close:
         call    vga_plane2_close
         mov     byte [vga_mode], VGA_MODE_TEXT
 .done:
@@ -148,6 +150,7 @@ vga_set_mode:
         pushad
         cmp     byte [vga_mode], VGA_MODE_NONE
         je      .fail
+..@vga_set_mode.which:
         cmp     al, VGA_MODE_TEXT
         je      .text
         cmp     al, VGA_MODE_GFX
@@ -155,6 +158,7 @@ vga_set_mode:
         ; --- В графику ---
         cmp     byte [vga_mode], VGA_MODE_GFX
         je      .ok
+..@vga_set_mode.shadow:
         pushfd                          ; консоль — в теневой буфер:
         cli                             ; копия экрана и переключение
         mov     esi, [con_vram]         ; con_vram атомарно для прерываний
@@ -183,7 +187,9 @@ vga_set_mode:
         mov     edi, GFX_VRAM
         mov     ecx, VGA_FONT_CHARS * VGA_FONT_STRIDE / 4
         rep     movsd
+..@vga_set_mode.close:
         call    vga_plane2_close
+..@vga_set_mode.restore:
         pushfd
         cli
         mov     esi, vga_shadow         ; экран консоли — из теневого буфера
@@ -223,6 +229,7 @@ vga_write_regs:
         ; Sequencer — в сброс на время смены частоты (MISC): иначе
         ; память VGA может потерять содержимое
         SEQ_OUT SEQ_RESET, 0x01
+..@vga_write_regs.misc:
         mov     dx, VGA_MISC_WRITE
         mov     al, [esi + VGA_T_MISC]
         out     dx, al
@@ -239,6 +246,7 @@ vga_write_regs:
         SEQ_OUT SEQ_RESET, ah
         ; CRTC: снять защиту записи регистров 0..7 (бит 7 регистра 11h) и
         ; открыть 10h–11h (бит 7 регистра 3), затем записать все 25
+..@vga_write_regs.unlock:
         mov     dx, VGA_CRTC_INDEX
         mov     al, CRTC_H_BLANK_END
         out     dx, al
@@ -288,6 +296,7 @@ vga_write_regs:
         inc     ecx
         cmp     ecx, VGA_AC_COUNT
         jb      .ac
+..@vga_write_regs.pas:
         mov     dx, VGA_INSTAT1
         in      al, dx
         mov     dx, VGA_AC_INDEX
@@ -305,6 +314,7 @@ vga_read_regs:
         mov     dx, VGA_MISC_READ
         in      al, dx
         mov     [edi + VGA_T_MISC], al
+..@vga_read_regs.groups:
         mov     bx, VGA_SEQ_INDEX
         mov     ecx, VGA_SEQ_COUNT
         lea     esi, [edi + VGA_T_SEQ]
@@ -375,8 +385,10 @@ vga_plane2_open:
         call    .read
         mov     al, GC_MISC
         call    .read
+..@vga_plane2_open.seq:
         SEQ_OUT SEQ_MAP_MASK, 0x04      ; писать в плоскость 2
         SEQ_OUT SEQ_MEMORY_MODE, 0x06   ; без «чёт-нечет», без chain-4
+..@vga_plane2_open.gc:
         GC_OUT  GC_READ_MAP, 2          ; читать плоскость 2
         GC_OUT  GC_MODE, 0x00           ; режим записи 0, без «чёт-нечет»
         GC_OUT  GC_MISC, 0x04           ; окно A0000h–AFFFFh, текст
@@ -611,6 +623,7 @@ gfx_fill:
         mov     al, [edi]
         mov     [edi], al
         inc     edi
+..@gfx_fill.middle:
         mov     ecx, [gfx_bx1]
         sub     ecx, [gfx_bx0]
         jz      .next                   ; один байт
@@ -741,6 +754,7 @@ gfx_char:
         pushad
         cmp     cl, GFX_TRANSPARENT
         je      .glyph
+..@gfx_char.background:
         push    ebx
         push    ecx
         mov     bl, cl

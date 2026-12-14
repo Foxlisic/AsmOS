@@ -31,6 +31,7 @@ fat_init:
         jz      .bad_fs
         mov     [fat_spc], ax
 
+..@fat_init.layout:
         mov     eax, [si + BPB_HIDDEN_SECS]
         mov     [fat_part_lba], eax
 
@@ -73,6 +74,7 @@ fat_init:
 
         ; По спецификации тип FAT определяется ТОЛЬКО числом кластеров,
         ; а не строкой 'FAT16' в BPB.
+..@fat_init.fat16:
         cmp     eax, FAT16_MIN_CLUSTERS
         jb      .not_fat16
         cmp     eax, FAT16_MAX_CLUSTERS
@@ -125,10 +127,12 @@ fat_find:
 .check_entry:
         cmp     byte [di + DIR_NAME], DIR_END_MARK
         je      .not_found              ; дальше записей нет
+..@fat_find.skip:
         cmp     byte [di + DIR_NAME], DIR_DELETED_MARK
         je      .next_entry
         test    byte [di + DIR_ATTR], ATTR_VOLUME_ID | ATTR_DIRECTORY
         jnz     .next_entry
+..@fat_find.compare:
         push    si
         push    di
         mov     cx, DIR_NAME_LEN
@@ -180,9 +184,11 @@ fat_next:
         movzx   ebx, al                 ; BX = N mod 256 — номер элемента
         movzx   eax, ah                 ;      в секторе
         add     eax, [fat_lba]          ; EAX = LBA сектора FAT
+..@fat_next.cache_hit:
         cmp     eax, [fat_cache_lba]
         je      .cached
 
+..@fat_next.read_fat:
         push    bx
         mov     bx, fat_buf
         call    disk_read
@@ -266,6 +272,7 @@ fat_read_file:
         mov     ax, [fat_cur_cluster]
         call    fat_next
         jc      .error
+..@fat_read_file.chain_end:
         cmp     ax, FAT16_EOC
         jb      .cluster
         mov     si, msg_fat_short       ; цепочка кончилась раньше файла
