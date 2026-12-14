@@ -4,19 +4,14 @@
  *   - слова разделяются пробелами и табуляциями;
  *   - "..." — часть слова с пробелами, сами кавычки в слово не входят;
  *   - \" — кавычка в слове; остальные \ — обычные символы.
- * argv[0] — имя, argv[argc] = NULL. Память под argv — из кучи (malloc). */
+ * argv[0] — имя, argv[argc] = NULL. Память под argv — из кучи (malloc).
+ * exit, errno и имя программы — в exit.c (шаг 31). */
 #include <asmos.h>
 #include <stdlib.h>
 #include <string.h>
 
-const char *__asmos_name;
-const char *__asmos_args;
-int errno;
-char *__environ_empty[1] = { 0 };
-char **environ = __environ_empty;
-
+extern char **environ;
 extern int main(int argc, char **argv, char **envp);
-void __stdio_flush_all(void);
 
 /* Следующее слово: *pp — где продолжить; out — куда (может быть NULL —
  * только посчитать длину). Возвращает длину или -1, если слов больше нет. */
@@ -90,35 +85,4 @@ void __libc_start(const char *name, const char *args)
         sys_exit(EXIT_FAILURE);
     }
     exit(main(argc, argv, environ));
-}
-
-#define ATEXIT_MAX 32
-static void (*atexit_fn[ATEXIT_MAX])(void);
-static int atexit_n;
-
-int atexit(void (*f)(void))
-{
-    if (atexit_n >= ATEXIT_MAX)
-        return -1;
-    atexit_fn[atexit_n++] = f;
-    return 0;
-}
-
-void exit(int code)
-{
-    while (atexit_n > 0)
-        atexit_fn[--atexit_n]();
-    __stdio_flush_all();
-    sys_exit(code);
-}
-
-void _exit(int code)
-{
-    sys_exit(code);
-}
-
-void abort(void)
-{
-    sys_write(STDERR, "abort\n", 6);
-    sys_exit(134);                      /* как SIGABRT в Unix: 128 + 6 */
 }

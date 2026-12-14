@@ -1,0 +1,22 @@
+; AsmOS — ulib/user.def: экспорт USER.DLL (шаг 31). Имя экспорта =
+; функция библиотеки. Номера (порядок) — как UI_FN_* в include/ui.inc.asm.
+LIBRARY USER.DLL
+EXPORTS
+    ui_create = lib_create @1
+    ui_destroy = lib_destroy @2
+    ui_event = lib_event @3
+    ui_paint = lib_paint @4
+    ui_get = lib_get @5
+    ui_set = lib_set @6
+    ui_set_text = lib_set_text @7
+    ui_focus = lib_focus @8
+    ui_destroy_win = lib_destroy_win @9
+    ui_enable = lib_enable @10
+    ui_set_default = lib_set_default @11
+    ui_get_text = lib_get_text @12
+    ui_list_add = lib_list_add @13
+    ui_list_clear = lib_list_clear @14
+    ui_list_text = lib_list_text @15
+    ui_set_range = lib_set_range @16
+    ui_menu_popup = lib_menu_popup @17
+    ui_file_dialog = lib_file_dialog @18

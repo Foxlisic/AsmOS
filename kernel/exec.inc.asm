@@ -373,7 +373,10 @@ exec_read_file:
 ; ============================================================================
 
 ; ----------------------------------------------------------------------------
-;  pe_check — можно ли загрузить этот образ
+;  pe_check — можно ли загрузить этот образ как программу
+;  pe_check_dll — как DLL (шаг 31): флаг DLL обязателен, ImageBase —
+;  любой (кратный странице: если место занято, DLL сдвигается по
+;  релокациям), точки входа может не быть
 ;  Вход: ESI -> образ, ECX = размер
 ;  Выход: CF = 0 — EBX -> Optional Header, EDI -> таблица секций,
 ;         EDX = число секций; CF = 1 — нельзя (pe_check_reason -> строка
@@ -395,6 +398,11 @@ exec_read_file:
 %endmacro
 
 pe_check:
+        mov     byte [pe_check_dll_mode], 0
+        jmp     pe_check_common
+pe_check_dll:
+        mov     byte [pe_check_dll_mode], 1
+pe_check_common:
         push    eax
         push    ecx
         push    ebp
@@ -422,7 +430,10 @@ pe_check:
         test    eax, IMAGE_FILE_EXECUTABLE_IMAGE
         PE_FAIL_IF z, "not an executable image"
         test    eax, IMAGE_FILE_DLL
-        PE_FAIL_IF nz, "DLL"
+        setnz   cl                      ; CL = 1 — это DLL
+..@pe_check.dll:
+        cmp     cl, [pe_check_dll_mode]
+        jne     .kind_bad
         cmp     word [ebx + coff_header.opt_size], PE_OPT_SIZE
         PE_FAIL_IF ne, "Optional Header is not PE32"
         movzx   edx, word [ebx + coff_header.sections]
@@ -445,8 +456,15 @@ pe_check:
 ..@pe_check.opt:
         cmp     word [ebx + pe_opt.magic], PE_OPT_MAGIC
         PE_FAIL_IF ne, "not PE32"
+        cmp     byte [pe_check_dll_mode], 0
+        jne     .dll_base
         cmp     dword [ebx + pe_opt.image_base], PE_IMAGE_BASE
-        PE_FAIL_IF ne, "ImageBase is not 0x40000000 (relocation not supported)"
+        PE_FAIL_IF ne, "ImageBase is not 0x40000000"
+        jmp     .base_ok
+.dll_base:
+        test    dword [ebx + pe_opt.image_base], PE_SECTION_ALIGN - 1
+        PE_FAIL_IF nz, "ImageBase not page aligned"
+.base_ok:
         cmp     dword [ebx + pe_opt.section_align], PE_SECTION_ALIGN
         PE_FAIL_IF ne, "SectionAlignment is not 4096"
         mov     eax, [ebx + pe_opt.file_align]
@@ -472,14 +490,8 @@ pe_check:
         PE_FAIL_IF be, "SizeOfImage too small"
         cmp     eax, PE_MAX_IMAGE
         PE_FAIL_IF a, "image too large"
-        ; Импорт: библиотек нет — образ с таблицей импорта не заработает
-..@pe_check.imports:
-        cmp     dword [ebx + pe_opt.dir_count], PE_DIR_IMPORT
-        jbe     .no_import
-        mov     eax, [ebx + pe_opt.dirs + PE_DIR_IMPORT * 8 + 4]
-        test    eax, eax
-        PE_FAIL_IF nz, "imports are not supported"
-.no_import:
+        ; Импорт и релокации (шаг 31) разбирает kernel/dll.inc.asm — с
+        ; проверкой каждого RVA; здесь их не смотрим
         ; --- Секции: по возрастанию адресов, внутри образа и файла ---
         push    edx
         push    edi
@@ -514,10 +526,14 @@ pe_check:
         jnz     .section
         pop     edi
         pop     edx
-        ; --- Точка входа — в исполняемой секции ---
+        ; --- Точка входа — в исполняемой секции (у DLL её может не быть) ---
         push    edx
         push    edi
         mov     ecx, [ebx + pe_opt.entry]
+        test    ecx, ecx
+        jnz     .entry
+        cmp     byte [pe_check_dll_mode], 0
+        jne     .entry_ok
 .entry:
         test    dword [edi + pe_section.flags], IMAGE_SCN_MEM_EXECUTE
         jz      .entry_next
@@ -545,6 +561,11 @@ pe_check:
         pop     eax
         clc
         ret
+.kind_bad:
+        mov     dword [pe_check_reason], str_pe_dll
+        cmp     byte [pe_check_dll_mode], 0
+        je      .fail
+        mov     dword [pe_check_reason], str_pe_not_dll
 .fail:
         mov     esp, [pe_check_esp]     ; в цикле на стеке лишние слова
         pop     ebp
@@ -568,11 +589,13 @@ pe_section_vsize:
 ; ============================================================================
 
 ; ----------------------------------------------------------------------------
-;  pe_map — заголовки и секции в адресное пространство процесса
+;  pe_map — заголовки и секции программы в адресное пространство процесса
 ;  Вход: EBP -> proc (каталог уже есть), ESI -> образ (проверен pe_check)
 ;  Выход: CF = 0 — EAX = адрес точки входа; proc.brk_start = proc.brk =
 ;         конец образа; CF = 1 — нет памяти (отображённое освободит
 ;         proc_free вместе с процессом)
+;  pe_map_at — то же по любой базе (DLL, шаг 31): EDX = база; brk не
+;  трогает; EAX = база + точка входа
 ;  Как у Windows: по ImageBase — заголовки (только чтение), секции — по
 ;  своим RVA. Права страниц — по флагам секции: MEM_WRITE — запись, иначе
 ;  только чтение. Исполнение запретить на 386 нельзя (бита NX нет).
@@ -580,7 +603,26 @@ pe_section_vsize:
 ;  proc_map_page.
 ; ----------------------------------------------------------------------------
 pe_map:
+        push    edx
+        mov     edx, PE_IMAGE_BASE
+        call    pe_map_at
+        pop     edx
+        jc      .fail
+        ; Куча — сразу за образом
+        push    ecx
+        mov     ecx, [esi + MZ_LFANEW]
+        mov     ecx, [esi + ecx + 4 + coff_header_size + pe_opt.image_size]
+        add     ecx, PE_IMAGE_BASE
+        mov     [ebp + proc.brk_start], ecx
+        mov     [ebp + proc.brk], ecx
+        pop     ecx
+        clc
+.fail:
+        ret
+
+pe_map_at:
         pushad
+        mov     [pe_map_base], edx
         mov     ecx, [esi + MZ_LFANEW]
         lea     ebx, [esi + ecx + 4 + coff_header_size] ; EBX -> Optional Header
         movzx   edx, word [ebx - coff_header_size + coff_header.sections]
@@ -588,7 +630,7 @@ pe_map:
         mov     [pe_map_opt], ebx
         ; --- Заголовки: страница по базе, только чтение ---
         push    edi
-        mov     edi, PE_IMAGE_BASE
+        mov     edi, [pe_map_base]
         mov     ecx, PG_USER
         call    proc_map_page           ; EAX = кадр
         pop     edi
@@ -622,7 +664,7 @@ pe_map:
         add     eax, esi
         mov     [pe_map_src], eax
         mov     eax, [edi + pe_section.rva]
-        add     eax, PE_IMAGE_BASE
+        add     eax, [pe_map_base]
         mov     [pe_map_addr], eax
 ..@pe_map.rights:
         mov     ecx, PG_USER
@@ -660,14 +702,10 @@ pe_map:
         add     edi, pe_section_size
         dec     edx
         jnz     .section
-        ; --- Куча — сразу за образом; точка входа ---
+        ; --- Точка входа ---
         mov     ebx, [pe_map_opt]
-        mov     eax, [ebx + pe_opt.image_size]
-        add     eax, PE_IMAGE_BASE
-        mov     [ebp + proc.brk_start], eax
-        mov     [ebp + proc.brk], eax
         mov     eax, [ebx + pe_opt.entry]
-        add     eax, PE_IMAGE_BASE
+        add     eax, [pe_map_base]
         mov     [esp + 28], eax         ; EAX в кадре PUSHAD
         popad
         clc
@@ -680,6 +718,8 @@ pe_map:
         section .rodata
 str_pe_ok       db 'ok', 0
 str_pe_entry    db 'entry point not in an executable section', 0
+str_pe_dll      db 'DLL', 0
+str_pe_not_dll  db 'not a DLL', 0
 str_exec_dir    db 'is a directory', 0
 str_exec_empty  db 'empty file', 0
 str_exec_big    db 'file larger than 1 MiB', 0
@@ -693,6 +733,8 @@ pe_map_pages    resd 1                  ; (не спит — общие пере
 pe_map_copy     resd 1                  ; безопасны)
 pe_map_src      resd 1
 pe_map_addr     resd 1
+pe_map_base     resd 1                  ; база образа (шаг 31: и DLL)
+pe_check_dll_mode resb 1                ; 1 — pe_check_dll
 exec_path       resb EXEC_PATH_MAX      ; варианты пути (под fs_lock)
 
         section .text

@@ -1,11 +1,12 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 30: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 31: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
 #          + программы на Си (c/progs/*.c, gcc + ld, libc из c/lib) — в /BIN
 #          + компилятор TCC (c/tcc) — /BIN/TCC.EXE, его заголовки и библиотеки
 #            — в /TCC, примеры исходников — в /SRC
-#          + библиотека USER (ulib/user.asm) — в ядре, в каждом процессе
+#          + библиотека USER (ulib/user.asm) — /USER.DLL в корне диска,
+#            подгружается при запуске программы, которая её импортирует
 #          + файлы из files/ (в том числе MENU.TXT — меню рабочего стола)
 #
 #  Запуск по сценарию без окна (снимок экрана, текст, журнал) —
@@ -165,19 +166,26 @@ $(BUILD)/user:
 $(BUILD)/user/%.exe: user/%.asm $(USER_INC) include/syscall.inc.asm include/pe.inc.asm include/ui.inc.asm | $(BUILD)/user
 	$(NASM) -f bin -w+all -w-unknown-warning -I include/ -I user/ $< -o $@
 
-# --- Библиотека USER (шаг 23) ------------------------------------------------
-# Код кольца 3: элементы интерфейса. Плоский образ с адреса ULIB_BASE;
-# ядро встраивает его (incbin в kernel/ulib.inc.asm) и отображает в
-# каждый процесс. ulib/*.inc.asm — части библиотеки.
-ULIB_BIN  := $(BUILD)/ulib/user.bin
+# --- Библиотека USER (шаг 23; с шага 31 — /USER.DLL) ------------------------
+# Код кольца 3: элементы интерфейса. NASM собирает объектный файл COFF
+# (-f win32, --prefix _ — имена с «_», как ждёт ld для PE), ld — DLL:
+# экспорт по ulib/user.def, релокации (.reloc), база 0xA0000000.
+# Ядро её больше не несёт: файл лежит в корне диска, загрузчик DLL
+# (kernel/dll.inc.asm) отображает её в процесс, который её импортирует.
+ULIB_OBJ  := $(BUILD)/ulib/user.o
+ULIB_DLL  := $(BUILD)/ulib/USER.DLL
 
 $(BUILD)/ulib:
 	mkdir -p $@
 
-$(ULIB_BIN): ulib/user.asm $(wildcard ulib/*.inc.asm) $(COMMON_INC) | $(BUILD)/ulib
-	$(NASM) -f bin -w+all -w-unknown-warning -I include/ -I ulib/ $< -o $@
+$(ULIB_OBJ): ulib/user.asm $(wildcard ulib/*.inc.asm) $(COMMON_INC) | $(BUILD)/ulib
+	$(NASM) -f win32 --prefix _ -w+all -w-unknown-warning -I include/ -I ulib/ $< -o $@
 
-$(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) $(ULIB_BIN) | $(BUILD)
+$(ULIB_DLL): $(ULIB_OBJ) ulib/user.def
+	ld -m i386pe --dll -e _dll_entry --image-base 0xA0000000 --subsystem native \
+	   --section-alignment 4096 --file-alignment 512 -s -nostdlib -o $@ $(ULIB_OBJ) ulib/user.def
+
+$(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(KERNELFLAGS) $< -o $@
 
 # --- Программы на Си (шаг 29) ------------------------------------------------
@@ -191,7 +199,7 @@ $(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) $(ULIB_BIN
 # После компоновки — проверка: ни одной команды новее 386 (на DE0-CV их нет).
 CC        := gcc
 C_INC     := $(wildcard c/include/*.h)
-CFLAGS_C  := -m32 -march=i386 -mtune=i386 -ffreestanding -nostdinc -isystem c/include \
+CFLAGS_C  := -m32 -march=i386 -mtune=i386 -D__ASMOS__ -ffreestanding -nostdinc -isystem c/include \
              -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables \
              -fno-unwind-tables -O2 -std=gnu11 -Wall -Wextra
 # libc: без подстановки встроенных функций — иначе gcc превратит цикл
@@ -288,7 +296,11 @@ $(TCCROOT)/lib/libtcc1.a: $(TCC_RT_OBJ)
 	rm -f $@
 	$(TCC_HOST) -ar rcs $@ $^
 
-$(TCCROOT_STAMP): $(TCCROOT)/include/.stamp $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a
+# runmain.o — для tcc -run (шаг 31): свой, c/tcc/lib/runmain.c
+$(TCCROOT)/lib/runmain.o: $(BUILD)/tccobj/runmain.o
+	cp $< $@
+
+$(TCCROOT_STAMP): $(TCCROOT)/include/.stamp $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a $(TCCROOT)/lib/runmain.o
 	touch $@
 
 # Два прохода ld: сначала в формате ELF (-r) — crt0, программа и нужные
@@ -342,9 +354,10 @@ $(DISK_IMG): $(MBR_BIN) $(PART_IMG) | $(DISK)
 #   -o  перезаписывать существующий файл без вопросов
 #   mmd -D s  каталог уже есть — пропустить (без -D mmd спрашивает, что
 #             делать, и ждёт ответа с клавиатуры: make «зависает»)
-$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) | $(DISK_IMG)
+$(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(ULIB_DLL) $(C_BIN) $(TCCROOT_STAMP) $(SAMPLES) | $(DISK_IMG)
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
+	mcopy -o -i $(FATVOL) $(ULIB_DLL) ::USER.DLL
 	mmd -D s -i $(FATVOL) ::BIN 2>/dev/null || true
 	for f in $(USER_BIN) $(C_BIN); do \
 	    mcopy -o -i $(FATVOL) $$f ::BIN/$$(basename $$f | tr a-z A-Z); \
@@ -352,7 +365,7 @@ $(FILES): $(TESTFILES) $(LDR_BIN) $(KRN_BIN) $(USER_BIN) $(C_BIN) $(TCCROOT_STAM
 	mmd -D s -i $(FATVOL) ::TCC ::TCC/INCLUDE ::TCC/INCLUDE/SYS ::TCC/LIB ::SRC 2>/dev/null || true
 	mcopy -o -i $(FATVOL) $(TCCROOT)/include/*.h ::TCC/INCLUDE/
 	mcopy -o -i $(FATVOL) $(TCCROOT)/include/sys/*.h ::TCC/INCLUDE/SYS/
-	mcopy -o -i $(FATVOL) $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a ::TCC/LIB/
+	mcopy -o -i $(FATVOL) $(TCCROOT)/lib/libc.a $(TCCROOT)/lib/libtcc1.a $(TCCROOT)/lib/runmain.o ::TCC/LIB/
 	mcopy -o -i $(FATVOL) $(SAMPLES) c/progs/*.c ::SRC/
 	touch $@
 	@echo "Образ готов: $(DISK_IMG)"
@@ -468,6 +481,7 @@ frag: $(FILES)
 	mdel -i $(FATVOL) ::FILL1.TMP ::FILL3.TMP ::FILL5.TMP ::FILL7.TMP
 	mcopy -o -i $(FATVOL) $(LDR_BIN) ::LOADER.SYS
 	mcopy -o -i $(FATVOL) $(KRN_BIN) ::KERNEL.SYS
+	mcopy -o -i $(FATVOL) $(ULIB_DLL) ::USER.DLL
 	mshowfat -i $(FATVOL) ::LOADER.SYS ::KERNEL.SYS
 
 # --- Интерактивная схема исполнения ----------------------------------------

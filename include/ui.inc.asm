@@ -2,9 +2,9 @@
 ;  AsmOS
 ;  include/ui.inc.asm — библиотека USER: элементы интерфейса (шаг 23)
 ;
-;  Библиотека живёт в каждом процессе по адресу ULIB_BASE (код, общий) и
-;  ULIB_DATA (данные, свои). Функции вызываются через таблицу адресов в
-;  её заголовке — как через таблицу импорта:
+;  Библиотека — файл /USER.DLL (шаг 31; до него — образ в ядре по
+;  ULIB_BASE). Программа импортирует её функции (%define USE_USER перед
+;  %include "lib.inc.asm") и вызывает через ячейки таблицы импорта:
 ;
 ;      mov     esi, button             ; -> uidesc
 ;      call    [ui_create]             ; EAX = номер элемента (> 0)
@@ -21,23 +21,11 @@
 ;  код ошибки E_*). Справка — doc/23_controls.md.
 ; ============================================================================
 
-; --- Образ библиотеки --------------------------------------------------------
-ULIB_MAGIC      equ 'ULIB'
-ULIB_VERSION    equ 4   ; 1 — шаг 23; 2 — шаг 24: поле, список, переключатели,
-                        ; недоступные элементы, кнопка по умолчанию; 3 — шаг
-                        ; 25: полоса прокрутки, выпадающий список; 4 — шаг 26:
-                        ; мигающий курсор, автоповтор, меню, диалог файла
-
-struc ulib_header
-.magic      resd 1      ; 'ULIB'
-.version    resd 1      ; ULIB_VERSION
-.count      resd 1      ; функций в таблице (по нему видно, какие есть)
-.data_size  resd 1      ; байт данных по ULIB_DATA (ядро отображает обнулёнными)
-.table      resd 0      ; таблица адресов функций (UI_FN_*)
-endstruc
-
-; Номера функций — места в таблице. Номер не меняется никогда: новые
-; функции — только в конец (иначе старые программы позовут не то)
+; --- Библиотека ----------------------------------------------------------------
+; До шага 31 образ библиотеки лежал в ядре и начинался заголовком с
+; таблицей адресов; теперь это /USER.DLL, адреса — в IAT программы.
+; Номера функций (номер экспорта USER.DLL = UI_FN_* + 1). Номер не
+; меняется никогда: новые функции — только в конец
 UI_FN_CREATE    equ 0   ; ESI -> uidesc -> EAX = номер элемента
 UI_FN_DESTROY   equ 1   ; EAX = номер -> 0
 UI_FN_EVENT     equ 2   ; ESI -> wevent -> EAX = 1 — событие программе, 0 — нет
@@ -62,25 +50,14 @@ UI_FN_FILE_DIALOG equ 17 ; ESI -> заголовок, EDI -> путь, ECX = р�
                         ; EDX = UI_FILE_OPEN / UI_FILE_SAVE -> EAX = 1 / 0
 UI_FN_COUNT     equ 18
 
-; Адреса ячеек таблицы: call [ui_create]
-ui_create       equ ULIB_BASE + ulib_header.table + UI_FN_CREATE * 4
-ui_destroy      equ ULIB_BASE + ulib_header.table + UI_FN_DESTROY * 4
-ui_event        equ ULIB_BASE + ulib_header.table + UI_FN_EVENT * 4
-ui_paint        equ ULIB_BASE + ulib_header.table + UI_FN_PAINT * 4
-ui_get          equ ULIB_BASE + ulib_header.table + UI_FN_GET * 4
-ui_set          equ ULIB_BASE + ulib_header.table + UI_FN_SET * 4
-ui_set_text     equ ULIB_BASE + ulib_header.table + UI_FN_SET_TEXT * 4
-ui_focus        equ ULIB_BASE + ulib_header.table + UI_FN_FOCUS * 4
-ui_destroy_win  equ ULIB_BASE + ulib_header.table + UI_FN_DESTROY_WIN * 4
-ui_enable       equ ULIB_BASE + ulib_header.table + UI_FN_ENABLE * 4
-ui_set_default  equ ULIB_BASE + ulib_header.table + UI_FN_SET_DEFAULT * 4
-ui_get_text     equ ULIB_BASE + ulib_header.table + UI_FN_GET_TEXT * 4
-ui_list_add     equ ULIB_BASE + ulib_header.table + UI_FN_LIST_ADD * 4
-ui_list_clear   equ ULIB_BASE + ulib_header.table + UI_FN_LIST_CLEAR * 4
-ui_list_text    equ ULIB_BASE + ulib_header.table + UI_FN_LIST_TEXT * 4
-ui_set_range    equ ULIB_BASE + ulib_header.table + UI_FN_SET_RANGE * 4
-ui_menu_popup   equ ULIB_BASE + ulib_header.table + UI_FN_MENU_POPUP * 4
-ui_file_dialog  equ ULIB_BASE + ulib_header.table + UI_FN_FILE_DIALOG * 4
+; Функции, которые экспортирует USER.DLL (шаг 31): имя экспорта —
+; ui_<имя>. Программа на NASM с %define USE_USER (до lib.inc.asm)
+; получает таблицу импорта, где ячейка IAT каждой функции названа ui_<имя>
+; — вызов прежний: call [ui_create]. Порядок — как UI_FN_* (номера
+; экспорта — UI_FN_* + 1, ulib/user.def)
+%define UI_FUNCS create, destroy, event, paint, get, set, set_text, focus, \
+                 destroy_win, enable, set_default, get_text, list_add, \
+                 list_clear, list_text, set_range, menu_popup, file_dialog
 
 ; --- Элементы ----------------------------------------------------------------
 UI_BUTTON       equ 1   ; кнопка: WE_COMMAND

@@ -163,6 +163,28 @@ FILE *fdopen(int fd, const char *mode)
     return new_file(fd, flags);
 }
 
+/* freopen: тот же FILE — другой файл (шаг 31: нужен tcc -run) */
+FILE *freopen(const char *path, const char *mode, FILE *f)
+{
+    int omode, flags = parse_mode(mode, &omode), fd;
+    fflush(f);
+    if (!flags) {
+        errno = EINVAL;
+        return 0;
+    }
+    fd = sys_open(path, omode);
+    if (fd < 0) {
+        errno = -fd;
+        return 0;
+    }
+    sys_close(f->fd);
+    f->fd = fd;
+    f->flags = (f->flags & (F_OWNBUF | F_LINE | F_NBF)) | flags;
+    f->rpos = f->rlen = f->wlen = 0;
+    f->ungot = -1;
+    return f;
+}
+
 int fclose(FILE *f)
 {
     int r = fflush(f);

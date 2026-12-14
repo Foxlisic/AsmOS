@@ -18,9 +18,14 @@ Everything needed is here; source files are the final authority
   with exit code **0x90** (`#MF`, delivered via IRQ 13). Machine without FPU: any x87
   instruction kills the program (`#NM`, exit 0x87). No SSE. Example: `user/fpu.asm`.
 - Programs run in ring 3, one process per program, preemptive scheduler (50 ms quantum).
-- Executable format: PE32, image base `0x40000000`, no relocations, no imports, no DLLs.
-  One built-in shared library: **USER** (GUI controls), mapped into every process at
-  `0xA0000000`, called through its function table: `call [ui_create]` (section 5.2).
+- Executable format: PE32, image base `0x40000000`, no relocations. Imports from DLLs
+  are supported (step 31): the kernel loads DLLs at spawn — search order: disk root
+  (system DLLs) → the program's directory → the caller's current directory — places them
+  in `0x80000000..0xBF000000` (own base, or elsewhere with `.reloc` HIGHLOW fixups) and
+  fills the IAT by name or ordinal. No DllMain call, no forwarders, ≤ 8 modules.
+  System library **USER** (GUI controls) is `/USER.DLL` (base `0xA0000000`); a NASM
+  program imports it with `%define USE_USER` before `%include "lib.inc.asm"` and calls
+  `call [ui_create]` (IAT cells, section 5.2).
   `user/lib.inc.asm` generates the headers — you never write them by hand.
 - Display: VGA 640×480, 16 colours. Text console 80×25 in the kernel monitor.
 - Disk: FAT16, long names supported, case-insensitive. Programs live in `/BIN`.
@@ -36,8 +41,8 @@ user/win.inc.asm      window wrappers (win_create, wd_*, win_wait) + string buil
 user/<name>.asm       one program each; built to build/user/<name>.exe, copied to /BIN/<NAME>.EXE
 include/syscall.inc.asm   syscall numbers, error codes, structs (dirent, datetime, wdraw, wevent)
 include/keys.inc.asm      key codes KEY_*, modifier bits KMOD_* (%include it if you need keys)
-include/ui.inc.asm        USER library: ui_* call slots, uidesc, UI_*, WE_COMMAND/WE_CHANGED (included by lib.inc.asm)
-ulib/user.asm             USER library source (ring 3, built into the kernel, mapped into every process)
+include/ui.inc.asm        USER library: UI_FUNCS list, uidesc, UI_*, WE_COMMAND/WE_CHANGED (included by lib.inc.asm)
+ulib/user.asm, user.def   USER library source and export list -> /USER.DLL (nasm -f win32 + ld --dll)
 files/MENU.TXT        desktop Start menu: "Label=program" lines
 files/*               copied to the disk root as is
 tools/qrun.sh         headless QEMU runner (keys, mouse, screenshots, console log)
@@ -113,15 +118,15 @@ section  file offset           memory (RVA from 0x40000000)   rights
 `.pehdr` contains: MZ header (`e_lfanew = 0x80`), a DOS stub, `PE\0\0`, COFF header
 (i386, 3 sections, `RELOCS_STRIPPED|EXECUTABLE_IMAGE|32BIT_MACHINE`), PE32 optional
 header (entry = `start - 0x40000000`, ImageBase `0x40000000`, SectionAlignment 4096,
-FileAlignment 512, subsystem NATIVE (1), all data directories zero) and three section
+FileAlignment 512, subsystem NATIVE (1), data directories zero except the import table
+when `USE_USER` is defined) and three section
 headers. NASM cannot subtract labels of different sections, so each section has
 `pe_X_begin` (set by lib) and `pe_X_end` (set by `PE_END`); RVAs are computed from sizes.
 
 The kernel loader (`pe_check` in `kernel/exec.inc.asm`) rejects a file unless: MZ and PE
 signatures, i386, executable, not DLL, PE32, ImageBase `0x40000000`,
 SectionAlignment 4096, FileAlignment power of two 512..4096, subsystem NATIVE,
-headers ≤ 4 KiB, SizeOfImage page-aligned and ≤ 16 MiB, file ≤ 1 MiB, no import
-directory, sections page-aligned, ascending, inside the image and the file.
+headers ≤ 4 KiB, SizeOfImage page-aligned and ≤ 16 MiB, file ≤ 1 MiB, sections page-aligned, ascending, inside the image and the file.
 The reason is printed by the monitor: `Not an AsmOS program: <reason>`.
 
 Memory map of a process: image at `0x40000000`; heap (`SYS_SBRK`) right after the image;
@@ -162,6 +167,8 @@ Always `test eax, eax / js error` after calls that can fail.
 | 23 | `SYS_WIN_POPUP` | EBX = owner window id, ECX = x \| y << 16 (owner client coords), EDX = w \| h << 16, ESI = anchor height | popup window id (no frame, on top, never takes focus, not on the taskbar; placed above the anchor if it does not fit below) |
 | 24 | `SYS_WIN_TIMER` | EBX = window id, ECX = timer 0..7, EDX = period ms (0 = stop) | 0; window gets `WE_TIMER` (data = timer); not re-queued while one is unread. Timer 7 belongs to the USER library |
 | 25 | `SYS_FSTAT` | EBX = fd, ECX → `fstat` | 0 |
+| 26 | `SYS_CHDIR` | EBX → path (absolute or relative) | 0; `-FS_E_NOTFOUND`; `-FS_E_NOTDIR` (4) |
+| 27 | `SYS_GETCWD` | EBX → buffer, ECX = size | length (buffer gets ASCIIZ); `-E_INVAL` if too small (`CWD_MAX` 256 is always enough) |
 
 Details:
 
@@ -170,7 +177,9 @@ Details:
 - **STDIN** works only for the foreground process (`run prog` without `&` in the monitor);
   otherwise `-E_DENIED`. It blocks until ≥ 1 char. **Window programs never use STDIN** —
   they get `WE_KEY` events.
-- **Paths** are absolute from `/` (no current directory for processes). `/hd0/x` = `/x`.
+- **Paths**: absolute from `/`, or relative to the process current directory (step 31;
+  inherited from the parent; programs run from the monitor get the monitor's `cd`).
+  `/hd0/x` = `/x`.
 - **Directories**: `SYS_OPEN(dir, O_READ)`, then `SYS_DIR_READ` with index 0,1,2… until it
   returns 0; `SYS_READ` on a directory fails.
 - **`SYS_SPAWN` lookup**: built-in program → path → path + `.EXE` → `/BIN/name(.EXE)`.
@@ -426,8 +435,8 @@ Event-loop rules:
 ### 5.2. GUI controls: the USER library
 
 Button, label, checkbox and keyboard focus (Tab / Shift+Tab, Space, Enter) — Win98 look.
-The library is already in every process; nothing to include beyond `lib.inc.asm` +
-`win.inc.asm`. Fill the client with `UI_FACE` (grey 7) first.
+Put `%define USE_USER` before `%include "lib.inc.asm"` (+ `win.inc.asm`): `PE_END`
+then emits the import table for `/USER.DLL`. Fill the client with `UI_FACE` (grey 7) first.
 
 ```nasm
         UI_NEW  UI_BUTTON, 10, 10, 75, 23, s_ok, 0      ; type, x, y, w, h, text, value
@@ -519,7 +528,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 480 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 512 tests,
    must print `SELFTEST PASSED`).
 
 ### 6.1. A program in C (step 29)
@@ -563,6 +572,18 @@ loader accepts (base `0x40000000`, NATIVE, no relocs/imports). Predefined: `__AS
 run tcc -o /hello.exe /SRC/hello.c     # exit code 0; errors -> stderr, exit code 1
 run /hello.exe
 ```
+
+Step 31: relative paths work (`cd /SRC`, `run tcc hello.c` -> `/SRC/hello.exe`), and
+
+```
+run tcc -run hello.c args              # compile to memory and run; exit code = program's
+run tcc -shared -o mylib.dll mylib.c   # DLL (base 0x90000000) + mylib.def; export with
+                                       #   __attribute__((dllexport))
+run tcc -o usedll.exe usedll.c mylib.def   # import: __attribute__((dllimport))
+```
+
+A TCC DLL carries its own copy of libc. DLLs are not available to `-run` code.
+libc gained `chdir`, `getcwd`, `freopen`.
 
 ## 7. Autonomous testing (QEMU, no display)
 
@@ -673,14 +694,15 @@ Other useful checks:
 - `SYS_WIN_EVENT` returns 0 on timeout — not an error. Negative = error.
 - With USER controls: pass EVERY event to `call [ui_event]` (focus ring needs
   `WE_FOCUS`/`WE_BLUR`); `call [ui_paint]` after redrawing on `WE_RESIZE`;
-  `call [ui_destroy_win]` before `win_destroy`. `ULIB_BASE` pages are read-only.
+  `call [ui_destroy_win]` before `win_destroy`. Forgetting `%define USE_USER` →
+  `ui_create` undefined at build time. USER.DLL code/header pages are read-only.
 - Coordinates in events are `word`s: load with `movzx` (or `movsx` for captured moves).
 - `WD_LINE`'s `w,h` are the end point, not a size.
 - x87 FPU only (387 level: `FSIN`, `FCOS`, `FPREM1` are fine); no 486 instructions, no SSE.
 - 16 colours only; there is no palette syscall.
 - A program spawned with `SPAWN_DETACHED` cannot be waited for.
 - Keyboard: on the desktop STDIN is unavailable (`-E_DENIED`); use `WE_KEY`.
-- Paths are absolute; there is no `cd` for programs.
+- Relative paths follow the process current directory (`SYS_CHDIR`); a child inherits it.
 - Stack: up to 1 MiB, but deep recursion of big frames still costs page faults — fine.
 - Big buffers: `.bss` (up to the 16 MiB image limit) or `SYS_SBRK`.
 - Total RAM in QEMU is 64 MiB (step 28; the target board DE0-CV has 64 MiB too), about 62 MiB free for programs; no swapping; the screen buffer and each window buffer come from the

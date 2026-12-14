@@ -111,7 +111,7 @@ selftest_exec:
         ST_PE_BAD ST_PE_OPT + pe_opt.section_align, 4, 512, "SectionAlignment 512"
         ST_PE_BAD ST_PE_OPT + pe_opt.subsystem, 2, 3, "Windows console subsystem"
         ST_PE_BAD ST_PE_OPT + pe_opt.image_size, 4, 0x7FFFF000, "SizeOfImage 2 GiB"
-        ST_PE_BAD ST_PE_OPT + pe_opt.dirs + PE_DIR_IMPORT * 8 + 4, 4, 40, "import table"
+        ST_PE_BAD ST_PE_COFF + coff_header.flags, 2, IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL, "DLL flag in a program"
         ST_PE_BAD ST_PE_OPT + pe_opt.entry, 4, 0x10, "entry point in headers"
         ST_PE_BAD ST_PE_SECT + pe_section.rva, 4, 0x1100, "section not page aligned"
         ST_PE_BAD ST_PE_SECT + pe_section.raw_ptr, 4, 0xFFFFFF00, "section data pointer overflows"

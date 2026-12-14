@@ -30,8 +30,8 @@
 %include "syscall.inc.asm"
 %include "ui.inc.asm"
 
-        section .text progbits start=0 vstart=ULIB_BASE
-        section .bss  nobits start=ULIB_DATA
+        section .text                   ; COFF (nasm -f win32): секции
+        section .bss                    ; раскладывает ld (шаг 31)
 
 %macro SYSCALL 1
         mov     eax, %1
@@ -109,39 +109,22 @@ ROW_H           equ 13          ; строка списка
 EDIT_DX         equ 4           ; текст в поле — от левого края
 
 ; ============================================================================
-;  Заголовок образа и таблица функций — по ULIB_BASE
+;  Экспорт (шаг 31): библиотека — файл /USER.DLL (PE DLL с таблицей
+;  экспорта и релокациями). Имена экспорта — ui_create, ui_destroy, ...
+;  (ulib/user.def: «ui_create = lib_create»); программы на NASM получают
+;  адреса через таблицу импорта (user/lib.inc.asm, USE_USER).
+;  Точка входа DLL нужна формату, ядро её не вызывает: библиотеке хватает
+;  обнулённой .bss.
 ; ============================================================================
         section .text
-ulib_header_start:
-        dd      ULIB_MAGIC
-        dd      ULIB_VERSION
-        dd      UI_FN_COUNT
-        dd      ulib_bss_end - ulib_bss_start
-ulib_table:
-        dd      lib_create              ; UI_FN_CREATE
-        dd      lib_destroy             ; UI_FN_DESTROY
-        dd      lib_event               ; UI_FN_EVENT
-        dd      lib_paint               ; UI_FN_PAINT
-        dd      lib_get                 ; UI_FN_GET
-        dd      lib_set                 ; UI_FN_SET
-        dd      lib_set_text            ; UI_FN_SET_TEXT
-        dd      lib_focus               ; UI_FN_FOCUS
-        dd      lib_destroy_win         ; UI_FN_DESTROY_WIN
-        dd      lib_enable              ; UI_FN_ENABLE        (шаг 24)
-        dd      lib_set_default         ; UI_FN_SET_DEFAULT
-        dd      lib_get_text            ; UI_FN_GET_TEXT
-        dd      lib_list_add            ; UI_FN_LIST_ADD
-        dd      lib_list_clear          ; UI_FN_LIST_CLEAR
-        dd      lib_list_text           ; UI_FN_LIST_TEXT
-        dd      lib_set_range           ; UI_FN_SET_RANGE     (шаг 25)
-        dd      lib_menu_popup          ; UI_FN_MENU_POPUP    (шаг 26)
-        dd      lib_file_dialog         ; UI_FN_FILE_DIALOG
-%if ($ - ulib_table) / 4 != UI_FN_COUNT
-%error "таблица функций не совпадает с UI_FN_COUNT"
-%endif
-%if ulib_table - ulib_header_start != ulib_header.table
-%error "заголовок образа не совпадает с ulib_header"
-%endif
+        global  dll_entry
+        global  lib_create, lib_destroy, lib_event, lib_paint, lib_get, lib_set
+        global  lib_set_text, lib_focus, lib_destroy_win, lib_enable
+        global  lib_set_default, lib_get_text, lib_list_add, lib_list_clear
+        global  lib_list_text, lib_set_range, lib_menu_popup, lib_file_dialog
+dll_entry:
+        mov     eax, 1                  ; «загрузка удалась» (по соглашению
+        ret     12                      ; DllMain; ядро не вызывает)
 
 ; Выход из вызова: результат — в EAX (кадр PUSHAD)
 %macro RET_EAX 1

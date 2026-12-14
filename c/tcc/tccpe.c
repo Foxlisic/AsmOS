@@ -979,9 +979,13 @@ static void pe_build_imports(struct pe_info *pe)
 #ifdef TCC_IS_NATIVE
                 if (pe->type == PE_RUN) {
                     if (dllref) {
+#ifdef TCC_TARGET_ASMOS
+                        v = 0;  /* AsmOS: в -run DLL не загружаются */
+#else
                         if ( !dllref->handle )
                             dllref->handle = LoadLibraryA(dllref->name);
                         v = (ADDR3264)GetProcAddress(dllref->handle, ordinal?(char*)0+ordinal:name);
+#endif
                     }
                     if (!v)
                         tcc_error_noabort("could not resolve symbol '%s'", name);
@@ -2093,10 +2097,17 @@ static void pe_add_runtime(TCCState *s1, struct pe_info *pe)
     int pe_type;
 
 #ifdef TCC_TARGET_ASMOS
-    /* AsmOS: точка входа — _start из crt0.o (внутри libc.a), DLL и
-       WinMain нет; выбор ниже пропускается целиком */
-    pe_type = PE_EXE;
-    start_symbol = "__start";
+    /* AsmOS: программа — _start из crt0.o (внутри libc.a); -run —
+       _runmain (runmain.o, шаг 31); DLL — _dllstart из libc (ядро её не
+       вызывает). WinMain нет; выбор ниже пропускается целиком */
+    if (TCC_OUTPUT_DLL == s1->output_type) {
+        pe_type = PE_DLL;
+        start_symbol = "__dllstart";
+    } else {
+        pe_type = PE_EXE;
+        start_symbol = TCC_OUTPUT_MEMORY == s1->output_type
+                       ? "__runmain" : "__start";
+    }
     if (0)
 #endif
     if (TCC_OUTPUT_DLL == s1->output_type) {
@@ -2263,8 +2274,8 @@ static void pe_set_options(TCCState * s1, struct pe_info *pe)
         pe->imagebase = s1->text_addr;
 #ifdef TCC_TARGET_ASMOS
     /* AsmOS: загрузчик ядра (kernel/exec.inc.asm) принимает только такое */
-    if (!s1->has_text_addr)
-        pe->imagebase = 0x40000000;
+    if (!s1->has_text_addr)             /* DLL — в область DLL (шаг 31) */
+        pe->imagebase = PE_DLL == pe->type ? 0x90000000 : 0x40000000;
     pe->subsystem = 1;                  /* NATIVE */
     if (!s1->section_align)
         pe->section_align = 0x1000;

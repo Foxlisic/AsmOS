@@ -781,8 +781,9 @@ selftest_wm:
         mov     [st_pid1], eax
         mov     eax, 400
         call    timer_sleep
-        ; Отображение: код — кадры образа в ядре, только чтение; данные —
-        ; свои, запись
+        ; Отображение (шаг 31): USER.DLL загружена с диска по своему
+        ; ImageBase (0xA0000000 — место свободно): заголовки и код — только
+        ; чтение, дальше есть страница данных (.bss) с записью
         mov     eax, [st_pid1]
         call    proc_find
         jc      .ulib_bad
@@ -790,21 +791,31 @@ selftest_wm:
         mov     eax, ULIB_BASE
         call    vmm_translate
         jc      .ulib_bad
-        cmp     edx, ulib_image
+        and     ecx, PG_USER | PG_WRITE
+        cmp     ecx, PG_USER            ; заголовки: кольцо 3, без записи
         jne     .ulib_bad
-        test    ecx, PG_USER
-        jz      .ulib_bad
+        mov     eax, ULIB_BASE + PAGE_SIZE
+        call    vmm_translate           ; код
+        jc      .ulib_bad
         test    ecx, PG_WRITE
         jnz     .ulib_bad
-        mov     eax, ULIB_DATA
+        mov     esi, ULIB_BASE + 16 * PAGE_SIZE
+.ulib_data:
+        add     eax, PAGE_SIZE
+        cmp     eax, esi
+        jae     .ulib_nodata
+        push    eax
         call    vmm_translate
-        jc      .ulib_bad
-        cmp     edx, ulib_image_end     ; свой кадр, не из образа
-        jb      .ulib_bad
-        and     ecx, PG_USER | PG_WRITE
-        cmp     ecx, PG_USER | PG_WRITE
+        pop     eax
+        jc      .ulib_data
+        test    ecx, PG_WRITE
+        jz      .ulib_data
+        cmp     eax, eax                ; ZF = 1: нашлась
+        jmp     .ulib_bad
+.ulib_nodata:
+        or      esp, esp                ; ZF = 0
 .ulib_bad:
-        ST_CHECK "USER library: code shared read-only, data private, in a new process"
+        ST_CHECK "USER.DLL at 0xA0000000: headers and code read-only, data writable"
         ; Вид: OK в фокусе — чёрная рамка, объём внутри, пунктир; Cancel по
         ; умолчанию, но фокус у кнопки — без рамки; флажок пуст; поле —
         ; вдавленное, белое; «Первый» с точкой; недоступный флажок — серый

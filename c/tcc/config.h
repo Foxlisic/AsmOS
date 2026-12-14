@@ -15,3 +15,8 @@
 #ifndef CONFIG_TCCDIR
 # define CONFIG_TCCDIR "/TCC"       /* {B}: /TCC/INCLUDE, /TCC/LIB */
 #endif
+/* -run (шаг 31) — только у TCC внутри AsmOS (собран с -D__ASMOS__):
+ * программа компонуется в память своего же процесса и вызывается */
+#ifdef __ASMOS__
+# define TCC_IS_NATIVE 1
+#endif

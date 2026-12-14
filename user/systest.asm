@@ -382,6 +382,60 @@ start:
         jne     .c42_bad
         mov     ebx, esi
         SYSCALL SYS_CLOSE
+        ; 43..50. текущий каталог (шаг 31): у потомка ядра — «/»
+..@user_systest.cwd:
+        mov     ebx, cwdbuf
+        mov     ecx, 64
+        SYSCALL SYS_GETCWD
+        CHECK   43, 1
+        cmp     word [cwdbuf], '/'
+        mov     ebx, 44
+        jne     fail
+        mov     ebx, bindir             ; cd /BIN
+        SYSCALL SYS_CHDIR
+        CHECK   45, 0
+        mov     ebx, cwdbuf
+        mov     ecx, 64
+        SYSCALL SYS_GETCWD
+        CHECK   46, 4
+        cmp     dword [cwdbuf], '/BIN'
+        mov     ebx, 46
+        jne     fail
+        mov     ebx, hello_exe          ; относительный путь — от /BIN
+        mov     ecx, O_READ
+        SYSCALL SYS_OPEN
+        test    eax, eax
+        mov     ebx, 47
+        js      fail
+        mov     ebx, eax
+        SYSCALL SYS_CLOSE
+        mov     ebx, sections_exe       ; и запуск — тоже
+        xor     ecx, ecx
+        xor     edx, edx
+        SYSCALL SYS_SPAWN
+        test    eax, eax
+        mov     ebx, 48
+        jle     fail
+        mov     ebx, eax
+        xor     ecx, ecx
+        SYSCALL SYS_WAIT
+        CHECK   48, 0
+        mov     ebx, dotdot             ; cd ..
+        SYSCALL SYS_CHDIR
+        CHECK   49, 0
+        mov     ebx, cwdbuf
+        mov     ecx, 2                  ; «/» и нуль — помещается
+        SYSCALL SYS_GETCWD
+        CHECK   50, 1
+        mov     ecx, 1                  ; а без места для нуля — нет
+        SYSCALL SYS_GETCWD
+        CHECK   51, -E_INVAL
+        mov     ebx, nofile             ; нет такого каталога
+        SYSCALL SYS_CHDIR
+        CHECK   52, -FS_E_NOTFOUND
+        mov     ebx, hello_bin          ; это файл, а не каталог
+        SYSCALL SYS_CHDIR
+        CHECK   53, -4                  ; FS_E_NOTDIR
         PRINT   `systest: all checks passed\n`
 ..@user_systest.exit:
         EXIT    0
@@ -404,11 +458,16 @@ args_line db    ` x  "y z"\\" q`, 0   ; три слова: «x», «y z"», «q�
 args_out db     `argv[0] = args\nargv[1] = x\nargv[2] = y z"\nargv[3] = q\n`
 args_out_len equ $ - args_out
 bindir  db      `/BIN`, 0
+hello_exe db    `HELLO.EXE`, 0
+hello_bin db    `/BIN/HELLO.EXE`, 0
+sections_exe db `SECTIONS.EXE`, 0
+dotdot  db      `..`, 0
 
         section .bss
 now     resb    datetime_size
 de      resb    dirent_size
 PIPEBUF_SIZE equ 128
+cwdbuf  resb    64
 pipebuf resb    PIPEBUF_SIZE
 st      resb    fstat_size
 longarg resb    SPAWN_ARGS_MAX + 1

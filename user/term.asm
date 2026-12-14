@@ -129,12 +129,44 @@ handle_event:
 .done:
         ret
 
+; Приглашение: текущий каталог и «> » (шаг 31)
 prompt:
         mov     byte [attr], ATTR_PROMPT
+        mov     ebx, cwd_buf
+        mov     ecx, CWD_MAX
+        SYSCALL SYS_GETCWD
+        test    eax, eax
+        js      .arrow
+        mov     esi, cwd_buf
+        call    tputs
+.arrow:
         mov     esi, str_prompt
         call    tputs
         mov     byte [attr], ATTR_TEXT
         ret
+
+; cd [путь] — без пути в корень (шаг 31); pwd — текущий каталог
+cmd_cd:
+        mov     ebx, [args]
+        cmp     byte [ebx], 0
+        jne     .chdir
+        mov     ebx, str_root
+.chdir:
+        SYSCALL SYS_CHDIR
+        test    eax, eax
+        js      report
+        ret
+
+cmd_pwd:
+        mov     ebx, cwd_buf
+        mov     ecx, CWD_MAX
+        SYSCALL SYS_GETCWD
+        test    eax, eax
+        js      report
+        mov     esi, cwd_buf
+        call    tputs
+        mov     al, 10
+        jmp     tputc
 
 ; ============================================================================
 ;  Команды
@@ -257,7 +289,7 @@ cmd_ls:
         mov     ebx, [args]
         cmp     byte [ebx], 0
         jne     .open
-        mov     ebx, str_root
+        mov     ebx, str_dot            ; без пути — текущий каталог
 .open:
         mov     ecx, O_READ
         SYSCALL SYS_OPEN
@@ -834,6 +866,7 @@ title       db 'Terminal', 0
 cursor_bg   db 7                    ; фон курсора: 7 — окно в фокусе, 8 — нет
 banner      db 'AsmOS terminal. Type help for commands.', 10, 0
 str_prompt  db '> ', 0
+str_dot     db '.', 0
 str_ctrl_c  db '^C', 10, 0
 str_root    db '/', 0
 str_size_sep db '  ', 0
@@ -845,7 +878,8 @@ str_bracket db ']', 10, 0
 str_error   db 'error ', 0
 str_help:
         db      'help            this text', 10
-        db      'ls [path]       list a directory (paths start at /)', 10
+        db      'ls [path]       list a directory (current one by default)', 10
+        db      'cd [path], pwd  change / show the current directory', 10
         db      'cat file        print a file', 10
         db      'echo text       print text', 10
         db      'date, uptime    clock (CMOS) and time since boot', 10
@@ -858,6 +892,8 @@ str_help:
 commands:
         dd      s_help, cmd_help
         dd      s_ls, cmd_ls
+        dd      s_cd, cmd_cd
+        dd      s_pwd, cmd_pwd
         dd      s_cat, cmd_cat
         dd      s_echo, cmd_echo
         dd      s_date, cmd_date
@@ -869,6 +905,8 @@ commands:
         dd      0
 s_help      db 'help', 0
 s_ls        db 'ls', 0
+s_cd        db 'cd', 0
+s_pwd       db 'pwd', 0
 s_cat       db 'cat', 0
 s_echo      db 'echo', 0
 s_date      db 'date', 0
@@ -930,4 +968,6 @@ buf         resb 256
 chars       resb MAX_COLS * MAX_ROWS
 attrs       resb MAX_COLS * MAX_ROWS
 
+        section .bss
+cwd_buf     resb CWD_MAX
         PE_END

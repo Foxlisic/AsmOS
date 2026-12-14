@@ -16,6 +16,7 @@
 ;  строке — обратно в поле. Tab / Shift+Tab — по элементам. Только на
 ;  диске (/BIN/CONTROLS.EXE), в меню «Пуск» — Controls.
 ; ============================================================================
+%define USE_USER                        ; библиотека USER — из USER.DLL (шаг 31)
 %include "lib.inc.asm"
 %include "win.inc.asm"
 

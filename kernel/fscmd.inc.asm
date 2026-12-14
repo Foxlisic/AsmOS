@@ -214,7 +214,16 @@ cmd_pwd:
 ; cwd_update: ESI -> путь (абсолютный или относительный) — пересчитать
 ; строку mon_cwd_path: «.» пропускается, «..» убирает последний
 ; компонент, остальное дописывается через «/»
+; path_update: то же для любой строки пути (EBP -> она, MON_PATH_MAX
+; байт) — ею пользуется и SYS_CHDIR для текущего каталога процесса (шаг 31)
 cwd_update:
+        push    ebp
+        mov     ebp, mon_cwd_path
+        call    path_update
+        pop     ebp
+        ret
+
+path_update:
         pushad
         mov     al, [esi]
         cmp     al, '/'
@@ -222,7 +231,7 @@ cwd_update:
         cmp     al, '\'
         jne     .component
 .absolute:
-        mov     word [mon_cwd_path], '/'
+        mov     word [ebp], '/'
 .component:
         mov     cl, [esi]
         cmp     cl, '/'
@@ -250,11 +259,12 @@ cwd_update:
         cmp     word [esi], '..'
         jne     .append
         ; «..» — отрезать последний компонент
-        mov     edi, mon_cwd_path
+        mov     edi, ebp
         call    kstrlen_edi             ; ECX = длина
-        lea     edi, [mon_cwd_path + ecx]
+        lea     edi, [ebp + ecx]
 .back:
-        cmp     edi, mon_cwd_path + 1
+        lea     eax, [ebp + 1]
+        cmp     edi, eax
         jbe     .root
         dec     edi
         cmp     byte [edi], '/'
@@ -262,12 +272,12 @@ cwd_update:
         mov     byte [edi], 0
         jmp     .next
 .root:
-        mov     word [mon_cwd_path], '/'
+        mov     word [ebp], '/'
         jmp     .next
 .append:
-        mov     edi, mon_cwd_path
+        mov     edi, ebp
         call    kstrlen_edi
-        lea     edi, [mon_cwd_path + ecx]
+        lea     edi, [ebp + ecx]
         mov     eax, ecx
         add     eax, edx
         cmp     eax, MON_PATH_MAX - 2

@@ -116,7 +116,7 @@ static inline char *config_tccdir_w32(char *path)
 #define CONFIG_TCCDIR config_tccdir_w32(alloca(MAX_PATH))
 #endif
 
-#ifdef TCC_IS_NATIVE
+#if defined TCC_IS_NATIVE && !defined TCC_TARGET_ASMOS
 static void tcc_add_systemdir(TCCState *s)
 {
     char buf[1000];
@@ -997,7 +997,7 @@ LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)
         tcc_add_library_path(s, CONFIG_TCC_LIBPATHS);
 
 #ifdef TCC_TARGET_PE
-# ifdef TCC_IS_NATIVE
+# if defined TCC_IS_NATIVE && !defined TCC_TARGET_ASMOS
     /* allow linking with system dll's directly */
     tcc_add_systemdir(s);
 # endif

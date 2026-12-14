@@ -28,4 +28,5 @@ pid_t getpid(void);
 unsigned sleep(unsigned sec);
 int usleep(unsigned usec);
 int execvp(const char *file, char *const argv[]);
+extern char **environ;
 #endif

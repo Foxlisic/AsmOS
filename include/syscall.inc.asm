@@ -52,7 +52,10 @@ SYS_WIN_POPUP   equ 23      ; EBX = id хозяина, ECX = x | y << 16 (в е�
 SYS_WIN_TIMER   equ 24      ; EBX = id окна, ECX = таймер 0..7, EDX = мс
                             ; (0 — остановить) -> 0 (шаг 26); окну — WE_TIMER
 SYS_FSTAT       equ 25      ; EBX = fd, ECX -> fstat (шаг 28)      -> 0
-SYS_COUNT       equ 26
+SYS_CHDIR       equ 26      ; EBX -> путь (шаг 31)                 -> 0
+SYS_GETCWD      equ 27      ; EBX -> буфер, ECX = размер (шаг 31)  -> длина
+SYS_COUNT       equ 28
+CWD_MAX         equ 256     ; текущий каталог процесса — до 255 байт и нуль
 WIN_TIMERS      equ 8       ; таймеров у окна; 7 — у библиотеки USER
 
 SPAWN_DETACHED  equ -1      ; SYS_SPAWN: потомка уберёт ядро, вывод — на консоль
@@ -96,11 +99,8 @@ USER_BASE       equ 0x40000000  ; сюда загружается програм
 USER_STACK_TOP  equ 0xC0000000  ; стек растёт вниз от этого адреса
 USER_STACK_MAX  equ 0x00100000  ; до 1 МиБ, страницы — по требованию
 USER_HEAP_MAX   equ 0x40000000  ; куча (SYS_SBRK) — не дальше USER_BASE + 1 ГиБ
-; Библиотека USER (шаг 23, include/ui.inc.asm) — в каждом процессе:
-ULIB_BASE       equ 0xA0000000  ; код и константы: общие, только чтение
-ULIB_DATA       equ 0xA0400000  ; данные: свои у процесса, обнулены
-ULIB_CODE_MAX   equ 0x00010000  ; не больше 64 КиБ кода
-ULIB_DATA_MAX   equ 0x00010000  ; и 64 КиБ данных
+; Библиотека USER (шаг 23, include/ui.inc.asm):
+ULIB_BASE       equ 0xA0000000  ; ImageBase USER.DLL (шаг 31: файл в корне диска)
 
 ; Коды возврата процессов, которые завершило ядро
 EXIT_KILLED     equ -1          ; SYS_KILL, Ctrl+C, kill в мониторе

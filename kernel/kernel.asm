@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 30
+;  AsmOS — шаг 31
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -43,12 +43,13 @@
         bits    32
         org     KERNEL_LOAD_ADDR
 
-; Порядок секций в файле и в памяти: .text, .rodata, .ulib (образ
-; библиотеки USER, с границы страницы), .bss
+; Порядок секций в файле и в памяти: .text, .rodata, .imgend (одна
+; метка — конец образа), .bss. Образа библиотеки USER в ядре больше нет:
+; с шага 31 это файл /USER.DLL (kernel/dll.inc.asm)
         section .text
         section .rodata progbits follows=.text align=4
-        section .ulib   progbits follows=.rodata align=4096 ; шаг 23
-        section .bss    nobits   follows=.ulib align=16
+        section .imgend progbits follows=.rodata align=4
+        section .bss    nobits   follows=.imgend align=16
 
 %include "kernel/macros.inc.asm"
 
@@ -418,7 +419,7 @@ print_system_info:
 %include "kernel/canvas.inc.asm"
 %include "kernel/pfont.inc.asm"
 %include "kernel/wm.inc.asm"
-%include "kernel/ulib.inc.asm"
+%include "kernel/dll.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
@@ -436,6 +437,7 @@ print_system_info:
   %include "kernel/argtest.inc.asm"
   %include "kernel/ctest.inc.asm"
   %include "kernel/tcctest.inc.asm"
+  %include "kernel/dlltest.inc.asm"
   %include "kernel/vgatest.inc.asm"
   %include "kernel/mousetest.inc.asm"
   %include "kernel/wmtest.inc.asm"
@@ -475,8 +477,9 @@ str_type_bad      db 'bad memory', 0
 str_wp_on         db '(CR0.WP on)', 0
 str_wp_off        db '(386: no CR0.WP, ring 0 ignores it)', 0
 
-; Конец образа — за последней секцией с содержимым (.ulib): метка
-; image_end — в kernel/ulib.inc.asm, сразу за образом библиотеки
+; Конец образа — за последней секцией с содержимым
+        section .imgend
+image_end:
 
 ; ============================================================================
 ;  Неинициализированные данные

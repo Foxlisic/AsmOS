@@ -79,6 +79,8 @@ struc proc
 .brk            resd 1
 .wm_chan        resd 1                  ; канал: события его окон (адрес поля)
 .fpu_used       resd 1                  ; 1 — уже выполнял команды FPU
+.cwd            resb CWD_MAX            ; текущий каталог (шаг 31): путь от
+                                        ; корня, без «/» в конце (корень — «/»)
 .fpu            resb FPU_STATE_SIZE     ; его состояние FPU, пока он не владелец
 .fds            resd PROC_FDS
 .name           resb PROC_NAME_LEN
@@ -389,7 +391,8 @@ SP_OWNED        equ 12
 SP_UESP         equ 16                  ; начальные ESP, EBX, ECX программы
 SP_UNAME        equ 20                  ; (шаг 28)
 SP_UARGS        equ 24
-SP_REGS         equ 28                  ; кадр PUSHAD
+SP_DLL          equ 28                  ; -> dctx: модули DLL (шаг 31)
+SP_REGS         equ 32                  ; кадр PUSHAD
 SP_EAX          equ SP_REGS + 28
 SP_ECX          equ SP_REGS + 24
 SP_EDX          equ SP_REGS + 20
@@ -408,6 +411,7 @@ proc_spawn_args:
         call    exec_open               ; EAX = образ, ECX, EDX, EBX
 ..@proc_spawn.found:
         jc      .fail_code
+        push    dword 0                 ; SP_DLL
         push    dword 0                 ; SP_UARGS
         push    dword 0                 ; SP_UNAME
         push    dword USER_STACK_TOP    ; SP_UESP
@@ -419,6 +423,18 @@ proc_spawn_args:
         call    pe_check
 ..@proc_spawn.pe_ok:
         jc      .noexec
+        ; --- DLL (шаг 31): прочитать все, какие нужны (может спать) ---
+..@proc_spawn.dlls:
+        mov     eax, [esp + SP_BUF]
+        mov     ecx, [esp + SP_SIZE]
+        mov     edx, [esp + SP_EAX]     ; каталог-основа — для поиска DLL
+        mov     esi, [esp + SP_ESI]     ; имя программы — её каталог тоже
+        call    dll_ctx_new             ; EAX -> dctx
+        jc      .nomem
+        mov     [esp + SP_DLL], eax
+        mov     ebx, eax
+        call    dll_collect
+        jc      .fail                   ; EAX = E_NOEXEC
         ; --- Место в таблице ---
         mov     ecx, 1                  ; 0 — процесс ядра
 .slot:
@@ -453,9 +469,10 @@ proc_spawn_args:
         call    pe_map                  ; EAX = точка входа
         jc      .free
         mov     esi, eax                ; ESI = точка входа
-..@proc_spawn.ulib:
-        call    ulib_map                ; библиотека USER (шаг 23)
-        jc      .free
+..@proc_spawn.dll_map:
+        mov     ebx, [esp + SP_DLL]     ; DLL — по местам, IAT (шаг 31)
+        call    dll_map_all
+        jc      .free_code
         ; --- Стек программы: первая страница ---
 ..@proc_spawn.user_stack:
         mov     edi, USER_STACK_TOP - PAGE_SIZE
@@ -517,6 +534,29 @@ proc_spawn_args:
         mov     dword [edi + 0], 0      ; EDI
         mov     [ebp + proc.esp], edi
         ; --- Остальное ---
+..@proc_spawn.cwd:
+        ; Текущий каталог — как у родителя (у монитора — mon_cwd_path)
+        push    esi
+        mov     esi, mon_cwd_path
+        mov     eax, [esp + 4 + SP_EDX] ; pid родителя
+        test    eax, eax
+        jz      .cwd_copy
+        push    ebx
+        call    proc_find               ; EBX -> proc
+        lea     esi, [ebx + proc.cwd]
+        pop     ebx
+        jnc     .cwd_copy
+        mov     esi, str_root
+.cwd_copy:
+        cmp     byte [esi], 0           ; монитор ещё не запущен (самопро-
+        jne     .cwd_have               ; верка) — пусто: корень
+        mov     esi, str_root
+.cwd_have:
+        lea     edi, [ebp + proc.cwd]
+        mov     ecx, CWD_MAX
+        rep     movsb
+        mov     byte [ebp + proc.cwd + CWD_MAX - 1], 0
+        pop     esi
 ..@proc_spawn.fds:
         mov     dword [ebp + proc.fds + 0], FD_KEYBOARD
         mov     dword [ebp + proc.fds + 4], FD_CONSOLE
@@ -549,6 +589,12 @@ proc_spawn_args:
         popad
         clc
         ret
+.free_code:                             ; EAX = код ошибки
+        push    eax
+        mov     ebx, ebp
+        call    proc_free
+        pop     eax
+        jmp     .fail
 .free:
         mov     ebx, ebp
         call    proc_free
@@ -601,6 +647,8 @@ proc_spawn_args:
 .release:
         push    eax
         push    edx
+        mov     eax, [esp + 12 + SP_DLL] ; образы DLL и контекст (шаг 31)
+        call    dll_ctx_free
         mov     eax, [esp + 12 + SP_BUF]
         mov     edx, [esp + 12 + SP_OWNED]
         call    exec_close

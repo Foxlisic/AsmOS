@@ -152,7 +152,9 @@ pe_dos_msg:
         dd      USER_HEAP_MAX, 0        ; куча: предел, сразу
         dd      0
         dd      PE_DIR_COUNT
-        times   PE_DIR_COUNT dd 0, 0    ; каталоги данных пусты
+        dd      0, 0                    ; экспорт
+        dd      pe_import_rva, pe_import_size ; импорт (USE_USER, шаг 31)
+        times   PE_DIR_COUNT - 2 dd 0, 0 ; остальные каталоги пусты
 
 ..@user_lib.sections:
         ; Таблица секций
@@ -167,9 +169,60 @@ pe_dos_msg:
                 IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
 
 ..@user_lib.pe_end:
+; PE_IMPORT_USER — таблица импорта USER.DLL (шаг 31), в секции .data:
+; описатель, список функций (ILT), IAT — ячейки ui_<имя>, которые ядро
+; заполняет адресами функций при запуске, — и строки «подсказка, имя»
+%macro PE_UI_ILT 1-*
+  %rep %0
+        dd      pe_hn_%1 - PE_IMAGE_BASE
+    %rotate 1
+  %endrep
+%endmacro
+%macro PE_UI_IAT 1-*
+  %rep %0
+ui_%1:  dd      pe_hn_%1 - PE_IMAGE_BASE
+    %rotate 1
+  %endrep
+%endmacro
+%macro PE_UI_NAMES 1-*
+  %rep %0
+        align   2, db 0
+pe_hn_%1:
+        dw      0
+        db      'ui_', %str(%1), 0
+    %rotate 1
+  %endrep
+%endmacro
+%macro PE_IMPORT_USER 0
+        section .data
+        align   4, db 0
+pe_imports:
+        dd      pe_user_ilt - PE_IMAGE_BASE, 0, 0
+        dd      pe_user_dll - PE_IMAGE_BASE, pe_user_iat - PE_IMAGE_BASE
+        dd      0, 0, 0, 0, 0           ; конец списка
+pe_imports_end:
+pe_user_ilt:
+        PE_UI_ILT UI_FUNCS
+        dd      0
+pe_user_iat:
+        PE_UI_IAT UI_FUNCS
+        dd      0
+        PE_UI_NAMES UI_FUNCS
+pe_user_dll:
+        db      'USER.DLL', 0
+pe_import_rva   equ pe_imports - PE_IMAGE_BASE
+pe_import_size  equ pe_imports_end - pe_imports
+%endmacro
+
 ; PE_END — последняя строка программы: метки концов секций и выравнивание
 ; .text и .data в файле до FileAlignment
 %macro PE_END 0
+%ifdef USE_USER
+        PE_IMPORT_USER
+%else
+pe_import_rva   equ 0
+pe_import_size  equ 0
+%endif
         section .text
 pe_text_end:
         align   PE_FILE_ALIGN, db 0     ; в файле секция — до границы 512

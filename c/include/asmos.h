@@ -32,6 +32,9 @@
 #define SYS_WIN_POPUP   23
 #define SYS_WIN_TIMER   24
 #define SYS_FSTAT       25
+#define SYS_CHDIR       26
+#define SYS_GETCWD      27
+#define CWD_MAX         256
 
 #define O_READ          0
 #define O_WRITE         1       /* нет файла — создать, есть — обнулить */
@@ -111,6 +114,8 @@ static inline int sys_pipe(void) { return __asmos_call(SYS_PIPE, 0, 0, 0); }
 static inline int sys_dir_read(int fd, int i, struct asmos_dirent *d) { return __asmos_call(SYS_DIR_READ, fd, i, (int)d); }
 static inline int sys_datetime(struct asmos_datetime *d) { return __asmos_call(SYS_DATETIME, (int)d, 0, 0); }
 static inline int sys_fstat(int fd, struct asmos_fstat *st) { return __asmos_call(SYS_FSTAT, fd, (int)st, 0); }
+static inline int sys_chdir(const char *path) { return __asmos_call(SYS_CHDIR, (int)path, 0, 0); }
+static inline int sys_getcwd(char *buf, int size) { return __asmos_call(SYS_GETCWD, (int)buf, size, 0); }
 static inline __attribute__((noreturn)) void sys_exit(int code) { __asmos_call(SYS_EXIT, code, 0, 0); for (;;) ; }
 
 /* Имя программы и строка аргументов, как их передало ядро (crt0) */

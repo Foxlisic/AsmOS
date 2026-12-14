@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 
 static int ret(int r)
 {
@@ -48,6 +49,7 @@ int unlink(const char *path) { return ret(sys_remove(path)) < 0 ? -1 : 0; }
 int rmdir(const char *path) { return unlink(path); }
 int mkdir(const char *path, mode_t mode) { (void)mode; return ret(sys_mkdir(path)) < 0 ? -1 : 0; }
 int chmod(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
+int mprotect(void *addr, size_t len, int prot) { (void)addr; (void)len; (void)prot; return 0; }
 pid_t getpid(void) { return sys_getpid(); }
 unsigned sleep(unsigned sec) { sys_sleep((int)(sec * 1000)); return 0; }
 int usleep(unsigned usec) { sys_sleep((int)(usec / 1000)); return 0; }
@@ -132,24 +134,28 @@ int access(const char *path, int mode)
     return stat(path, &st);
 }
 
-/* У процессов AsmOS нет текущего каталога: пути — от корня */
+/* Текущий каталог процесса — в ядре (шаг 31): SYS_GETCWD, SYS_CHDIR.
+ * getcwd(NULL, 0) — строка в куче, как в glibc */
 char *getcwd(char *buf, size_t size)
 {
-    if (size < 2) {
-        errno = ERANGE;
+    int r;
+    if (!buf) {
+        if (!size)
+            size = CWD_MAX;
+        if (!(buf = malloc(size))) {
+            errno = ENOMEM;
+            return 0;
+        }
+    }
+    r = sys_getcwd(buf, (int)size);
+    if (r < 0) {
+        errno = r == -E_INVAL ? ERANGE : -r;
         return 0;
     }
-    buf[0] = '/';
-    buf[1] = 0;
     return buf;
 }
 
-int chdir(const char *path)
-{
-    (void)path;
-    errno = ENOSYS;
-    return -1;
-}
+int chdir(const char *path) { return ret(sys_chdir(path)) < 0 ? -1 : 0; }
 
 int gettimeofday(struct timeval *tv, void *tz)
 {

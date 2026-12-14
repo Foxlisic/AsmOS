@@ -348,7 +348,16 @@ sys_spawn:
         pop     edi
         jc      .done
         mov     esi, esp
-        mov     ebx, [esp + SPN_ARGS]   ; EBX -> аргументы (или 0)
+        ; Основа относительного пути — текущий каталог (шаг 31); её надо
+        ; закрыть и при ошибке, поэтому она — на стеке
+..@sys_spawn.cwd:
+        call    fs_lock_acquire
+        call    cwd_base_open           ; EAX = основа (0 — корень)
+        call    fs_lock_release
+        jc      .done
+        push    eax
+        lea     esi, [esp + 4]
+        mov     ebx, [esp + 4 + SPN_ARGS] ; EBX -> аргументы (или 0)
         mov     edx, [cur_proc]
         mov     edx, [edx + proc.pid]
         xor     ecx, ecx                ; родитель будет ждать
@@ -356,8 +365,19 @@ sys_spawn:
         jne     .spawn
         inc     ecx                     ; уберёт ядро
 .spawn:
-        xor     eax, eax                ; путь — от корня
         call    proc_spawn_args
+        pop     ebx                     ; основа
+        pushfd
+        push    eax
+        test    ebx, ebx
+        jz      .no_base
+        call    fs_lock_acquire
+        mov     eax, ebx
+        call    fs_close
+        call    fs_lock_release
+.no_base:
+        pop     eax
+        popfd
         jc      .done
 ..@sys_spawn.pipe_out:
         test    edi, edi
@@ -787,15 +807,19 @@ sys_open:
         jc      .out
         call    fs_lock_acquire
         mov     esi, esp
-        xor     eax, eax                ; от корня
-        call    fs_open
+        push    ebp
+        mov     ebp, fs_open            ; относительный путь — от текущего
+        call    fs_cwd_call             ; каталога процесса (шаг 31)
+        pop     ebp
         jnc     .opened
         cmp     ebp, O_READ             ; нет файла: читать нечего,
         je      .unlock                 ; писать — создать
         cmp     eax, FS_E_NOTFOUND
         jne     .unlock
-        xor     eax, eax
-        call    fs_create               ; EAX = FILE_ID
+        push    ebp
+        mov     ebp, fs_create
+        call    fs_cwd_call             ; EAX = FILE_ID
+        pop     ebp
         jc      .unlock
         jmp     .ready
 .opened:
@@ -964,13 +988,150 @@ sys_path_op:
         jc      .done
         call    fs_lock_acquire
         mov     esi, esp
-        xor     eax, eax
-        call    ebp
+        call    fs_cwd_call             ; от текущего каталога (шаг 31)
         call    fs_lock_release
         jc      .done
         xor     eax, eax
 .done:
         lea     esp, [esp + SYS_PATH_MAX]
+        ret
+
+; ----------------------------------------------------------------------------
+;  Текущий каталог процесса (шаг 31)
+;
+;  proc.cwd — путь от корня («/», «/SRC», «/hd0/TCC/LIB»). Относительные
+;  пути вызовов OPEN, MKDIR, REMOVE, CHDIR, SPAWN считаются от него:
+;  каталог открывается и служит основой для fs_open (как mon_cwd у
+;  монитора), потом закрывается. Новый процесс получает каталог
+;  родителя (proc_spawn).
+; ----------------------------------------------------------------------------
+
+; cwd_base_open: ESI -> путь (копия в ядре). Под fs_lock.
+; Выход: CF = 0 — EAX = FILE_ID каталога-основы, 0 — корень (путь
+; абсолютный или текущий каталог — корень); CF = 1 — EAX = код fs
+cwd_base_open:
+        cmp     byte [esi], '/'
+        je      .root
+        cmp     byte [esi], '\'
+        je      .root
+        push    esi
+        mov     esi, [cur_proc]
+        lea     esi, [esi + proc.cwd]
+..@cwd_base_open.root_cwd:
+        cmp     word [esi], '/'         ; «/» и нуль — корень
+        je      .root_pop
+        xor     eax, eax
+        call    fs_open                 ; каталог, от корня
+        pop     esi
+        ret
+.root_pop:
+        pop     esi
+.root:
+        xor     eax, eax                ; CF = 0
+        ret
+
+; fs_cwd_call: ESI -> путь, EBP -> функция fs с входом «EAX = основа,
+; ESI -> путь» (fs_open, fs_create, fs_mkdir, fs_remove). Под fs_lock.
+; Выход — её: EAX, CF. Основа закрывается
+fs_cwd_call:
+        push    ebx
+        call    cwd_base_open
+        jc      .out
+        mov     ebx, eax                ; EBX = основа (0 — корень)
+        call    ebp
+        pushfd
+        test    ebx, ebx
+        jz      .no_base
+        push    eax
+        mov     eax, ebx
+        call    fs_close
+        pop     eax
+.no_base:
+        popfd
+.out:
+        pop     ebx
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_CHDIR: EBX -> путь (абсолютный или от текущего каталога)
+;  Выход: 0; путь не каталог — FS_E_NOTDIR, нет — FS_E_NOTFOUND
+; ----------------------------------------------------------------------------
+sys_chdir:
+        sub     esp, SYS_PATH_MAX
+        mov     esi, ebx
+        mov     edi, esp
+        call    user_strcpy
+        jc      .done
+        call    fs_lock_acquire
+        mov     esi, esp
+        mov     ebp, fs_open
+        call    fs_cwd_call             ; EAX = FILE_ID
+        jc      .unlock
+        mov     ebx, eax
+..@sys_chdir.is_dir:
+        call    fs_dir_count            ; каталог? (CF = 1 — нет)
+        pushfd
+        push    eax
+        mov     eax, ebx
+        call    fs_close
+        pop     eax
+        popfd
+        jc      .unlock
+        call    fs_lock_release
+        ; Каталог есть — пересчитать строку (как «cd» монитора)
+        mov     esi, esp
+        mov     ebp, [cur_proc]
+        lea     ebp, [ebp + proc.cwd]
+        call    path_update
+        xor     eax, eax
+        clc
+        jmp     .done
+.unlock:
+        call    fs_lock_release
+        stc
+.done:
+        lea     esp, [esp + SYS_PATH_MAX]
+        ret
+
+; ----------------------------------------------------------------------------
+;  SYS_GETCWD: EBX -> буфер, ECX = его размер
+;  Выход: длина пути без нуля; буфер мал — E_INVAL
+; ----------------------------------------------------------------------------
+sys_getcwd:
+        mov     esi, [cur_proc]
+        lea     esi, [esi + proc.cwd]
+        mov     edi, esi                ; длина
+        xor     edx, edx
+.len:
+        cmp     byte [esi + edx], 0
+        je      .have_len
+        inc     edx
+        jmp     .len
+.have_len:
+        cmp     ecx, edx                ; нужно длина + 1
+        jbe     .small
+        push    ecx
+        mov     eax, ebx
+        lea     ecx, [edx + 1]
+        push    edx
+        mov     dl, 1                   ; ядро будет писать
+        call    user_check
+        pop     edx
+        pop     ecx
+        jc      .fault
+        mov     edi, ebx
+        lea     ecx, [edx + 1]
+        rep     movsb
+        mov     eax, edx
+        clc
+        ret
+.small:
+        mov     eax, E_INVAL
+        stc
+        ret
+.fault:
+        mov     eax, E_FAULT
+        stc
         ret
 
 ; ----------------------------------------------------------------------------
@@ -1400,6 +1561,8 @@ sys_table:
         dd      sys_win_popup           ; 23 SYS_WIN_POPUP (шаг 25)
         dd      sys_win_timer           ; 24 SYS_WIN_TIMER (шаг 26)
         dd      sys_fstat               ; 25 SYS_FSTAT (шаг 28)
+        dd      sys_chdir               ; 26 SYS_CHDIR (шаг 31)
+        dd      sys_getcwd              ; 27 SYS_GETCWD (шаг 31)
 %if ($ - sys_table) / 4 != SYS_COUNT
   %error "sys_table does not match SYS_COUNT"
 %endif

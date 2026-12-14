@@ -26,6 +26,7 @@
 ;  16 × 70 (0..20): меню мышью и клавишами, контекстное меню, автоповтор,
 ;  мигание курсора. Затем три диалога файла. Коды 200+ — эти проверки.
 ; ============================================================================
+%define USE_USER                        ; библиотека USER — из USER.DLL (шаг 31)
 %include "lib.inc.asm"
 %include "win.inc.asm"
 
@@ -94,13 +95,22 @@
 %endmacro
 
 start:
-        ; 1..3. заголовок библиотеки
-        mov     eax, [ULIB_BASE + ulib_header.magic]
-        CHECK   1, ULIB_MAGIC
-        mov     eax, [ULIB_BASE + ulib_header.version]
-        CHECK   2, ULIB_VERSION
-        mov     eax, [ULIB_BASE + ulib_header.count]
-        CHECK   3, UI_FN_COUNT
+        ; 1..3. библиотека — USER.DLL (шаг 31): по ULIB_BASE — её заголовки
+        ; (место свободно — DLL по своему ImageBase), ячейки IAT
+        ; заполнены адресами внутри неё, разными
+        movzx   eax, word [ULIB_BASE]
+        CHECK   1, MZ_MAGIC
+        mov     eax, [ui_create]
+        sub     eax, ULIB_BASE
+        cmp     eax, 0x100000
+        setb    al
+        movzx   eax, al
+        CHECK   2, 1
+        mov     eax, [ui_file_dialog]
+        sub     eax, [ui_create]
+        setnz   al
+        movzx   eax, al
+        CHECK   3, 1
         ; 4..6. неверные описания
         UI_NEW  0, 0, 0, 10, 10, 0, 0
         CHECK   4, -E_INVAL
