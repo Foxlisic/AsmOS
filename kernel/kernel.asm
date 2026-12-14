@@ -1,5 +1,5 @@
 ; ============================================================================
-;  AsmOS — шаг 22
+;  AsmOS — шаг 23
 ;  kernel/kernel.asm — ядро (файл KERNEL.SYS)
 ;
 ;  Процессор : Intel 80386
@@ -37,15 +37,18 @@
 %include "fat16.inc.asm"
 %include "syscall.inc.asm"
 %include "pe.inc.asm"
+%include "ui.inc.asm"
 
         cpu     386
         bits    32
         org     KERNEL_LOAD_ADDR
 
-; Порядок секций в файле и в памяти: .text, за ней .rodata, за ней .bss
+; Порядок секций в файле и в памяти: .text, .rodata, .ulib (образ
+; библиотеки USER, с границы страницы), .bss
         section .text
         section .rodata progbits follows=.text align=4
-        section .bss    nobits   follows=.rodata align=16
+        section .ulib   progbits follows=.rodata align=4096 ; шаг 23
+        section .bss    nobits   follows=.ulib align=16
 
 %include "kernel/macros.inc.asm"
 
@@ -408,6 +411,7 @@ print_system_info:
 %include "kernel/canvas.inc.asm"
 %include "kernel/pfont.inc.asm"
 %include "kernel/wm.inc.asm"
+%include "kernel/ulib.inc.asm"
 %include "kernel/monitor.inc.asm"
 %include "kernel/membench.inc.asm"
 %include "kernel/heaptest.inc.asm"
@@ -458,9 +462,8 @@ str_type_bad      db 'bad memory', 0
 str_wp_on         db '(CR0.WP on)', 0
 str_wp_off        db '(386: no CR0.WP, ring 0 ignores it)', 0
 
-; Конец образа: последний байт последней секции с содержимым (.rodata).
-; Эта метка должна стоять в самом конце файла, после всех модулей.
-image_end:
+; Конец образа — за последней секцией с содержимым (.ulib): метка
+; image_end — в kernel/ulib.inc.asm, сразу за образом библиотеки
 
 ; ============================================================================
 ;  Неинициализированные данные

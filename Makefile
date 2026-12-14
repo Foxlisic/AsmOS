@@ -1,7 +1,8 @@
 # ============================================================================
 #  AsmOS — система сборки
-#  Шаг 22: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
+#  Шаг 23: MBR + VBR + загрузчик LOADER.SYS + ядро KERNEL.SYS
 #          + программы кольца 3 (user/*.asm, файлы PE) — в ядре и в /BIN
+#          + библиотека USER (ulib/user.asm) — в ядре, в каждом процессе
 #          + файлы из files/ (в том числе MENU.TXT — меню рабочего стола)
 #
 #  Запуск по сценарию без окна (снимок экрана, текст, журнал) —
@@ -157,10 +158,22 @@ USER_INC  := $(wildcard user/*.inc.asm)
 $(BUILD)/user:
 	mkdir -p $@
 
-$(BUILD)/user/%.exe: user/%.asm $(USER_INC) include/syscall.inc.asm include/pe.inc.asm | $(BUILD)/user
+$(BUILD)/user/%.exe: user/%.asm $(USER_INC) include/syscall.inc.asm include/pe.inc.asm include/ui.inc.asm | $(BUILD)/user
 	$(NASM) -f bin -w+all -w-unknown-warning -I include/ -I user/ $< -o $@
 
-$(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) | $(BUILD)
+# --- Библиотека USER (шаг 23) ------------------------------------------------
+# Код кольца 3: элементы интерфейса. Плоский образ с адреса ULIB_BASE;
+# ядро встраивает его (incbin в kernel/ulib.inc.asm) и отображает в
+# каждый процесс. ulib/*.inc.asm — части библиотеки.
+ULIB_BIN  := $(BUILD)/ulib/user.bin
+
+$(BUILD)/ulib:
+	mkdir -p $@
+
+$(ULIB_BIN): ulib/user.asm $(wildcard ulib/*.inc.asm) $(COMMON_INC) | $(BUILD)/ulib
+	$(NASM) -f bin -w+all -w-unknown-warning -I include/ -I ulib/ $< -o $@
+
+$(KRN_BIN): kernel/kernel.asm $(KERNEL_INC) $(COMMON_INC) $(USER_BIN) $(ULIB_BIN) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(KERNELFLAGS) $< -o $@
 
 # --- Образ раздела FAT16 -----------------------------------------------------
@@ -341,7 +354,7 @@ SCHEMA_AWK    := tools/schema/schema.awk
 SCHEMA_VIEWER := tools/schema/viewer.html
 SCHEMA_LABELS := $(BUILD)/labels.txt
 SCHEMA_DATA   := $(BUILD)/schema_data.js
-ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm)
+ALL_ASM       := $(wildcard boot/*.asm boot/loader/*.asm kernel/*.asm user/*.asm ulib/*.asm)
 
 schema: $(SCHEMA_HTML)
 

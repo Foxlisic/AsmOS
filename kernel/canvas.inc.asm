@@ -648,6 +648,72 @@ cv_bevel:
         ret
 
 ; ----------------------------------------------------------------------------
+;  cv_dotframe — пунктирная рамка: рамка фокуса, как в Windows (шаг 23)
+;  Вход: EBP -> canvas, EAX = x, EDX = y, ECX = ширина, ESI = высота,
+;        BL = цвет. Точки рамки — только с чётной x + y (через одну);
+;  остальные не трогаются.
+; ----------------------------------------------------------------------------
+cv_dotframe:
+        pushad
+        test    ecx, ecx
+        jle     .done
+        test    esi, esi
+        jle     .done
+        lea     edi, [eax + ecx - 1]    ; EDI = x1 (последний столбец)
+        lea     ebp, [edx + esi - 1]    ; EBP = y1 — после .row EBP вернём
+        push    edx
+        call    .row                    ; верх
+        mov     edx, ebp
+        call    .row                    ; низ
+        pop     edx
+        mov     ecx, ebp                ; ECX = y1
+        mov     ebp, [esp + 8]          ; EBP -> canvas (из кадра PUSHAD)
+        push    eax
+        call    .column                 ; лево
+        mov     eax, edi
+        call    .column                 ; право
+        pop     eax
+.done:
+        popad
+        ret
+; .row: строка EDX, столбцы EAX..EDI (EBP = y1 — сохранить)
+.row:
+        push    eax
+        push    ebp
+        mov     ebp, [esp + 24]         ; EBP -> canvas: EBP, EAX, возврат,
+                                        ; EDX, кадр PUSHAD (EDI, ESI, EBP)
+.row_dot:
+        push    eax
+        add     eax, edx
+        test    al, 1
+        pop     eax
+        jnz     .row_next
+        call    cv_pixel
+.row_next:
+        inc     eax
+        cmp     eax, edi
+        jle     .row_dot
+        pop     ebp
+        pop     eax
+        ret
+; .column: столбец EAX, строки EDX..ECX (EBP -> canvas)
+.column:
+        push    edx
+.col_dot:
+        push    eax
+        add     eax, edx
+        test    al, 1
+        pop     eax
+        jnz     .col_next
+        call    cv_pixel
+.col_next:
+        inc     edx
+        cmp     edx, ecx
+        jle     .col_dot
+        pop     edx
+        ret
+
+; ----------------------------------------------------------------------------
 ;  cv_dither — прямоугольник в шахматную клетку из двух цветов (шаг 22)
 ;  Вход: EBP -> canvas, EAX = x, EDX = y, ECX = ширина, ESI = высота,
 ;        BL = цвет клеток с чётной x + y, BH = с нечётной

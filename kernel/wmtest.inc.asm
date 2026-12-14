@@ -706,6 +706,121 @@ selftest_wm:
 .kill_bad:
         ST_CHECK "process killed: its window removed by proc_exit"
 
+        ; --- Библиотека USER (шаг 23): uitest — окно (100, 100) 220 × 120,
+        ; рабочая область с (104, 122): OK (10, 10) 75 × 23, надпись,
+        ; флажок (10, 70) 120 × 17 (квадрат — с (10, 72)), Cancel ---
+        mov     esi, st_ui_prog
+        xor     eax, eax
+        xor     edx, edx
+        xor     ecx, ecx
+        call    proc_spawn
+        mov     [st_pid1], eax
+        mov     eax, 300
+        call    timer_sleep
+        ; Отображение: код — кадры образа в ядре, только чтение; данные —
+        ; свои, запись
+        mov     eax, [st_pid1]
+        call    proc_find
+        jc      .ulib_bad
+        mov     ebx, [ebx + proc.page_dir]
+        mov     eax, ULIB_BASE
+        call    vmm_translate
+        jc      .ulib_bad
+        cmp     edx, ulib_image
+        jne     .ulib_bad
+        test    ecx, PG_USER
+        jz      .ulib_bad
+        test    ecx, PG_WRITE
+        jnz     .ulib_bad
+        mov     eax, ULIB_DATA
+        call    vmm_translate
+        jc      .ulib_bad
+        cmp     edx, ulib_image_end     ; свой кадр, не из образа
+        jb      .ulib_bad
+        and     ecx, PG_USER | PG_WRITE
+        cmp     ecx, PG_USER | PG_WRITE
+.ulib_bad:
+        ST_CHECK "USER library: code shared read-only, data private, in a new process"
+        ; Вид: OK в фокусе — чёрная рамка, объём внутри, пунктир на 4 точки
+        ; внутри; флажок пуст
+        call    wm_flush
+        ST_PX   114, 132, 0, .ui_look_bad
+        ST_PX   115, 133, 15, .ui_look_bad
+        ST_PX   118, 136, 0, .ui_look_bad       ; точка пунктира (x + y чётная)
+        ST_PX   119, 136, 7, .ui_look_bad       ; между точками — фон
+        ST_PX   114, 194, 8, .ui_look_bad       ; квадрат флажка: вдавлен,
+        ST_PX   117, 200, 15, .ui_look_bad      ; внутри белый
+        ST_PX   150, 167, UI_FACE, .ui_look_bad ; надпись — на сером
+.ui_look_bad:
+        ST_CHECK "USER library: button (focused), label, checkbox drawn in the window"
+        ; Щелчок по флажку: галочка, фокус ему (пунктир вокруг текста)
+        ST_WMOUSE 120, 200, MP_LEFT, MP_LEFT
+        ST_WMOUSE 120, 200, 0, MP_LEFT
+        mov     eax, 200
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   117, 200, 0, .ui_click_bad      ; галочка
+        ST_PX   130, 194, 0, .ui_click_bad      ; пунктир вокруг текста
+        ST_PX   114, 132, 15, .ui_click_bad     ; OK — без фокуса
+        ; OK: нажали, увели, отпустили — ничего (фокус — OK)
+        ST_WMOUSE 150, 143, MP_LEFT, MP_LEFT
+        ST_WMOUSE 150, 250, MP_LEFT, 0
+        ST_WMOUSE 150, 250, 0, MP_LEFT
+        ; Tab — флажок, пробел; Tab — Cancel, Enter; Shift+Tab дважды — OK,
+        ; пробел; «z»
+        mov     eax, (KEY_TAB << 8) | 9
+        call    wm_key
+        mov     eax, (KEY_SPACE << 8) | ' '
+        call    wm_key
+        mov     eax, 200
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   117, 200, 15, .ui_click_bad     ; галочки нет
+.ui_click_bad:
+        ST_CHECK "USER library: checkbox toggled by mouse and Space, focus follows"
+        mov     eax, (KEY_ENTER << 8) | 13  ; флажку Enter — программе
+        call    wm_key
+        mov     eax, (KEY_TAB << 8) | 9
+        call    wm_key
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        mov     eax, (KEY_TAB << 8) | 9 | (KMOD_SHIFT << 16)
+        call    wm_key
+        mov     eax, (KEY_TAB << 8) | 9 | (KMOD_SHIFT << 16)
+        call    wm_key
+        mov     eax, (KEY_SPACE << 8) | ' '
+        call    wm_key
+        mov     eax, (KEY_Z << 8) | 'z'
+        call    wm_key
+        ; Щелчок по надписи — программе
+        ST_WMOUSE 150, 175, MP_LEFT, MP_LEFT
+        ST_WMOUSE 150, 175, 0, MP_LEFT
+        ; OK: нажали — вдавлена (в рамке фокуса), отпустили — WE_COMMAND
+        ST_WMOUSE 150, 143, MP_LEFT, MP_LEFT
+        mov     eax, 200
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   114, 132, 0, .ui_press_bad
+        ST_PX   115, 133, 0, .ui_press_bad      ; вдавлена: сверху-слева чёрная
+.ui_press_bad:
+        ST_CHECK "USER library: button pressed look while held"
+        ST_WMOUSE 150, 143, 0, MP_LEFT
+        ST_WMOUSE 314, 112, MP_LEFT, MP_LEFT    ; × окна
+        ST_WMOUSE 314, 112, 0, MP_LEFT
+        mov     eax, [st_pid1]
+        call    proc_wait
+        mov     [st_ui_code], eax
+        test    eax, eax
+        jnz     .ui_prog_bad
+        call    st_wm_count
+        test    eax, eax
+.ui_prog_bad:
+        ST_CHECK "uitest: header, errors, values, text cut, events in order, exit 0"
+        cmp     dword [st_ui_code], 0   ; код возврата — номер проверки
+        je      .ui_code_ok
+        KPRINTF `  uitest exit code %d\n`, dword [st_ui_code]
+.ui_code_ok:
+
         ; --- Рабочий стол (шаг 19): панель задач, развернуть/свернуть, меню ---
         call    wm_flush
         ST_PX   300, WM_DESK_H, WM_FRAME, .tb_bad    ; кромка панели: серая,
@@ -1003,6 +1118,7 @@ st_wm_title_b   db 'B', 0
 st_wm_keys      db 'exit', 13, 0
 st_wm_hello     db 'hello', 13, 0
 st_wm_prog      db '/BIN/WINTEST.EXE', 0
+st_ui_prog      db '/BIN/UITEST.EXE', 0
 st_wm_term      db 'term', 0
 ; Ожидаемые очереди (шаг 20): тип, маска data, значение
 st_ev_focus_a:  ST_EV WE_FOCUS, 0, 0
@@ -1086,6 +1202,7 @@ st_cv_src       db 0x00, 0x01, 0x02, 0x03
 
         section .bss
         alignb  4
+st_ui_code      resd 1
 st_cv           resb canvas_size
 st_cv_buf       resb ST_CV_W * ST_CV_H
 st_wm_ev        resb mouse_event_size

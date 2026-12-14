@@ -4,3 +4,4 @@ Clock=clock
 Paint=wpaint
 Hello=winhello
 Events=events
+Controls=controls

@@ -18,6 +18,25 @@
 ;      call    win_wait                ; событие — в wev
 ; ============================================================================
 
+; UI_NEW тип, x, y, ширина, высота, текст, значение — элемент интерфейса
+; в окне win_id (шаг 23): uidesc собирается в стеке, ui_create.
+; -> EAX = номер элемента (< 0 — ошибка). Регистры сохраняются
+%macro UI_NEW 7
+        push    esi
+        push    dword %7                ; .value
+        push    dword %6                ; .text
+        push    dword %5                ; .h
+        push    dword %4                ; .w
+        push    dword %3                ; .y
+        push    dword %2                ; .x
+        push    dword [win_id]          ; .win
+        push    dword %1                ; .type
+        mov     esi, esp
+        call    [ui_create]
+        lea     esp, [esp + uidesc_size]
+        pop     esi
+%endmacro
+
         section .text
 
 ; win_create: EAX = x, EDX = y, ECX = ширина, ESI = высота, EDI -> заголовок

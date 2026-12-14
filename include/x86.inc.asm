@@ -153,6 +153,8 @@ PG_USER         equ 1 << 2              ; U/S: доступна кольцу 3
 PG_ACCESSED     equ 1 << 5              ; A: было обращение (ставит процессор)
 PG_DIRTY        equ 1 << 6              ; D: была запись (только в PTE)
 PG_AVAIL_MASK   equ 7 << 9              ; биты 9..11 — свободны для ОС
+PG_SHARED       equ 1 << 9              ; (бит ОС) кадр общий, не свой: при
+                                        ; уничтожении процесса не освобождать
 PG_FLAGS_MASK   equ 0xFFF
 PG_ADDR_MASK    equ 0xFFFFF000
 

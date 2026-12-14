@@ -431,6 +431,9 @@ proc_spawn:
         call    pe_map                  ; EAX = точка входа
         jc      .free
         mov     esi, eax                ; ESI = точка входа
+..@proc_spawn.ulib:
+        call    ulib_map                ; библиотека USER (шаг 23)
+        jc      .free
         ; --- Стек программы: первая страница ---
 ..@proc_spawn.user_stack:
         mov     edi, USER_STACK_TOP - PAGE_SIZE
@@ -608,6 +611,9 @@ proc_free_user:
         mov     eax, [edi + edx * 4]
         test    eax, PG_PRESENT
         jz      .next_pte
+..@proc_free_user.shared:
+        test    eax, PG_SHARED          ; общий кадр (код библиотеки USER) —
+        jnz     .next_pte               ; не наш, не освобождать (шаг 23)
         and     eax, PG_ADDR_MASK
         call    pmm_free_page
 .next_pte:

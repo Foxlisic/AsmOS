@@ -661,6 +661,11 @@ wm_draw:
         call    .rect_args
         call    cv_bevel
         jmp     .dirty_rect
+..@wm_draw.focus:
+.focus:                                 ; рамка фокуса (шаг 23)
+        call    .rect_args
+        call    cv_dotframe
+        jmp     .dirty_rect
 .ptext_w:                               ; только ширина
         mov     esi, [edi + wdraw.ptr]
         call    pf_width
@@ -690,7 +695,7 @@ wm_draw:
         ret
         align   4
 .ops:   dd      .fill, .frame, .line, .pixel, .text, .blit, .ptext, .ptext_w
-        dd      .bevel
+        dd      .bevel, .focus
 %if ($ - .ops) / 4 != WD_COUNT
 %error "wm_draw: таблица .ops не совпадает с WD_COUNT"
 %endif

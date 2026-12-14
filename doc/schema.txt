@@ -1169,6 +1169,8 @@ loop  .slot      "Свободный слот в таблице procs (1..31)"
 step  .have_slot "proc — kzalloc"
 step  @page_dir  "Каталог: записи 0..255 (ядро) — копия каталога ядра, 256..1023 — пусто"
 call  pe_map     "Заголовки и секции — в кадры с USER_BASE; brk = конец образа"
+step  @ulib      "Библиотека USER (шаг 23): код — общие кадры по ULIB_BASE, данные — свои по ULIB_DATA"
+call  ulib_map   "Отобразить библиотеку"
 step  @user_stack "Страница стека под USER_STACK_TOP"
 step  @kstack    "Стек ядра: 2 страницы подряд (pmm_alloc_pages)"
 step  @iret_frame "На нём кадр прерывания: EIP = точка входа PE, CS = 1Bh, EFLAGS = IF, ESP = USER_STACK_TOP, SS = DS = 23h"
@@ -1178,11 +1180,27 @@ step  @release   "exec_close: буфер файла — в кучу"
 ret   "EAX = pid"
 end
 
+proc proc_free_user kernel/sched.inc.asm proc_free_user "proc_free_user — память программы в PMM"
+loop  .pde       "Записи каталога 256..1023 (пространство программы)"
+loop  .pte       "Каждая отображённая страница таблицы"
+check @shared    "Кадр свой (нет PG_SHARED)?" else=.next_pte "Общий кадр (код библиотеки USER) — не освобождать"
+step  .next_pte  "Кадр — pmm_free_page; затем таблица — тоже"
+ret   "свой каталог — CR3 перезагрузить (TLB)"
+end
+
+proc ulib_map kernel/ulib.inc.asm ulib_map "ulib_map — библиотека USER в процесс"
+| Шаг 23. Образ библиотеки — в ядре (секция .ulib, с границы и до границы страницы), из ulib/user.asm.
+loop  @code      "Код: каждая страница образа — по ULIB_BASE, кольцо 3, только чтение, PG_SHARED (тот же кадр у всех процессов)"
+loop  @data      "Данные: ulib_header.data_size байт — новые обнулённые кадры по ULIB_DATA (proc_map_zero)"
+ret   "CF = 0; нет памяти — CF = 1"
+end
+
 proc proc_exit kernel/sched.inc.asm proc_exit "proc_exit — завершить текущий процесс"
 step  proc_exit  "exit_code; STI"
 loop  .fd        "fs_lock: закрыть открытые файлы"
 step  @windows   "wm_proc_exit: убрать окна процесса"
-step  @free_user "proc_free_user: кадры и таблицы программы — в PMM"
+step  @free_user "Память программы — в PMM"
+call  proc_free_user "Кадры и таблицы программы"
 loop  .child     "Потомки — сироты: родитель 0, autoreap"
 step  @foreground "Был на переднем плане — клавиатура монитору"
 step  @autoreap  "Фоновый (autoreap) — сообщить код возврата"
@@ -1413,6 +1431,9 @@ call  user_wpaint "wpaint — рисовалка в окне"
 call  user_wintest "wintest — проверка оконных вызовов"
 call  user_term  "term — терминал (шаг 19)"
 call  user_events "events — просмотр событий окна (шаг 20)"
+call  ulib       "Библиотека USER: элементы интерфейса (шаг 23)"
+call  user_uitest "uitest — проверка библиотеки USER"
+call  user_controls "controls — пример: кнопки, надписи, флажки"
 end
 
 proc user_lib user/lib.inc.asm pe_mz "lib.inc.asm — начало каждой программы"
@@ -1866,6 +1887,7 @@ step  @ptext     "WD_PTEXT (шаг 21): ширина строки (pf_width) —
 call  cv_ptext   "Нарисовать пропорциональным шрифтом"
 step  @bevel     "WD_BEVEL (шаг 22): объёмная рамка, вид WB_* — в поле color"
 call  cv_bevel   "Края рамки"
+step  @focus     "WD_FOCUS (шаг 23): рамка фокуса — cv_dotframe, точки с чётной x + y"
 step  .dirty     "Прямоугольник рисунка — в экранные координаты, грязный"
 ret   "CF = 0; EAX = 0 или ширина строки (WD_PTEXT_W — только ширина, без рисования)"
 end
@@ -2111,4 +2133,96 @@ loop  .wait      "drain: SYS_READ канала (не ждёт) — на экра
 step  .key       "Ctrl+C — SYS_KILL потомка; WE_CLOSE — убить потомка и выйти"
 check .check     "SYS_WAIT(WAIT_NOHANG) = −E_AGAIN?" else=@finished "Завершился: дочитать канал, закрыть; код ≠ 0 — «[exit code N]»"
 ret   "возврат"
+end
+
+# ============================================================================
+#  Библиотека USER — ulib/user.asm (шаг 23)
+# ============================================================================
+proc ulib - - "Библиотека USER — элементы интерфейса"
+| Код кольца 3 в каждом процессе: ULIB_BASE — код (общий), ULIB_DATA — данные (свои). Вызовы — через таблицу в заголовке образа: call [ui_create] (include/ui.inc.asm).
+call  lib_create "ui_create — новый элемент"
+call  lib_event "ui_event — событие окна: сначала библиотеке"
+call  ulib_draw  "draw_elem — нарисовать элемент"
+call  copy_text "copy_text — текст элемента"
+end
+
+proc lib_create ulib/user.asm lib_create "ui_create — новый элемент"
+check @check     "Тип 1..3, ширина и высота > 0?" fail=.inval "−E_INVAL"
+loop  .slot      "Свободное место в ui_elems (32)" 
+step  .have_slot "Окно — в списке окон (win_find_or_add), иначе −E_NOMEM"
+step  @fill      "Записать поля; значение — 0 / 1; текст — copy_text"
+check @focus     "У окна ещё нет фокуса и элемент его принимает (кнопка, флажок)?" else=.draw "фокус не трогать"
+step  .draw      "Нарисовать (draw_elem); окна нет — место освободить, −E_BADWIN"
+ret   "EAX = номер элемента"
+end
+
+proc lib_event ulib/user.asm lib_event "ui_event — событие окна: сначала библиотеке"
+| Вход — событие в буфере программы. EAX = 1 — событие программе (может быть заменено на WE_COMMAND / WE_CHANGED), 0 — забрала библиотека.
+step  @dispatch  "По типу события; остальные — программе (ev_pass)"
+step  ev_active  "WE_FOCUS / WE_BLUR: окно активно — рамка фокуса видна; элемент в фокусе перерисовать; событие — программе"
+check @ev_down.capture "WE_MOUSE_DOWN левой, захвата нет, под указателем кнопка или флажок?" else=ev_pass "событие — программе"
+step  ev_down    "Захват, элемент вдавлен (UIE_PRESSED | UIE_HOT), фокус ему; событие забрано"
+step  ev_move    "WE_MOUSE_MOVE при захвате: UIE_HOT — указатель над элементом; изменилось — перерисовать"
+check @ev_up.over "WE_MOUSE_UP левой при захвате: отпустили над элементом?" else=ev_take "ничего; элемент снова выпуклый"
+call  ulib_activate "Нажать элемент (UI_BY_MOUSE)"
+check ev_key     "WE_KEY: Tab?" else=@ev_key.press "Пробел — элементу в фокусе, Enter — кнопке в фокусе: нажать (UI_BY_KEY)"
+step  @ev_key.tab "Tab — следующий, Shift+Tab — предыдущий (next_focus, по кругу); событие забрано"
+ret   "EAX = 1 / 0"
+end
+
+proc ulib_activate ulib/user.asm activate "activate — нажать элемент"
+step  activate   "Кнопка: событие → WE_COMMAND, data = 0"
+step  .fill      "Флажок: значение ^= 1, событие → WE_CHANGED, data = значение; .x — номер, .y — чем (UI_BY_*); перерисовать"
+ret   "возврат"
+end
+
+proc ulib_draw ulib/user.asm draw_elem "draw_elem — нарисовать элемент"
+step  draw_elem  "В фокусе ли: окно активно и uiw.focus = этот элемент"
+step  .no_focus  "Фон UI_FACE на весь прямоугольник (результат — ошибка окна)"
+call  draw_button "Кнопка"
+call  draw_checkbox "Флажок"
+step  draw_label "Надпись: текст слева, посередине по высоте"
+ret   "EAX = результат первой команды"
+end
+
+proc draw_button ulib/user.asm draw_button "draw_button — кнопка"
+step  @edge      "В фокусе — чёрная рамка, объём внутри неё"
+step  .bevel     "WB_RAISED; держат и указатель над ней — WB_PRESSED"
+step  .text      "Текст посередине (вдавлена — на точку правее и ниже)"
+step  @focus     "В фокусе — пунктир WD_FOCUS на 4 точки внутри"
+ret   "возврат"
+end
+
+proc draw_checkbox ulib/user.asm draw_checkbox "draw_checkbox — флажок"
+step  draw_checkbox "Квадрат 13 × 13: WB_SUNKEN, внутри белый (держат — серый)"
+loop  @mark      "Значение 1 — галочка: 7 столбцов по 3 точки (check_top)"
+step  .text      "Текст справа от квадрата"
+step  @focus     "В фокусе — пунктир вокруг текста"
+ret   "возврат"
+end
+
+proc copy_text ulib/user.asm copy_text "copy_text — текст элемента"
+loop  .copy      "До UI_TEXT_MAX − 1 = 47 байт"
+check @utf8      "Обрезано?" else=.end "как есть"
+step  .back      "Назад по байтам продолжения (10xxxxxx) до начального байта"
+step  .need      "Символ влез целиком (по начальному байту: 2, 3, 4 байта)? Нет — убрать его"
+ret   "нуль в конце"
+end
+
+proc user_uitest user/uitest.asm start "uitest — проверка библиотеки USER"
+| Запускает самопроверка ядра: щелчки и клавиши — она же (wm_mouse, wm_key).
+step  start      "Заголовок библиотеки; неверные описания — −E_INVAL, чужое окно — −E_BADWIN"
+step  .win_ok    "Окно 220 × 120: OK, надпись, флажок, Cancel — номера 1..4; ui_get / ui_set; обрезка текста"
+loop  .next      "События по таблице expect: WE_CHANGED, WE_COMMAND (мышь и клавиши), WE_KEY, щелчок по надписи, WE_CLOSE"
+halt  .all       "ui_destroy_win, win_destroy, SYS_EXIT(0)"
+end
+
+proc user_controls user/controls.asm start "controls — пример библиотеки USER"
+step  start      "Окно 280 × 150, серый фон; надпись, «Ещё», «Сброс», два флажка, «Закрыть» (UI_NEW)"
+loop  .loop      "win_wait"
+step  @dispatch  "ui_event — сначала библиотеке; 0 — дальше ждать"
+step  .command   "WE_COMMAND: «Ещё» — счётчик + 1, «Сброс» — 0 (ui_set_text надписи); «Закрыть» — выход"
+step  .changed   "WE_CHANGED: квадрат заново (ui_get флажков)"
+step  .resize    "WE_RESIZE: фон, квадрат, ui_paint"
+halt  .close     "WE_CLOSE: ui_destroy_win, win_destroy, SYS_EXIT(0)"
 end

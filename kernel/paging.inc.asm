@@ -22,7 +22,9 @@
 ;     0x2FFFFFFF  ┘ код и константы ядра — только чтение (на 486+)
 ;     0x30000000  ┐ куча ядра: страницы отображаются по мере роста
 ;     0x3FFFFFFF  ┘ (kernel/heap.inc.asm)
-;     0x40000000  ┐ пространство программ (кольцо 3) — с шага 14
+;     0x40000000  ┐ пространство программ (кольцо 3) — с шага 14;
+;                 │ в нём с шага 23 — библиотека USER по 0xA0000000
+;                 │ (kernel/ulib.inc.asm)
 ;     0xFFFFFFFF  ┘
 ;
 ;  Почему «один в один». Ядро собрано для адреса 1 МиБ и продолжает
@@ -174,7 +176,7 @@ vmm_map_page:
         jc      .fail
 ..@vmm_map_page.pte:
         push    ecx
-        and     ecx, PG_WRITE | PG_USER
+        and     ecx, PG_WRITE | PG_USER | PG_SHARED
         or      edx, ecx
         or      edx, PG_PRESENT
         pop     ecx

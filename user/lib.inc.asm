@@ -35,6 +35,7 @@
 
 %include "syscall.inc.asm"
 %include "pe.inc.asm"
+%include "ui.inc.asm"                   ; библиотека USER (шаг 23)
 
 ; --- Секции и их размещение ---------------------------------------------------
 ; start= / follows= — смещение в файле, align= — его выравнивание;

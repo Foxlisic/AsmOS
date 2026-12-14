@@ -13,6 +13,8 @@ Everything needed is here; source files are the final authority
   Use integer math (fixed point, lookup tables — see `user/clock.asm`).
 - Programs run in ring 3, one process per program, preemptive scheduler (50 ms quantum).
 - Executable format: PE32, image base `0x40000000`, no relocations, no imports, no DLLs.
+  One built-in shared library: **USER** (GUI controls), mapped into every process at
+  `0xA0000000`, called through its function table: `call [ui_create]` (section 5.2).
   `user/lib.inc.asm` generates the headers — you never write them by hand.
 - Display: VGA 640×480, 16 colours. Text console 80×25 in the kernel monitor.
 - Disk: FAT16, long names supported, case-insensitive. Programs live in `/BIN`.
@@ -26,6 +28,8 @@ user/win.inc.asm      window wrappers (win_create, wd_*, win_wait) + string buil
 user/<name>.asm       one program each; built to build/user/<name>.exe, copied to /BIN/<NAME>.EXE
 include/syscall.inc.asm   syscall numbers, error codes, structs (dirent, datetime, wdraw, wevent)
 include/keys.inc.asm      key codes KEY_*, modifier bits KMOD_* (%include it if you need keys)
+include/ui.inc.asm        USER library: ui_* call slots, uidesc, UI_*, WE_COMMAND/WE_CHANGED (included by lib.inc.asm)
+ulib/user.asm             USER library source (ring 3, built into the kernel, mapped into every process)
 files/MENU.TXT        desktop Start menu: "Label=program" lines
 files/*               copied to the disk root as is
 tools/qrun.sh         headless QEMU runner (keys, mouse, screenshots, console log)
@@ -225,6 +229,7 @@ Colours: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 light gr
 | `WD_PTEXT` 6 | UTF-8 string at .ptr in the **proportional font** (11 px high, `WD_PTEXT_H`; ASCII + Russian А–я, Ё, ё; other chars → `?`), fg .color, bg .color2. **Returns the text width in pixels** in EAX |
 | `WD_PTEXT_W` 7 | only measure: EAX = width of the UTF-8 string at .ptr, nothing drawn |
 | `WD_BEVEL` 8 | Win98-style 3D border x,y,w,h; .color = kind: `WB_RAISED` 0 (button), `WB_PRESSED` 1, `WB_SUNKEN` 2 (input field), `WB_WINDOW` 3, `WB_THIN` 4 (1-px sunken). Draws the 2-px EDGES ONLY — fill the inside yourself first (light grey 7 for buttons, as the kernel does). Unknown kind: nothing drawn |
+| `WD_FOCUS` 9 | dotted focus rectangle x,y,w,h (pixels with even x+y), colour .color |
 
 Clipped to the client area. Text: 8 px per char, 16 px per line.
 
@@ -389,7 +394,45 @@ Event-loop rules:
 - The event queue holds 32 events per window; consecutive mouse moves are merged.
 - A new window takes keyboard focus.
 
-### 5.2. Running other programs from a program
+### 5.2. GUI controls: the USER library
+
+Button, label, checkbox and keyboard focus (Tab / Shift+Tab, Space, Enter) — Win98 look.
+The library is already in every process; nothing to include beyond `lib.inc.asm` +
+`win.inc.asm`. Fill the client with `UI_FACE` (grey 7) first.
+
+```nasm
+        UI_NEW  UI_BUTTON, 10, 10, 75, 23, s_ok, 0      ; type, x, y, w, h, text, value
+        mov     [b_ok], eax                              ; element id 1..32 (< 0 = error)
+        UI_NEW  UI_LABEL, 10, 40, 150, 16, s_text, 0
+        UI_NEW  UI_CHECKBOX, 10, 60, 150, 17, s_opt, 1   ; initially checked
+.loop:
+        mov     edx, -1
+        call    win_wait
+        mov     esi, wev
+        call    [ui_event]              ; ALWAYS first: EAX = 0 -> consumed by the library
+        test    eax, eax
+        jz      .loop
+        cmp     dword [wev + wevent.type], WE_COMMAND   ; button: [wev + wevent.elem] = id
+        cmp     dword [wev + wevent.type], WE_CHANGED   ; checkbox: id, data = new value 0/1
+```
+
+| Call | In | Out (EAX) |
+|---|---|---|
+| `call [ui_create]` | ESI → `uidesc` (.type .win .x .y .w .h .text .value, dwords) | id / `-E_INVAL` / `-E_NOMEM` / `-E_BADWIN` |
+| `call [ui_destroy]` | EAX = id | 0 |
+| `call [ui_event]` | ESI → wevent | 1 = for you (maybe rewritten), 0 = consumed |
+| `call [ui_paint]` | EBX = window id | redraw its elements — after `WE_RESIZE`, after your own background |
+| `call [ui_get]` / `[ui_set]` | EAX = id (/ EDX = value) | value / 0; `ui_set` sends no event |
+| `call [ui_set_text]` | EAX = id, ESI → UTF-8 (≤ 47 bytes, cut at a char boundary) | 0 |
+| `call [ui_focus]` | EAX = id (button/checkbox) | 0 / `-E_INVAL` |
+| `call [ui_destroy_win]` | EBX = window id | call BEFORE `win_destroy` |
+
+All preserve registers except EAX. `WE_COMMAND` 32 / `WE_CHANGED` 33: `.x` (`wevent.elem`)
+= element id, `.y` (`wevent.how`) = `UI_BY_MOUSE` 0 / `UI_BY_KEY` 1. The library consumes
+left-button presses on buttons/checkboxes (and the moves/release that follow), Tab,
+Space, Enter-on-button. Labels never take events. Full example: `user/controls.asm`.
+
+### 5.3. Running other programs from a program
 
 ```nasm
         SYSCALL SYS_PIPE                ; EAX = read fd
@@ -421,7 +464,7 @@ Event-loop rules:
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 408 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 413 tests,
    must print `SELFTEST PASSED`).
 
 ## 7. Autonomous testing (QEMU, no display)
@@ -531,6 +574,9 @@ Other useful checks:
 - `PRINT` takes a **backquoted** string to allow `\n`: ``PRINT `text\n` ``.
 - `win.inc.asm` wrappers clobber **EAX** (result). `print*` preserve everything.
 - `SYS_WIN_EVENT` returns 0 on timeout — not an error. Negative = error.
+- With USER controls: pass EVERY event to `call [ui_event]` (focus ring needs
+  `WE_FOCUS`/`WE_BLUR`); `call [ui_paint]` after redrawing on `WE_RESIZE`;
+  `call [ui_destroy_win]` before `win_destroy`. `ULIB_BASE` pages are read-only.
 - Coordinates in events are `word`s: load with `movzx` (or `movsx` for captured moves).
 - `WD_LINE`'s `w,h` are the end point, not a size.
 - No FPU, no 486 instructions, no SSE.
