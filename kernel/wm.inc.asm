@@ -39,7 +39,8 @@
 WM_MAX_WINDOWS  equ 16
 WM_BORDER       equ 4
 WM_TITLE        equ 18
-WM_BUTTON       equ 16                  ; кнопка × — квадрат
+WM_BUTTON       equ 16                  ; кнопки заголовка: 16 × 14 на вид
+WM_BUTTON_H     equ 14                  ; (нажимаются — 16 × 16)
 WM_GRIP         equ 14                  ; уголок изменения размера
 WM_MIN_W        equ 64                  ; рабочая область: от 64 × 16
 WM_MIN_H        equ 16
@@ -59,6 +60,7 @@ WM_DESKTOP      equ 3                   ; цвета
 WM_FRAME        equ 7
 WM_ACTIVE       equ 1
 WM_INACTIVE     equ 8
+WM_INACTIVE_TEXT equ 7                  ; текст неактивного заголовка
 WM_CLIENT_BG    equ 15
 
 ; Части окна (wm_hit)
@@ -84,7 +86,8 @@ TB_CLOCK_W      equ 52
 TB_BTN_END      equ GFX_WIDTH - TB_CLOCK_W - 4
 WM_MENU_MAX     equ 12
 WM_MENU_ITEM    equ 18                  ; высота пункта
-WM_MENU_W       equ 176
+WM_MENU_W       equ 196
+WM_MENU_BAN     equ 21                  ; синяя полоса слева в меню (шаг 22)
 WM_MENU_LABEL   equ 48                  ; байт на подпись (UTF-8)
 WM_MENU_PROG    equ 40                  ; байт на программу
 WM_MENU_ENTRY   equ WM_MENU_LABEL + WM_MENU_PROG
@@ -653,6 +656,11 @@ wm_draw:
         pop     eax
         mov     esi, PF_HEIGHT
         jmp     .dirty
+..@wm_draw.bevel:
+.bevel:                                 ; объёмная рамка (шаг 22): вид — цвет
+        call    .rect_args
+        call    cv_bevel
+        jmp     .dirty_rect
 .ptext_w:                               ; только ширина
         mov     esi, [edi + wdraw.ptr]
         call    pf_width
@@ -682,6 +690,13 @@ wm_draw:
         ret
         align   4
 .ops:   dd      .fill, .frame, .line, .pixel, .text, .blit, .ptext, .ptext_w
+        dd      .bevel
+%if ($ - .ops) / 4 != WD_COUNT
+%error "wm_draw: таблица .ops не совпадает с WD_COUNT"
+%endif
+%if CV_BEVEL_COUNT != WB_COUNT || CV_BEVEL_WINDOW != WB_WINDOW || CV_BEVEL_THIN != WB_THIN
+%error "WB_* (include/syscall.inc.asm) и CV_BEVEL_* (canvas) разошлись"
+%endif
 
 ; ----------------------------------------------------------------------------
 ;  wm_post — событие в очередь окна, разбудить владельца
@@ -1235,30 +1250,16 @@ wm_compose:
         ret
 
 ; wm_draw_window: ESI -> win — рамка, заголовок, рабочая область (в холст
-; экрана, EBP = wm_screen)
+; экрана, EBP = wm_screen). Вид — как у Windows 98 (шаг 22)
 wm_draw_window:
         pushad
         call    wm_outer                ; EAX, EDX, ECX, EBX
-        push    ebx
         mov     esi, ebx
         mov     bl, WM_FRAME
         call    cv_fill                 ; всё окно — серое
-        mov     bl, 0
-        call    cv_frame                ; чёрный контур
-        inc     eax
-        inc     edx
-        sub     ecx, 2
-        sub     esi, 2
-        mov     bl, 15                  ; светлая кромка сверху и слева —
-        push    esi                     ; объём, как у кнопки
-        mov     esi, 1
-        call    cv_fill
-        pop     esi
-        push    ecx
-        mov     ecx, 1
-        call    cv_fill
-        pop     ecx
-        pop     ebx
+..@wm_draw_window.frame:
+        mov     bl, CV_BEVEL_WINDOW     ; рамка: светлая и белая сверху-слева,
+        call    cv_bevel                ; чёрная и тёмно-серая снизу-справа
         mov     esi, [esp + 4]          ; ESI -> win (из кадра PUSHAD)
         ; Заголовок
         mov     eax, [esi + win.x]
@@ -1267,10 +1268,12 @@ wm_draw_window:
         add     edx, WM_BORDER
         mov     ecx, [esi + win.cw]
         mov     bl, WM_INACTIVE
+        mov     bh, WM_INACTIVE_TEXT
         mov     edi, [esi + win.slot]
         cmp     edi, [wm_focus]
         jne     .title_color
         mov     bl, WM_ACTIVE
+        mov     bh, 15
 .title_color:
         push    esi
         mov     esi, WM_TITLE
@@ -1278,54 +1281,26 @@ wm_draw_window:
         pop     esi
         push    esi
         add     eax, 5                  ; заголовок — пропорциональным
-        add     edx, WM_TEXT_Y          ; шрифтом (шаг 21)
+        add     edx, WM_TEXT_Y          ; шрифтом (шаг 21), полужирным
         lea     esi, [esi + win.title]
-        mov     bh, 15
         mov     cl, CV_TRANSPARENT
-        call    cv_ptext
+        call    wm_bold_text
         pop     esi
         ; Кнопки: ×, развернуть, свернуть (справа налево)
+..@wm_draw_window.buttons:
         mov     eax, [esi + win.x]
         add     eax, [esi + win.cw]
         add     eax, WM_BORDER - WM_BUTTON - 1
         mov     edx, [esi + win.y]
-        add     edx, WM_BORDER + 1
-        push    esi
-        call    .button_box
-        push    eax
-        add     eax, 4
-        mov     bl, 'x'
-        mov     bh, 0
-        mov     cl, CV_TRANSPARENT
-        call    cv_char
-        pop     eax
-        sub     eax, WM_BUTTON + 2      ; развернуть: окошко
-        call    .button_box
-        push    eax
-        push    edx
-        add     eax, 4
-        add     edx, 4
-        mov     ecx, 8
-        mov     esi, 8
-        mov     bl, 0
-        call    cv_frame
-        mov     esi, 2                  ; толстый верх — «заголовок»
-        call    cv_fill
-        pop     edx
-        pop     eax
-        sub     eax, WM_BUTTON + 2      ; свернуть: черта внизу
-        call    .button_box
-        push    eax
-        push    edx
-        add     eax, 4
-        add     edx, 10
-        mov     ecx, 8
-        mov     esi, 2
-        mov     bl, 0
-        call    cv_fill
-        pop     edx
-        pop     eax
-        pop     esi
+        add     edx, WM_BORDER + 2
+        mov     ebx, HT_CLOSE
+        call    wm_draw_button
+        sub     eax, WM_BUTTON + 2
+        mov     ebx, HT_MAX
+        call    wm_draw_button
+        sub     eax, WM_BUTTON + 2
+        mov     ebx, HT_MIN
+        call    wm_draw_button
         ; Рабочая область — буфер окна
         mov     eax, [esi + win.x]
         add     eax, WM_BORDER
@@ -1338,7 +1313,8 @@ wm_draw_window:
         mov     esi, [esi + win.ch]
         call    cv_blit
         pop     esi
-        ; Уголок: три диагонали у правого нижнего угла
+        ; Уголок: три пары диагоналей у правого нижнего угла — белая и
+        ; тёмно-серая рядом, «рёбра» (как у Windows 98)
         call    wm_outer
         add     eax, ecx
         add     edx, ebx
@@ -1347,14 +1323,18 @@ wm_draw_window:
         mov     edi, 4
 .grip:
         mov     eax, [esp + 4]
-        sub     eax, 2
+        sub     eax, 3
         mov     ecx, eax
-        sub     eax, edi                ; (x1 − 2 − k, y1 − 2) —
-        mov     edx, [esp]              ; (x1 − 2, y1 − 2 − k)
-        sub     edx, 2
+        sub     eax, edi                ; (x1 − 3 − k, y1 − 3) —
+        mov     edx, [esp]              ; (x1 − 3, y1 − 3 − k)
+        sub     edx, 3
         mov     esi, edx
         sub     esi, edi
         mov     bl, 8
+        call    cv_line
+        dec     eax                     ; рядом, на точку выше-левее — белая
+        dec     esi
+        mov     bl, 15
         call    cv_line
         add     edi, 4
         cmp     edi, 12
@@ -1362,20 +1342,149 @@ wm_draw_window:
         add     esp, 8
         popad
         ret
-; .button_box: EAX, EDX — угол кнопки: серый квадрат с рамкой
-.button_box:
-        push    ecx
+
+; ----------------------------------------------------------------------------
+;  wm_draw_button — кнопка заголовка (шаг 22)
+;  Вход: ESI -> win, EAX, EDX — левый верхний угол, EBX = HT_CLOSE, HT_MAX
+;        или HT_MIN. Кнопка WM_BUTTON × WM_BUTTON_H: серая, выпуклая; пока
+;  её держат нажатой и указатель над ней — вдавленная, значок на точку
+;  правее и ниже.
+; ----------------------------------------------------------------------------
+wm_draw_button:
+        pushad
+        mov     ebp, wm_screen
+        mov     edi, ebx                ; EDI = какая кнопка
         push    esi
-        push    ebx
         mov     ecx, WM_BUTTON
-        mov     esi, WM_BUTTON
+        mov     esi, WM_BUTTON_H
+        mov     bl, WM_FRAME
+        call    cv_fill
+        pop     esi
+        push    esi
+        mov     ebx, edi
+        call    wm_btn_pressed          ; ZF = 1 — нажата
+        mov     bl, CV_BEVEL_RAISED
+        jne     .bevel
+..@wm_draw_button.pressed:
+        mov     bl, CV_BEVEL_PRESSED
+.bevel:
+        mov     esi, WM_BUTTON_H
+        call    cv_bevel
+        pop     esi
+        cmp     bl, CV_BEVEL_PRESSED    ; нажата — значок на точку правее
+        jne     .glyph                  ; и ниже
+        inc     eax
+        inc     edx
+.glyph:
+        mov     bl, 0                   ; значки — чёрные
+        cmp     edi, HT_CLOSE
+        je      .close
+        cmp     edi, HT_MIN
+        je      .min
+        test    dword [esi + win.flags], WF_MAX
+        jnz     .restore
+..@wm_draw_button.glyphs:
+        ; □ развернуть: рамка 9 × 9, верх толщиной 2
+        add     eax, 3
+        add     edx, 2
+        mov     ecx, 9
+        mov     esi, 9
+        call    cv_frame
+        mov     esi, 2
+        call    cv_fill
+        jmp     .done
+.restore:
+        ; ❐ вернуть: две рамки 6 × 6 — задняя правее-выше, передняя поверх
+        add     eax, 5
+        add     edx, 1
+        mov     ecx, 6
+        mov     esi, 6
+        call    cv_frame
+        mov     esi, 2
+        call    cv_fill
+        sub     eax, 3
+        add     edx, 3
+        mov     esi, 6
         mov     bl, WM_FRAME
         call    cv_fill
         mov     bl, 0
         call    cv_frame
-        pop     ebx
+        mov     esi, 2
+        call    cv_fill
+        jmp     .done
+.min:
+        ; _ свернуть: черта 6 × 2 внизу
+        add     eax, 4
+        add     edx, 9
+        mov     ecx, 6
+        mov     esi, 2
+        call    cv_fill
+        jmp     .done
+.close:
+        ; × закрыть: две диагонали 7 × 7, каждая толщиной 2
+        add     eax, 4
+        add     edx, 3
+        lea     ecx, [eax + 6]
+        lea     esi, [edx + 6]
+        call    cv_line                 ; \
+        inc     eax
+        inc     ecx
+        call    cv_line
+        dec     eax
+        dec     ecx
+        xchg    edx, esi
+        call    cv_line                 ; /
+        inc     eax
+        inc     ecx
+        call    cv_line
+.done:
+        popad
+        ret
+
+; wm_btn_pressed: ESI -> win, EBX = HT_CLOSE/HT_MAX/HT_MIN -> ZF = 1, если
+; эту кнопку держат нажатой и указатель над ней (вид «вдавлена»)
+wm_btn_pressed:
+        push    eax
+        push    ecx
+        push    edx
+        push    esi
+        cmp     dword [wm_drag], DRAG_BUTTON
+        jne     .no
+        mov     eax, [esi + win.slot]
+        cmp     eax, [wm_drag_slot]
+        jne     .no
+        cmp     ebx, [wm_drag_part]
+        jne     .no
+        mov     eax, [wm_cur_x]
+        mov     edx, [wm_cur_y]
+        push    esi
+        call    wm_hit
+        mov     eax, esi
         pop     esi
+        cmp     eax, esi
+        jne     .no
+        cmp     ecx, ebx                ; ZF
+        jmp     .ret
+.no:
+        or      esp, esp                ; ZF = 0
+.ret:
+        pop     esi
+        pop     edx
         pop     ecx
+        pop     eax
+        ret
+
+; wm_bold_text: «полужирная» строка — пропорциональный шрифт дважды, со
+; сдвигом на точку вправо. Вход — как у cv_ptext (EBP, EAX, EDX, ESI, BH, CL)
+wm_bold_text:
+        call    cv_ptext
+        push    eax
+        push    ecx
+        inc     eax
+        mov     cl, CV_TRANSPARENT
+        call    cv_ptext
+        pop     ecx
+        pop     eax
         ret
 
 ; ----------------------------------------------------------------------------
@@ -1561,6 +1670,7 @@ wm_mouse:
 .start_button:
         mov     [wm_drag_part], ecx
         mov     dword [wm_drag], DRAG_BUTTON
+        call    wm_dirty_window         ; кнопка — вдавленной
         jmp     .done
 .start_resize:
         call    wm_outer
@@ -1626,6 +1736,8 @@ wm_mouse:
 
 ; --- Нажали кнопку заголовка: действие, если отпустили над ней же ---
 .close:
+        call    .drag_win               ; кнопка вдавлена, пока указатель над
+        call    wm_dirty_window         ; ней: перерисовать (шаг 22)
         test    dword [wm_buttons], MP_LEFT | MP_RIGHT | MP_MIDDLE
         jnz     .done
         mov     dword [wm_drag], DRAG_NONE
@@ -1858,25 +1970,30 @@ wm_draw_taskbar:
         mov     esi, WM_TASKBAR
         mov     bl, WM_FRAME
         call    cv_fill
+..@wm_draw_taskbar.edge:
+        inc     edx                     ; кромка: серая, под ней белая
         mov     esi, 1
-        mov     bl, 15                  ; светлая кромка сверху
+        mov     bl, 15
         call    cv_fill
-        ; Пуск
+        ; Пуск — выпуклая; меню открыто — вдавленная
         mov     eax, 2
         mov     edx, TB_Y + 3
         mov     ecx, TB_START_W
-        mov     bl, [wm_menu_open]      ; меню открыто — кнопка «нажата»
+        mov     bl, [wm_menu_open]
         call    wm_tb_button
-        mov     esi, str_wm_start       ; «Start» — посередине кнопки
+        movzx   edi, bl                 ; нажата — надпись на точку ниже
+        mov     esi, str_wm_start       ; «Start» — посередине, полужирным
         call    pf_width
         neg     eax
-        add     eax, TB_START_W
+        add     eax, TB_START_W - 1
         shr     eax, 1
         add     eax, 2
+        add     eax, edi
         mov     edx, TB_Y + 3 + WM_TEXT_Y
+        add     edx, edi
         mov     bh, 0
         mov     cl, CV_TRANSPARENT
-        call    cv_ptext
+        call    wm_bold_text
         ; Кнопки окон — по порядку слотов
         call    wm_tb_layout            ; ECX = окон, EBX = ширина
         mov     [wm_tb_w], ebx
@@ -1887,16 +2004,19 @@ wm_draw_taskbar:
         test    esi, esi
         jz      .next
         push    eax
+        push    edi
         mov     edx, TB_Y + 3
         mov     ecx, [wm_tb_w]
         sub     ecx, 2
-        mov     bl, 0
+        xor     edi, edi                ; EDI = 1 — окно в фокусе
         mov     ebp, [esi + win.slot]
         cmp     ebp, [wm_focus]
         jne     .btn
-        mov     bl, 1                   ; окно в фокусе — «нажата»
+        inc     edi
+..@wm_draw_taskbar.focused:
 .btn:
         mov     ebp, wm_screen
+        lea     ebx, [edi + edi]        ; в фокусе — вдавленная, «в клетку»
         call    wm_tb_button
         ; Заголовок, сколько влезет по ширине (иначе — с «..» в конце)
         push    esi
@@ -1904,34 +2024,52 @@ wm_draw_taskbar:
         lea     esi, [esi + win.title]
         mov     edi, wm_tb_text
         mov     ecx, [wm_tb_w]
-        sub     ecx, 12
+        sub     ecx, 13
         call    pf_fit
         pop     edi
         pop     esi
         add     eax, 5
+        add     eax, edi                ; вдавленная — надпись правее и ниже
         mov     edx, TB_Y + 3 + WM_TEXT_Y
+        add     edx, edi
         mov     bh, 0
         test    dword [esi + win.flags], WF_MIN
         jz      .label
-        mov     bh, 8                   ; свёрнутое — серым
+        mov     bh, 8                   ; свёрнутое — тёмно-серым
 .label:
         mov     cl, CV_TRANSPARENT
         mov     esi, wm_tb_text
+        test    edi, edi
+        jz      .plain
+        call    wm_bold_text            ; в фокусе — полужирным
+        jmp     .labeled
+.plain:
         call    cv_ptext
+.labeled:
+        pop     edi
         pop     eax
         add     eax, [wm_tb_w]
 .next:
         inc     edi
         cmp     edi, WM_MAX_WINDOWS
         jb      .window
-        ; Часы
+        ; Часы — во вдавленной рамке у правого края
+..@wm_draw_taskbar.clock:
+        mov     eax, GFX_WIDTH - 2 - TB_CLOCK_W
+        mov     edx, TB_Y + 3
+        mov     ecx, TB_CLOCK_W
+        mov     esi, 18
+        mov     bl, CV_BEVEL_THIN
+        call    cv_bevel
         movzx   eax, byte [wm_clock_hour]
         movzx   ecx, byte [wm_clock_minute]
         KSPRINTF wm_tb_text, `%02u:%02u`, eax, ecx
-        mov     esi, wm_tb_text         ; по правому краю
+        mov     esi, wm_tb_text         ; посередине рамки
         call    pf_width
         neg     eax
-        add     eax, GFX_WIDTH - 10
+        add     eax, TB_CLOCK_W
+        shr     eax, 1
+        add     eax, GFX_WIDTH - 2 - TB_CLOCK_W
         mov     edx, TB_Y + 3 + WM_TEXT_Y
         mov     bh, 0
         mov     cl, CV_TRANSPARENT
@@ -1939,20 +2077,30 @@ wm_draw_taskbar:
         popad
         ret
 
-; wm_tb_button: EAX = x, EDX = y, ECX = ширина (высота — 18), BL = 1 —
-; нажата (светлее, тень наоборот)
+; wm_tb_button: кнопка панели задач. EAX = x, EDX = y, ECX = ширина
+; (высота — 18), BL = 0 — выпуклая, 1 — вдавленная, 2 — вдавленная, поле
+; «в клетку» из белого и серого (так Windows 98 рисует окно в фокусе)
 wm_tb_button:
         pushad
         mov     esi, 18
         mov     bh, bl
-        mov     bl, WM_FRAME
-        test    bh, bh
-        jz      .fill
+        cmp     bh, 2
+        jne     .face
         mov     bl, 15
-.fill:
+        mov     bh, WM_FRAME
+        call    cv_dither
+        mov     bh, 2
+        jmp     .edge
+.face:
+        mov     bl, WM_FRAME
         call    cv_fill
-        mov     bl, 0
-        call    cv_frame
+.edge:
+        mov     bl, CV_BEVEL_RAISED
+        test    bh, bh
+        jz      .bevel
+        mov     bl, CV_BEVEL_PRESSED
+.bevel:
+        call    cv_bevel
         popad
         ret
 
@@ -2169,16 +2317,34 @@ wm_dirty_menu:
         popad
         ret
 
-; wm_draw_menu: меню над кнопкой «Пуск»
+; wm_draw_menu: меню над кнопкой «Пуск». Рамка — как у окна; слева —
+; синяя полоса с надписью «AsmOS» снизу вверх (шаг 22)
 wm_draw_menu:
         pushad
         call    wm_menu_rect
         mov     bl, WM_FRAME
         call    cv_fill
-        mov     bl, 0
-        call    cv_frame
+        mov     bl, CV_BEVEL_WINDOW
+        call    cv_bevel
         add     eax, 2
         add     edx, 2
+..@wm_draw_menu.banner:
+        push    eax
+        push    edx
+        sub     esi, 4
+        mov     ecx, WM_MENU_BAN
+        mov     bl, WM_ACTIVE
+        call    cv_fill
+        add     eax, (WM_MENU_BAN - PF_HEIGHT) / 2
+        lea     edx, [edx + esi - 5]
+        mov     esi, str_wm_banner
+        mov     bh, 15
+        call    cv_ptext_up
+        inc     eax                     ; полужирная: ещё раз, на точку правее
+        call    cv_ptext_up
+        pop     edx
+        pop     eax
+        add     eax, WM_MENU_BAN
         xor     edi, edi
 .item:
         cmp     edi, [wm_menu_count]
@@ -2188,7 +2354,7 @@ wm_draw_menu:
         cmp     edi, [wm_menu_hot]      ; под указателем — синим
         jne     .text
         push    esi
-        mov     ecx, WM_MENU_W - 4
+        mov     ecx, WM_MENU_W - 4 - WM_MENU_BAN
         mov     esi, WM_MENU_ITEM
         mov     bl, WM_ACTIVE
         call    cv_fill
@@ -2561,6 +2727,7 @@ wm_run:
 
         section .rodata
 str_wm_start    db 'Start', 0
+str_wm_banner   db 'AsmOS', 0
 str_wm_menu_exit db 'Exit to monitor', 0
 str_wm_menu_file db '/MENU.TXT', 0
 str_wm_menu_default:

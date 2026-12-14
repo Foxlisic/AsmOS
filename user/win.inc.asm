@@ -59,6 +59,11 @@ wd_fill:
 wd_frame:
         mov     dword [wd + wdraw.op], WD_FRAME
         jmp     wd_rect
+; wd_bevel: EAX = x, EDX = y, ECX = ширина, ESI = высота, BL = вид WB_*
+; (шаг 22) — объёмная рамка, середина не закрашивается
+wd_bevel:
+        mov     dword [wd + wdraw.op], WD_BEVEL
+        jmp     wd_rect
 ; wd_line: EAX = x0, EDX = y0, ECX = x1, ESI = y1, BL = цвет
 wd_line:
         mov     dword [wd + wdraw.op], WD_LINE

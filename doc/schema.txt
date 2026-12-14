@@ -1771,10 +1771,73 @@ end
 proc wm_compose kernel/wm.inc.asm wm_compose "wm_compose — сборка прямоугольника"
 | Отсечение холста экрана — грязный прямоугольник: рисуется только он.
 step  wm_compose "Рабочий стол: заливка и надпись"
-loop  .window    "Окна снизу вверх (кроме свёрнутых): wm_draw_window — рамка, заголовок, _ □ ×, буфер окна (cv_blit), уголок"
-step  .overlay   "Панель задач (wm_draw_taskbar): «Start», кнопка на окно, часы чч:мм; меню (wm_draw_menu), если открыто"
+loop  .window    "Окна снизу вверх (кроме свёрнутых)"
+call  wm_draw_window "Рамка, заголовок, _ □ ×, буфер окна, уголок"
+step  .overlay   "Панель задач и меню «Пуск», если открыто"
+call  wm_draw_taskbar "Панель задач"
+call  wm_draw_menu "Меню «Пуск» (если открыто)"
 step  .outline "Контур изменения размера (если тянем)"
 step  .cursor    "Указатель: cv_mask — чёрный контур, белая заливка"
+ret   "возврат"
+end
+
+proc wm_draw_window kernel/wm.inc.asm wm_draw_window "wm_draw_window — окно"
+| Шаг 22: вид Windows 98 — серое окно с объёмной рамкой, кнопки заголовка выпуклые.
+step  wm_draw_window "Всё окно — серым (WM_FRAME)"
+step  @frame     "Рамка CV_BEVEL_WINDOW: серая и белая сверху-слева, чёрная и тёмно-серая снизу-справа"
+call  cv_bevel   "Объёмная рамка"
+step  .title_color "Заголовок: в фокусе — синий, текст белый; иначе тёмно-серый, текст серый"
+step  @buttons   "Кнопки справа налево: × (HT_CLOSE), □/❐ (HT_MAX), _ (HT_MIN)"
+call  wm_draw_button "Одна кнопка"
+step  .grip      "Буфер окна (cv_blit); уголок — три пары диагоналей, белая и тёмно-серая"
+ret   "возврат"
+end
+
+proc wm_draw_button kernel/wm.inc.asm wm_draw_button "wm_draw_button — кнопка заголовка"
+step  wm_draw_button "Серое поле 16 × 14"
+call  wm_btn_pressed "Эту кнопку держат (DRAG_BUTTON) и указатель над ней?"
+step  @pressed   "Да — рамка CV_BEVEL_PRESSED, значок на точку правее и ниже; нет — CV_BEVEL_RAISED"
+step  @glyphs    "Значок чёрным: □ — рамка 9 × 9 (развёрнутое — ❐, две рамки), _ — черта, × — две диагонали толщиной 2"
+ret   "возврат"
+end
+
+proc wm_btn_pressed kernel/wm.inc.asm wm_btn_pressed "wm_btn_pressed — кнопка вдавлена?"
+check wm_btn_pressed "Тащим кнопку (DRAG_BUTTON) этого окна, ту же самую?" else=.no "ZF = 0"
+call  wm_hit     "Что под указателем: то же окно, та же часть?"
+ret   "ZF = 1 — вдавлена"
+end
+
+proc cv_bevel kernel/canvas.inc.asm cv_bevel "cv_bevel — объёмная рамка"
+| Шаг 22. Цвета — таблица cv_bevel_colors: внешняя линия (свет, тень), внутренняя (свет, тень).
+check cv_bevel   "Вид < CV_BEVEL_COUNT?" fail=.done "ничего не рисовать"
+step  .edge      "Внешняя линия: верх и лево — светом, низ и право — тенью (cv_fill)"
+step  .done      "Внутренняя — на точку внутри (у CV_BEVEL_THIN нет)"
+ret   "возврат"
+end
+
+proc wm_draw_taskbar kernel/wm.inc.asm wm_draw_taskbar "wm_draw_taskbar — панель задач"
+step  wm_draw_taskbar "Серая полоса 24 точки"
+step  @edge      "Кромка: вторая строка — белая"
+call  wm_tb_button "«Start»: выпуклая; меню открыто — вдавленная, надпись на точку ниже"
+loop  .window    "Кнопка на окно (по слотам)"
+step  @focused   "Окно в фокусе — вдавленная, поле «в клетку» (cv_dither), заголовок полужирным со сдвигом"
+call  wm_tb_button "Кнопка"
+step  @clock     "Часы чч:мм — в тонкой вдавленной рамке (CV_BEVEL_THIN)"
+ret   "возврат"
+end
+
+proc wm_tb_button kernel/wm.inc.asm wm_tb_button "wm_tb_button — кнопка панели задач"
+check wm_tb_button "BL = 2 (в фокусе)?" else=.face "Поле серое"
+step  wm_tb_button "Поле в клетку: белый и серый (cv_dither)"
+step  .edge      "BL = 0 — CV_BEVEL_RAISED, иначе CV_BEVEL_PRESSED"
+call  cv_bevel   "Рамка"
+ret   "возврат"
+end
+
+proc wm_draw_menu kernel/wm.inc.asm wm_draw_menu "wm_draw_menu — меню «Пуск»"
+step  wm_draw_menu "Серый прямоугольник (wm_menu_rect), рамка CV_BEVEL_WINDOW"
+step  @banner    "Синяя полоса слева, «AsmOS» снизу вверх (cv_ptext_up, дважды — полужирная)"
+loop  .item      "Пункты и «Выход»: под указателем — синим, текст белым"
 ret   "возврат"
 end
 
@@ -1798,9 +1861,11 @@ end
 
 proc wm_draw kernel/wm.inc.asm wm_draw "wm_draw — команда рисования"
 step  wm_draw    "Холст окна: буфер, cw × ch, отсечение — вся рабочая область"
-step  @dispatch  "По команде: cv_fill, cv_frame, cv_line, cv_pixel, cv_text, cv_blit"
+step  @dispatch  "По команде: cv_fill, cv_frame, cv_line, cv_pixel, cv_text, cv_blit, cv_ptext, cv_bevel"
 step  @ptext     "WD_PTEXT (шаг 21): ширина строки (pf_width) — результат вызова"
 call  cv_ptext   "Нарисовать пропорциональным шрифтом"
+step  @bevel     "WD_BEVEL (шаг 22): объёмная рамка, вид WB_* — в поле color"
+call  cv_bevel   "Края рамки"
 step  .dirty     "Прямоугольник рисунка — в экранные координаты, грязный"
 ret   "CF = 0; EAX = 0 или ширина строки (WD_PTEXT_W — только ширина, без рисования)"
 end

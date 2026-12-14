@@ -135,6 +135,64 @@ selftest_wm:
 .blit_bad:
         ST_CHECK "canvas: blit clipped, source offset accordingly"
 
+        ; --- Объёмные рамки (шаг 22) ---
+        mov     eax, st_cv_buf          ; холст заново (отсечение — весь),
+        mov     ecx, ST_CV_W            ; залит красным
+        mov     edx, ST_CV_H
+        call    cv_init
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, ST_CV_W
+        mov     esi, ST_CV_H
+        mov     bl, 4
+        call    cv_fill
+        mov     eax, 2                  ; выпуклая 10 × 8 в (2, 2)
+        mov     edx, 2
+        mov     ecx, 10
+        mov     esi, 8
+        mov     bl, CV_BEVEL_RAISED
+        call    cv_bevel
+        ST_CVPX 2, 2, 15, .bevel_bad    ; внешняя: свет
+        ST_CVPX 11, 9, 0, .bevel_bad    ;          тень
+        ST_CVPX 11, 2, 0, .bevel_bad    ; углы справа-сверху и слева-снизу —
+        ST_CVPX 2, 9, 0, .bevel_bad     ; тени
+        ST_CVPX 3, 3, 7, .bevel_bad     ; внутренняя: свет
+        ST_CVPX 10, 8, 8, .bevel_bad    ;             тень
+        ST_CVPX 6, 6, 4, .bevel_bad     ; середина не тронута
+        mov     eax, 14                 ; рамка окна 10 × 8 в (14, 2)
+        mov     bl, CV_BEVEL_WINDOW
+        call    cv_bevel
+        ST_CVPX 14, 2, 7, .bevel_bad
+        ST_CVPX 15, 3, 15, .bevel_bad
+        ST_CVPX 23, 9, 0, .bevel_bad
+        ST_CVPX 22, 8, 8, .bevel_bad
+        mov     eax, 26                 ; тонкая 5 × 5 в (26, 2)
+        mov     ecx, 5
+        mov     esi, 5
+        mov     bl, CV_BEVEL_THIN
+        call    cv_bevel
+        ST_CVPX 26, 2, 8, .bevel_bad
+        ST_CVPX 30, 6, 15, .bevel_bad
+        ST_CVPX 27, 3, 4, .bevel_bad    ; внутренней линии нет
+        xor     eax, eax                ; вид вне таблицы — ничего
+        mov     edx, 12
+        mov     bl, CV_BEVEL_COUNT
+        call    cv_bevel
+        ST_CVPX 0, 12, 4, .bevel_bad
+        mov     eax, 8                  ; клетка 6 × 4 в (8, 12): чётная
+        mov     ecx, 6                  ; x + y — белая, нечётная — серая
+        mov     esi, 4
+        mov     bl, 15
+        mov     bh, 7
+        call    cv_dither
+        ST_CVPX 8, 12, 15, .bevel_bad
+        ST_CVPX 9, 12, 7, .bevel_bad
+        ST_CVPX 9, 13, 15, .bevel_bad
+        ST_CVPX 12, 15, 7, .bevel_bad
+        ST_CVPX 14, 15, 4, .bevel_bad   ; за краем — прежнее
+.bevel_bad:
+        ST_CHECK "canvas: bevels (raised, window, thin, bad kind), dither"
+
         ; --- Пропорциональный шрифт (шаг 21) ---
         ; Разбор UTF-8: A, Ё, я, € (3 байта — «?»), 01h, одинокое 80h, D0h
         ; без продолжения («?», затем x), конец
@@ -363,13 +421,20 @@ selftest_wm:
         ST_CHECK "grip: outline while dragging, new size and WE_RESIZE on release"
         ; Кнопка ×: B снаружи (120, 140) 148 × 106 -> × в (247..262, 145..160)
         ST_WMOUSE 250, 150, MP_LEFT, MP_LEFT
+        call    wm_flush                ; держим — кнопка вдавлена: сверху-
+        ST_PX   247, 146, 0, .close_bad ; слева чёрная (шаг 22)
         ST_WMOUSE 250, 150, 0, MP_LEFT
         mov     esi, [st_wm_b]
         call    st_wm_take
         jc      .close_bad_f
         cmp     dword [st_wev + wevent.type], WE_CLOSE
         jne     .close_bad
+        call    wm_flush                ; отпустили — снова выпуклая
+        ST_PX   247, 146, 15, .close_bad
         ST_WMOUSE 250, 150, MP_LEFT, MP_LEFT ; нажали и увели — не закрывать
+        ST_WMOUSE 200, 200, MP_LEFT, 0  ; (указатель ушёл — выпуклая)
+        call    wm_flush
+        ST_PX   247, 146, 15, .close_bad
         ST_WMOUSE 200, 200, 0, MP_LEFT  ; (отпустили над рабочей областью B)
         mov     esi, [st_wm_b]
         mov     edi, st_ev_close
@@ -378,7 +443,7 @@ selftest_wm:
 .close_bad_f:
         or      esp, esp                ; ZF = 0: провал
 .close_bad:
-        ST_CHECK "close button: WE_CLOSE only when released over it"
+        ST_CHECK "close button: pressed look while held over it; WE_CLOSE only when released over it"
         ; Рабочая область B: начало (124, 162); указатель уже над ней
         call    st_wm_drain_ab
         mov     dword [wm_click_win], 0 ; щелчки — с нуля
@@ -601,7 +666,16 @@ selftest_wm:
         cmp     eax, 1
         jne     .prog_bad
         ST_PX   215, 190, 4, .prog_bad  ; рабочая область — красная
-        ST_PX   110, 112, WM_ACTIVE, .prog_bad
+        ST_PX   160, 106, WM_ACTIVE, .prog_bad  ; заголовок, над текстом
+        ; WD_BEVEL из wintest: рабочая область с (104, 122), рамка 30 × 20
+        ; в (60, 40) — белый и серый сверху-слева, чёрный и тёмно-серый
+        ; снизу-справа, середина красная (шаг 22)
+        ST_PX   104 + 60, 122 + 40, 15, .prog_bad
+        ST_PX   104 + 61, 122 + 41, 7, .prog_bad
+        ST_PX   104 + 89, 122 + 59, 0, .prog_bad
+        ST_PX   104 + 88, 122 + 58, 8, .prog_bad
+        ST_PX   104 + 60, 122 + 59, 0, .prog_bad  ; угол снизу-слева — тень
+        ST_PX   104 + 75, 122 + 50, 4, .prog_bad
 .prog_bad:
         ST_CHECK "wintest: window created and filled from ring 3"
         ST_WMOUSE 210, 110, MP_LEFT, MP_LEFT ; × у окна (100, 100) 128 × 106
@@ -634,7 +708,8 @@ selftest_wm:
 
         ; --- Рабочий стол (шаг 19): панель задач, развернуть/свернуть, меню ---
         call    wm_flush
-        ST_PX   300, WM_DESK_H, 15, .tb_bad          ; светлая кромка панели
+        ST_PX   300, WM_DESK_H, WM_FRAME, .tb_bad    ; кромка панели: серая,
+        ST_PX   300, WM_DESK_H + 1, 15, .tb_bad      ; под ней белая (шаг 22)
         ST_PX   300, WM_DESK_H + 12, WM_FRAME, .tb_bad
         ST_PX   300, WM_DESK_H - 1, WM_DESKTOP, .tb_bad
         mov     eax, 300                ; панель — не окно и не рабочий стол
@@ -683,6 +758,12 @@ selftest_wm:
         call    wm_flush
         ST_PX   300, WM_DESK_H - 6, WM_CLIENT_BG, .max_bad ; окно — до панели
         ST_PX   300, WM_DESK_H + 12, WM_FRAME, .max_bad   ; панель — поверх
+        ; кнопка C на панели (единственное окно, в фокусе) — вдавленная,
+        ; поле в клетку (шаг 22); «Start» — выпуклая
+        ST_PX   TB_BTN_X, WM_DESK_H + 3, 0, .max_bad
+        ST_PX   TB_BTN_X + 3, WM_DESK_H + 5, 15, .max_bad  ; x + y чётная
+        ST_PX   TB_BTN_X + 4, WM_DESK_H + 5, WM_FRAME, .max_bad
+        ST_PX   2, WM_DESK_H + 3, 15, .max_bad
         ; ещё раз (кнопка теперь в 601..616, 5..20) — прежние место и размер
         ST_WMOUSE 605, 10, MP_LEFT, MP_LEFT
         ST_WMOUSE 605, 10, 0, MP_LEFT
@@ -709,7 +790,7 @@ selftest_wm:
 .max_fail:
         or      esp, esp                ; ZF = 0: провал
 .max_bad:
-        ST_CHECK "maximize: 632 x 430 above the taskbar, WE_RESIZE + WE_STATE; again - restored"
+        ST_CHECK "maximize: 632 x 430 above the taskbar, WE_RESIZE + WE_STATE; again - restored; focused task button pressed"
         ; «свернуть»: кнопка в (101..116, 55..70)
         ST_WMOUSE 105, 60, MP_LEFT, MP_LEFT
         ST_WMOUSE 105, 60, 0, MP_LEFT

@@ -27,6 +27,15 @@ endstruc
 
 CV_TRANSPARENT  equ 0xFF                ; «цвет» фона текста: не рисовать
 
+; Объёмные рамки (cv_bevel, шаг 22) — как в Windows 98: две линии,
+; светлая сверху-слева и тёмная снизу-справа (выпуклая) или наоборот
+CV_BEVEL_RAISED  equ 0                  ; кнопка
+CV_BEVEL_PRESSED equ 1                  ; нажатая кнопка
+CV_BEVEL_SUNKEN  equ 2                  ; поле ввода, список
+CV_BEVEL_WINDOW  equ 3                  ; рамка окна, меню
+CV_BEVEL_THIN    equ 4                  ; тонкая вдавленная (1 точка)
+CV_BEVEL_COUNT   equ 5
+
         section .text
 
 ; cv_init: EBP -> canvas, EAX -> точки, ECX = ширина, EDX = высота.
@@ -460,6 +469,73 @@ cv_ptext:
         ret
 
 ; ----------------------------------------------------------------------------
+;  cv_ptext_up — строка пропорциональным шрифтом снизу вверх (повёрнута на
+;  90° против часовой стрелки), без фона (шаг 22: полоса меню «Пуск»)
+;  Вход: EBP -> canvas, EAX = x (левый край — верх букв), EDX = y (низ
+;        строки — начало первой буквы), ESI -> строка UTF-8, BH = цвет
+;  Точка символа (столбец c, строка r) ложится в (x + r, y − c).
+; ----------------------------------------------------------------------------
+cv_ptext_up:
+        pushad
+        mov     bl, bh                  ; BL = цвет (для cv_pixel)
+.next:
+        push    eax
+        call    pf_next
+        mov     edi, eax
+        pop     eax
+        test    edi, edi
+        js      .done
+        push    eax
+        push    edx
+        push    esi
+        movzx   ecx, word [pf_offset + edi * 2]
+        mov     esi, ecx
+        shr     esi, 3
+        add     esi, pf_bitmap
+        and     cl, 7
+        mov     bh, [pf_size + edi]
+        push    dword PF_HEIGHT
+.row:
+        push    eax
+        mov     ax, [esi + 1]
+        xchg    al, ah
+        push    edi
+        movzx   edi, byte [esi]
+        shl     edi, 16
+        mov     di, ax
+        shl     edi, 8
+        shl     edi, cl
+        mov     eax, edi
+        pop     edi
+        xchg    eax, [esp]              ; [esp] = точки, EAX = x
+        push    edx
+        mov     ch, bh
+.col:
+        shl     dword [esp + 4], 1
+        jnc     .skip
+        call    cv_pixel
+.skip:
+        dec     edx                     ; следующий столбец символа — выше
+        dec     ch
+        jnz     .col
+        pop     edx
+        add     esp, 4
+        inc     eax                     ; следующая строка символа — правее
+        add     esi, PF_STRIDE
+        dec     dword [esp]
+        jnz     .row
+        add     esp, 4
+        pop     esi
+        pop     edx
+        pop     eax
+        movzx   ecx, byte [pf_size + edi]
+        sub     edx, ecx
+        jmp     .next
+.done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
 ;  pf_fit — строка, урезанная по ширине
 ;  Вход: ESI -> строка UTF-8, EDI -> куда, ECX = не шире (точек)
 ;  Влезает целиком — копия; иначе — столько целых символов, сколько влезет
@@ -499,6 +575,115 @@ pf_fit:
         stosb
         test    al, al
         jnz     .all
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  cv_bevel — объёмная рамка (шаг 22). Внутренность не закрашивает.
+;  Вход: EBP -> canvas, EAX = x, EDX = y, ECX = ширина, ESI = высота,
+;        BL = вид CV_BEVEL_*
+;
+;  Две линии по краю: внешняя и внутренняя (на точку внутри). У каждой —
+;  цвет верхнего и левого края (свет) и нижнего и правого (тень):
+;
+;     ┌─────────────┐   свет: верх — ширина − 1, лево — высота − 1
+;     │┌───────────┐│   тень: низ и право — во всю длину
+;     ││           ││   (угол снизу-слева и сверху-справа — тени)
+;     │└───────────┘│
+;     └─────────────┘
+; ----------------------------------------------------------------------------
+cv_bevel:
+        pushad
+        movzx   edi, bl
+        cmp     edi, CV_BEVEL_COUNT
+        jae     .done
+        lea     edi, [cv_bevel_colors + edi * 4]
+        mov     bl, [edi]               ; внешняя линия
+        mov     bh, [edi + 1]
+        call    .edge
+        mov     bl, [edi + 2]           ; внутренняя
+        cmp     bl, CV_TRANSPARENT
+        je      .done
+        mov     bh, [edi + 3]
+        inc     eax
+        inc     edx
+        sub     ecx, 2
+        sub     esi, 2
+        call    .edge
+.done:
+        popad
+        ret
+; .edge: прямоугольник EAX, EDX, ECX, ESI; BL — свет, BH — тень
+.edge:
+        pushad
+        test    ecx, ecx
+        jle     .edge_done
+        test    esi, esi
+        jle     .edge_done
+        push    ecx
+        push    esi
+        dec     ecx
+        mov     esi, 1
+        call    cv_fill                 ; верх
+        pop     esi
+        push    esi
+        mov     ecx, 1
+        dec     esi
+        call    cv_fill                 ; лево
+        pop     esi
+        pop     ecx
+        mov     bl, bh
+        push    edx
+        lea     edx, [edx + esi - 1]
+        push    esi
+        mov     esi, 1
+        call    cv_fill                 ; низ
+        pop     esi
+        pop     edx
+        lea     eax, [eax + ecx - 1]
+        mov     ecx, 1
+        call    cv_fill                 ; право
+.edge_done:
+        popad
+        ret
+
+; ----------------------------------------------------------------------------
+;  cv_dither — прямоугольник в шахматную клетку из двух цветов (шаг 22)
+;  Вход: EBP -> canvas, EAX = x, EDX = y, ECX = ширина, ESI = высота,
+;        BL = цвет клеток с чётной x + y, BH = с нечётной
+;  Так Windows 98 рисует нажатую кнопку окна на панели задач: 16 цветов
+;  не дают «светло-серого посветлее», а клетка из белого и серого — даёт.
+; ----------------------------------------------------------------------------
+cv_dither:
+        pushad
+        push    ebx
+        mov     bl, bh
+        call    cv_fill                 ; всё — нечётным цветом
+        pop     ebx
+        test    ecx, ecx
+        jle     .done
+        test    esi, esi
+        jle     .done
+        lea     ecx, [eax + ecx]        ; ECX = x1, ESI = y1
+        add     esi, edx
+.row:
+        push    eax
+        mov     edi, eax                ; первая точка с чётной x + y
+        add     edi, edx
+        and     edi, 1
+        add     eax, edi
+.col:
+        cmp     eax, ecx
+        jge     .row_end
+        call    cv_pixel
+        add     eax, 2
+        jmp     .col
+.row_end:
+        pop     eax
+        inc     edx
+        cmp     edx, esi
+        jl      .row
+.done:
         popad
         ret
 
@@ -594,3 +779,14 @@ cv_mask:
         loop    .row
         popad
         ret
+
+        section .rodata
+; Цвета cv_bevel: внешняя линия (свет, тень), внутренняя (свет, тень);
+; 0FFh — внутренней нет. 0 — чёрный, 7 — серый, 8 — тёмно-серый, 15 — белый
+cv_bevel_colors:
+        db      15, 0, 7, 8             ; CV_BEVEL_RAISED
+        db      0, 15, 8, 7             ; CV_BEVEL_PRESSED
+        db      8, 15, 0, 7             ; CV_BEVEL_SUNKEN
+        db      7, 0, 15, 8             ; CV_BEVEL_WINDOW
+        db      8, 15, 0xFF, 0xFF       ; CV_BEVEL_THIN
+        section .text

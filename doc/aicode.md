@@ -224,6 +224,7 @@ Colours: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 light gr
 | `WD_BLIT` 5 | w×h bytes at .ptr, row by row (no transparency) |
 | `WD_PTEXT` 6 | UTF-8 string at .ptr in the **proportional font** (11 px high, `WD_PTEXT_H`; ASCII + Russian А–я, Ё, ё; other chars → `?`), fg .color, bg .color2. **Returns the text width in pixels** in EAX |
 | `WD_PTEXT_W` 7 | only measure: EAX = width of the UTF-8 string at .ptr, nothing drawn |
+| `WD_BEVEL` 8 | Win98-style 3D border x,y,w,h; .color = kind: `WB_RAISED` 0 (button), `WB_PRESSED` 1, `WB_SUNKEN` 2 (input field), `WB_WINDOW` 3, `WB_THIN` 4 (1-px sunken). Draws the 2-px EDGES ONLY — fill the inside yourself first (light grey 7 for buttons, as the kernel does). Unknown kind: nothing drawn |
 
 Clipped to the client area. Text: 8 px per char, 16 px per line.
 
@@ -272,6 +273,7 @@ Wrappers in `user/win.inc.asm` (preserve all registers except EAX = result):
 | `wd_pixel` | EAX = x, EDX = y, BL = colour |
 | `wd_text` | EAX = x, EDX = y, ESI → ASCIIZ, BL = fg, BH = bg (`WD_TRANSPARENT`) |
 | `wd_ptext` | same args, proportional font, UTF-8 (Russian works: NASM sources are UTF-8); EAX = width in px |
+| `wd_bevel` | EAX = x, EDX = y, ECX = w, ESI = h, BL = kind `WB_*` |
 | `ptext_width` | ESI → UTF-8 string; EAX = width in px (needs a window: `[win_id]`) |
 | `win_wait` | EDX = timeout ms (-1 forever, 0 poll); event → `wev`; EAX = 1 / 0 / <0 |
 | `str_begin`, `str_add` (ESI), `str_num` (EAX), `str_num2` (EAX, 2 digits) | build a string in `sbuf` |
@@ -419,7 +421,7 @@ Event-loop rules:
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 407 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 408 tests,
    must print `SELFTEST PASSED`).
 
 ## 7. Autonomous testing (QEMU, no display)

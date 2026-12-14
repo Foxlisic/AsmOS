@@ -56,6 +56,15 @@ start:
         CHECK   15, 37                  ; П7 р6 и6 в6 е6 т6
         call    ptext_width
         CHECK   16, 37
+        ; 17. объёмная рамка (шаг 22): выпуклая 30 × 20 в (60, 40) —
+        ; точки проверит самопроверка ядра
+        mov     eax, 60
+        mov     edx, 40
+        mov     ecx, 30
+        mov     esi, 20
+        mov     bl, WB_RAISED
+        call    wd_bevel
+        CHECK   17, 0
 ..@user_wintest.bad_args:
         ; 5. текст по указателю в память ядра
         xor     eax, eax

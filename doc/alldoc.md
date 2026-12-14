@@ -327,7 +327,7 @@ endstruc
 ```nasm
 struc wdraw
 .op     resd 1      ; WD_FILL 0, WD_FRAME 1, WD_LINE 2, WD_PIXEL 3, WD_TEXT 4, WD_BLIT 5,
-                    ; WD_PTEXT 6, WD_PTEXT_W 7
+                    ; WD_PTEXT 6, WD_PTEXT_W 7, WD_BEVEL 8
 .x      resd 1
 .y      resd 1
 .w      resd 1      ; ширина (WD_LINE: x второго конца)
@@ -343,6 +343,12 @@ endstruc
 строка в UTF-8: ASCII, русские А–я, Ё, ё (прочее — «?»); `SYS_WIN_DRAW` возвращает
 ширину строки в точках. `WD_PTEXT_W` — только измерить, без рисования. Этим же шрифтом
 ядро пишет заголовки окон, панель задач и меню. Подробно — [21_pfont.md](21_pfont.md).
+
+`WD_BEVEL` (шаг 22) — **объёмная рамка**, как в Windows 98: в `.color` — вид
+`WB_RAISED` (кнопка), `WB_PRESSED` (нажатая), `WB_SUNKEN` (поле ввода), `WB_WINDOW`
+(как у окна), `WB_THIN` (тонкая вдавленная). Рисует только края шириной 2 точки
+(у `WB_THIN` — 1); середину закрасьте сами до рамки, для кнопок — серым (7).
+Подробно — [22_win98.md](22_win98.md).
 
 **События** — `SYS_WIN_EVENT`, очередь 32 события на окно. Полная справка — поля,
 порядок, особые случаи, примеры — в [events.md](events.md).
@@ -375,6 +381,7 @@ endstruc
 
 Обёртки для программ — `user/win.inc.asm`: `win_create`, `win_destroy`, `wd_fill`,
 `wd_frame`, `wd_line`, `wd_pixel`, `wd_text`, `wd_ptext` (→ ширина), `ptext_width`,
+`wd_bevel`,
 `win_wait`; строки — `str_begin`,
 `str_add`, `str_num`, `str_num2`, `utoa`.
 
@@ -390,7 +397,7 @@ endstruc
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном
-make test       # самопроверка ядра в QEMU без окна (407 тестов)
+make test       # самопроверка ядра в QEMU без окна (408 тестов)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)
