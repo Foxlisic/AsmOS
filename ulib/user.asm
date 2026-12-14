@@ -1,6 +1,6 @@
 ; ============================================================================
 ;  AsmOS
-;  ulib/user.asm — библиотека USER: элементы интерфейса (шаг 23)
+;  ulib/user.asm — библиотека USER: элементы интерфейса (шаги 23–24)
 ;
 ;  Код кольца 3. Собирается в плоский образ build/ulib/user.bin; ядро
 ;  несёт его в себе и отображает в каждый процесс (kernel/ulib.inc.asm):
@@ -11,11 +11,16 @@
 ;
 ;  Библиотека не знает о программе ничего, кроме того, что та передаёт в
 ;  вызовах; окна и рисование — системными вызовами, как у программы.
-;  Интерфейс — include/ui.inc.asm, описание — doc/23_controls.md.
+;  Интерфейс — include/ui.inc.asm, описание — doc/23_controls.md,
+;  doc/24_controls2.md.
 ;
 ;  Элемент — запись uie в таблице ui_elems; номер элемента = место + 1.
-;  У каждого окна с элементами — запись uiw: какой элемент в фокусе и
-;  активно ли окно (рамку фокуса видно только в активном окне).
+;  У каждого окна с элементами — запись uiw: элемент в фокусе, активно ли
+;  окно, кнопка по умолчанию. Строки всех списков — в общем запасе
+;  ui_items (запись uii: чей список, номер строки, текст).
+;
+;  Части: этот файл — заголовок, вызовы, события; ulib/draw.inc.asm —
+;  рисование; ulib/edit.inc.asm — поле ввода; ulib/list.inc.asm — список.
 ; ============================================================================
 
         cpu     386
@@ -41,26 +46,42 @@ struc uie
 .y          resd 1
 .w          resd 1
 .h          resd 1
-.value      resd 1      ; флажок: 0 / 1
+.value      resd 1      ; флажок, переключатель: 0 / 1; список: строка
 .flags      resd 1      ; UIE_*
+.group      resd 1      ; переключатель: номер группы
+.caret      resd 1      ; поле: курсор (байт от начала текста)
+.scroll     resd 1      ; поле: сдвиг текста в точках; список: первая строка
+.count      resd 1      ; поле: длина текста; список: строк
 .text       resb UI_TEXT_MAX
 endstruc
 
 UIE_PRESSED     equ 1   ; держат мышью (захват)
 UIE_HOT         equ 2   ; ... и указатель над ним
+UIE_DISABLED    equ 4   ; недоступен (шаг 24)
 
 ; Окно с элементами
 struc uiw
 .win        resd 1      ; id окна (0 — место свободно)
 .focus      resd 1      ; номер элемента в фокусе (0 — нет)
 .active     resd 1      ; 1 — окно в фокусе (было WE_FOCUS)
+.default    resd 1      ; кнопка по умолчанию (0 — нет)
+endstruc
+
+; Строка списка
+struc uii
+.owner      resd 1      ; номер списка (0 — место свободно)
+.index      resd 1      ; номер строки в списке
+.text       resb UI_ITEM_MAX
 endstruc
 
 UI_MAX_WIN      equ 8   ; окон с элементами в процессе
 
 PF_H            equ WD_PTEXT_H  ; высота строки (11)
 BOX             equ 13          ; квадрат флажка
-BOX_GAP         equ 5           ; от квадрата до текста
+TEXT_DX         equ 18          ; текст флажка и переключателя — правее на
+ROUND           equ 12          ; круг переключателя
+ROW_H           equ 13          ; строка списка
+EDIT_DX         equ 4           ; текст в поле — от левого края
 
 ; ============================================================================
 ;  Заголовок образа и таблица функций — по ULIB_BASE
@@ -81,6 +102,12 @@ ulib_table:
         dd      lib_set_text            ; UI_FN_SET_TEXT
         dd      lib_focus               ; UI_FN_FOCUS
         dd      lib_destroy_win         ; UI_FN_DESTROY_WIN
+        dd      lib_enable              ; UI_FN_ENABLE        (шаг 24)
+        dd      lib_set_default         ; UI_FN_SET_DEFAULT
+        dd      lib_get_text            ; UI_FN_GET_TEXT
+        dd      lib_list_add            ; UI_FN_LIST_ADD
+        dd      lib_list_clear          ; UI_FN_LIST_CLEAR
+        dd      lib_list_text           ; UI_FN_LIST_TEXT
 %if ($ - ulib_table) / 4 != UI_FN_COUNT
 %error "таблица функций не совпадает с UI_FN_COUNT"
 %endif
@@ -88,12 +115,20 @@ ulib_table:
 %error "заголовок образа не совпадает с ulib_header"
 %endif
 
+; Выход из вызова: результат — в EAX (кадр PUSHAD)
+%macro RET_EAX 1
+        mov     dword [esp + 28], %1
+        popad
+        ret
+%endmacro
+
 ; ============================================================================
 ;  ui_create — новый элемент
 ;  Вход: ESI -> uidesc
 ;  Выход: EAX = номер элемента (1..UI_MAX) или −E_INVAL (тип, размер),
 ;         −E_NOMEM (нет места), −E_BADWIN (нет такого окна)
-;  Элемент сразу рисуется. Первый кнопка или флажок окна получает фокус.
+;  Элемент сразу рисуется. Первый элемент окна, который принимает фокус,
+;  получает его.
 ; ============================================================================
 lib_create:
         pushad
@@ -122,6 +157,11 @@ lib_create:
         call    win_find_or_add         ; ESI -> uiw
         jc      .nomem
 ..@lib_create.fill:
+        push    edi                     ; запись — с нуля
+        mov     ecx, uie_size / 4
+        xor     eax, eax
+        rep     stosd
+        pop     edi
         mov     eax, [ebp + uidesc.type]
         mov     [edi + uie.type], eax
         mov     [edi + uie.win], ebx
@@ -133,18 +173,36 @@ lib_create:
         mov     [edi + uie.w], eax
         mov     eax, [ebp + uidesc.h]
         mov     [edi + uie.h], eax
-        mov     eax, [ebp + uidesc.value]
-        call    norm_value
-        mov     [edi + uie.value], eax
-        mov     dword [edi + uie.flags], 0
         push    esi
         mov     esi, [ebp + uidesc.text]
-        call    copy_text
+        call    copy_text               ; поле: длина, курсор — в конце
         pop     esi
+..@lib_create.value:
+        mov     eax, [ebp + uidesc.value]
+        mov     edx, [edi + uie.type]
+        cmp     edx, UI_LIST
+        je      .list                   ; список пуст — ничего не выбрано
+        cmp     edx, UI_RADIO
+        jne     .norm
+        movzx   ecx, ah                 ; переключатель: группа — биты 8..15
+        mov     [edi + uie.group], ecx
+.norm:
+        and     eax, 0xFF
+        call    norm_value
+        mov     [edi + uie.value], eax
+        jmp     .valued
+.list:
+        mov     dword [edi + uie.value], UI_NONE
+.valued:
         call    elem_id                 ; EAX = номер
         mov     edx, eax
-        ; первый, кто может принять фокус, — получает его
+        cmp     dword [edi + uie.type], UI_RADIO
+        jne     .focus
+        cmp     dword [edi + uie.value], 0
+        je      .focus
+        call    radio_select            ; выбран — остальные в группе нет
 ..@lib_create.focus:
+.focus:
         cmp     dword [esi + uiw.focus], 0
         jne     .draw
         call    focusable
@@ -154,9 +212,7 @@ lib_create:
         call    draw_elem               ; EAX < 0 — окна нет
         test    eax, eax
         js      .bad_win
-        mov     [esp + 28], edx
-        popad
-        ret
+        RET_EAX edx
 .bad_win:
         mov     [esp + 28], eax
         mov     eax, edx
@@ -164,13 +220,9 @@ lib_create:
         popad
         ret
 .inval:
-        mov     dword [esp + 28], -E_INVAL
-        popad
-        ret
+        RET_EAX -E_INVAL
 .nomem:
-        mov     dword [esp + 28], -E_NOMEM
-        popad
-        ret
+        RET_EAX -E_NOMEM
 
 ; ============================================================================
 ;  ui_destroy — убрать элемент. Вход: EAX = номер. Выход: EAX = 0 / −E_INVAL
@@ -181,13 +233,9 @@ lib_destroy:
         call    elem_ptr
         jc      .inval
         call    free_elem
-        mov     dword [esp + 28], 0
-        popad
-        ret
+        RET_EAX 0
 .inval:
-        mov     dword [esp + 28], -E_INVAL
-        popad
-        ret
+        RET_EAX -E_INVAL
 
 ; ============================================================================
 ;  ui_destroy_win — убрать все элементы окна. Вход: EBX = id окна.
@@ -207,9 +255,7 @@ lib_destroy_win:
 .skip:
         add     edi, uie_size
         loop    .next
-        mov     dword [esp + 28], 0
-        popad
-        ret
+        RET_EAX 0
 
 ; ============================================================================
 ;  ui_paint — нарисовать заново все элементы окна. Вход: EBX = id окна
@@ -229,49 +275,72 @@ lib_paint:
 .skip:
         add     edi, uie_size
         loop    .next
-        mov     dword [esp + 28], 0
-        popad
-        ret
+        RET_EAX 0
 
 ; ============================================================================
-;  ui_get — значение. Вход: EAX = номер. Выход: EAX = значение / −E_INVAL
-;  ui_set — новое значение (флажок: 0 или 1; другое — 1), перерисовать.
-;           Вход: EAX = номер, EDX = значение. Выход: EAX = 0 / −E_INVAL.
-;           Событие WE_CHANGED не создаётся: его шлёт только пользователь.
+;  ui_get — значение. Вход: EAX = номер.
+;  Выход: EAX = флажок, переключатель — 0 / 1; список — выбранная строка
+;         или UI_NONE; поле — длина текста в байтах; −E_INVAL — нет элемента
 ; ============================================================================
 lib_get:
         pushad
         call    elem_ptr
         jc      .inval
         mov     eax, [edi + uie.value]
-        mov     [esp + 28], eax
-        popad
-        ret
+        cmp     dword [edi + uie.type], UI_EDIT
+        jne     .done
+        mov     eax, [edi + uie.count]
+.done:
+        RET_EAX eax
 .inval:
-        mov     dword [esp + 28], -E_INVAL
-        popad
-        ret
+        RET_EAX -E_INVAL
 
+; ============================================================================
+;  ui_set — новое значение, перерисовать. Событие не создаётся: его шлёт
+;  только пользователь. Вход: EAX = номер, EDX = значение
+;    флажок — 0 / 1 (не 0 — 1); переключатель — 1 выбирает его в группе,
+;    0 снимает; список — номер строки или UI_NONE (видимой станет она)
+;  Выход: EAX = 0 / −E_INVAL (нет элемента, нет такой строки)
+; ============================================================================
 lib_set:
         pushad
         call    elem_ptr
         jc      .inval
+        mov     eax, [edi + uie.type]
+        cmp     eax, UI_LIST
+        je      .list
+        cmp     eax, UI_EDIT
+        je      .done                   ; у поля значение — текст: ui_set_text
         mov     eax, edx
         call    norm_value
+        cmp     dword [edi + uie.type], UI_RADIO
+        jne     .store
+        test    eax, eax
+        jz      .store
+        call    radio_select
+        jmp     .done
+.store:
         mov     [edi + uie.value], eax
         call    draw_elem
-        mov     dword [esp + 28], 0
-        popad
-        ret
+.done:
+        RET_EAX 0
+.list:
+        cmp     edx, UI_NONE
+        je      .list_ok
+        cmp     edx, [edi + uie.count]
+        jae     .inval                  ; (без знака: и отрицательные)
+.list_ok:
+        mov     [edi + uie.value], edx
+        call    list_show
+        call    draw_elem
+        RET_EAX 0
 .inval:
-        mov     dword [esp + 28], -E_INVAL
-        popad
-        ret
+        RET_EAX -E_INVAL
 
 ; ============================================================================
 ;  ui_set_text — новый текст. Вход: EAX = номер, ESI -> текст UTF-8.
 ;  Выход: EAX = 0 / −E_INVAL. Длиннее UI_TEXT_MAX − 1 байт — обрезается
-;  (по границе символа)
+;  (по границе символа). У поля курсор — в конец.
 ; ============================================================================
 lib_set_text:
         pushad
@@ -279,37 +348,113 @@ lib_set_text:
         jc      .inval
         call    copy_text
         call    draw_elem
-        mov     dword [esp + 28], 0
-        popad
-        ret
+        RET_EAX 0
 .inval:
-        mov     dword [esp + 28], -E_INVAL
-        popad
-        ret
+        RET_EAX -E_INVAL
 
 ; ============================================================================
-;  ui_focus — фокус клавиатуры элементу. Вход: EAX = номер (кнопка или
-;  флажок). Выход: EAX = 0 / −E_INVAL
+;  ui_get_text — текст элемента в буфер программы (шаг 24)
+;  Вход: EAX = номер, EDI -> буфер, ECX = размер буфера (с нулём)
+;  Выход: EAX = длина скопированного (не помещается — обрезано по границе
+;         символа); ECX = 0 — ничего не копировать, EAX = длина текста
+; ============================================================================
+lib_get_text:
+        pushad
+        mov     ebx, edi
+        call    elem_ptr
+        jc      .inval
+        lea     esi, [edi + uie.text]
+        jecxz   .length
+        mov     edi, ebx
+        call    copy_str                ; EAX = длина
+        RET_EAX eax
+.length:
+        call    str_len
+        RET_EAX eax
+.inval:
+        RET_EAX -E_INVAL
+
+; ============================================================================
+;  ui_focus — фокус клавиатуры элементу. Вход: EAX = номер (не надпись,
+;  доступный). Выход: EAX = 0 / −E_INVAL
 ; ============================================================================
 lib_focus:
         pushad
         call    elem_ptr
         jc      .inval
+        mov     edx, eax
         call    focusable
         jc      .inval
-        mov     edx, eax
         mov     ebx, [edi + uie.win]
         call    win_find                ; ESI -> uiw
         jc      .inval
         mov     eax, edx
         call    set_focus
-        mov     dword [esp + 28], 0
-        popad
-        ret
+        RET_EAX 0
 .inval:
-        mov     dword [esp + 28], -E_INVAL
-        popad
-        ret
+        RET_EAX -E_INVAL
+
+; ============================================================================
+;  ui_enable — доступен ли элемент (шаг 24). Вход: EAX = номер, EDX = 1 —
+;  доступен, 0 — нет. Недоступный: серый текст «с тенью», мышь и
+;  клавиатура его не трогают, фокус уходит к следующему.
+;  Выход: EAX = 0 / −E_INVAL
+; ============================================================================
+lib_enable:
+        pushad
+        call    elem_ptr
+        jc      .inval
+        mov     ecx, eax
+        and     dword [edi + uie.flags], ~UIE_DISABLED
+        test    edx, edx
+        jnz     .draw
+..@lib_enable.disable:
+        or      dword [edi + uie.flags], UIE_DISABLED
+        cmp     [ui_capture], ecx
+        jne     .no_capture
+        mov     dword [ui_capture], 0
+        and     dword [edi + uie.flags], ~(UIE_PRESSED | UIE_HOT)
+.no_capture:
+        mov     ebx, [edi + uie.win]
+        call    win_find
+        jc      .draw
+        cmp     [esi + uiw.focus], ecx
+        jne     .draw
+        mov     edx, 1                  ; фокус — следующему
+        call    next_focus
+        call    set_focus
+.draw:
+        call    draw_elem
+        RET_EAX 0
+.inval:
+        RET_EAX -E_INVAL
+
+; ============================================================================
+;  ui_set_default — кнопка по умолчанию (шаг 24): Enter в окне нажимает её,
+;  если фокус не у другой кнопки. Вход: EAX = номер кнопки.
+;  Выход: EAX = 0 / −E_INVAL (не кнопка)
+; ============================================================================
+lib_set_default:
+        pushad
+        call    elem_ptr
+        jc      .inval
+        cmp     dword [edi + uie.type], UI_BUTTON
+        jne     .inval
+        mov     edx, eax
+        mov     ebx, [edi + uie.win]
+        call    win_find
+        jc      .inval
+        mov     eax, [esi + uiw.default]
+        mov     [esi + uiw.default], edx
+        call    draw_id                 ; прежняя — без рамки
+        mov     eax, edx
+        call    draw_id
+        RET_EAX 0
+.inval:
+        RET_EAX -E_INVAL
+
+%include "list.inc.asm"
+%include "edit.inc.asm"
 
 ; ============================================================================
 ;  ui_event — событие окна: сначала библиотеке
@@ -317,11 +462,14 @@ lib_focus:
 ;  Выход: EAX = 1 — событие для программы (может быть заменено на
 ;         WE_COMMAND / WE_CHANGED); EAX = 0 — библиотека его забрала
 ;
-;  Мышь: нажатие левой кнопки над кнопкой или флажком — захват, элемент
-;  вдавлен, фокус ему; движение — вдавлен, пока указатель над ним;
-;  отпустили над ним — WE_COMMAND (кнопка) или WE_CHANGED (флажок).
-;  Клавиатура: Tab / Shift+Tab — фокус к следующему / предыдущему;
-;  пробел — нажать элемент в фокусе; Enter — нажать кнопку в фокусе.
+;  Мышь: нажатие левой кнопки над доступным элементом (не надписью) —
+;  захват, фокус ему; кнопка, флажок, переключатель вдавлены, пока
+;  указатель над ними; отпустили над ними — нажатие. Поле — курсор к месту
+;  щелчка; список — выбрать строку, двойной щелчок — WE_COMMAND. Колесо
+;  над списком — прокрутка.
+;  Клавиатура: Tab / Shift+Tab — фокус по кругу; Enter — кнопка в фокусе
+;  или кнопка по умолчанию; пробел — нажать элемент в фокусе; стрелки —
+;  в группе переключателей, в списке, в поле; поле — ввод текста.
 ;  WE_FOCUS / WE_BLUR — рамка фокуса видна / не видна; программе тоже.
 ; ============================================================================
 lib_event:
@@ -338,6 +486,8 @@ lib_event:
         je      ev_up
         cmp     eax, WE_KEY
         je      ev_key
+        cmp     eax, WE_WHEEL
+        je      ev_wheel
         cmp     eax, WE_FOCUS
         je      ev_active
         cmp     eax, WE_BLUR
@@ -345,13 +495,9 @@ lib_event:
         cmp     eax, WE_LOST
         je      ev_lost
 ev_pass:                                ; событие — программе
-        mov     dword [esp + 28], 1
-        popad
-        ret
+        RET_EAX 1
 ev_take:                                ; событие забрала библиотека
-        mov     dword [esp + 28], 0
-        popad
-        ret
+        RET_EAX 0
 
 ; WE_FOCUS / WE_BLUR: окно активно или нет — перерисовать элемент в фокусе
 ev_active:
@@ -381,20 +527,36 @@ ev_down:
         movsx   edx, word [ebp + wevent.y]
         call    elem_at                 ; EDI -> элемент
         jc      ev_pass
-        mov     dword [edi + uie.flags], UIE_PRESSED | UIE_HOT
+        push    eax
         call    elem_id
-        mov     [ui_capture], eax
+        mov     [ui_capture], eax       ; захват: движения и отпускание — нам
         call    win_find                ; ESI -> uiw (EBX = окно)
-        jc      .draw
+        jc      .focused
         call    set_focus               ; фокус — нажатому
-.draw:
+.focused:
+        pop     eax
+        mov     ecx, [edi + uie.type]
+        cmp     ecx, UI_EDIT
+        je      .edit
+        cmp     ecx, UI_LIST
+        je      .list
+        mov     dword [edi + uie.flags], UIE_PRESSED | UIE_HOT
         call    draw_elem
         jmp     ev_take
+.edit:
+        call    edit_click              ; курсор — к месту щелчка
+        jmp     ev_take
+.list:
+        call    list_click              ; CF = 1 — событие забрать
+        jc      ev_take
+        jmp     ev_pass
 
 ; WE_MOUSE_MOVE: держим элемент — вдавлен, пока указатель над ним
 ev_move:
         call    capture_elem            ; EDI -> элемент этого окна
         jc      ev_pass
+        call    pressable
+        jc      ev_take
         movsx   eax, word [ebp + wevent.x]
         movsx   edx, word [ebp + wevent.y]
         call    set_hot
@@ -406,20 +568,35 @@ ev_up:
         jc      ev_pass
         test    byte [ebp + WEV_BUTTONS], 1
         jnz     ev_take                 ; отпустили не левую — держим дальше
+        mov     dword [ui_capture], 0
+        call    pressable
+        jc      ev_take                 ; поле, список: только отпустить
         movsx   eax, word [ebp + wevent.x]
         movsx   edx, word [ebp + wevent.y]
         call    set_hot
         mov     ecx, [edi + uie.flags]
-        mov     dword [edi + uie.flags], 0
-        mov     dword [ui_capture], 0
+        and     dword [edi + uie.flags], ~(UIE_PRESSED | UIE_HOT)
 ..@ev_up.over:
         test    ecx, UIE_HOT
         jz      .away
         mov     ecx, UI_BY_MOUSE
         call    activate                ; событие заменено
+        jc      ev_take
         jmp     ev_pass
 .away:
         call    draw_elem               ; увели и отпустили — ничего
+        jmp     ev_take
+
+; WE_WHEEL над списком — прокрутка
+ev_wheel:
+        movsx   eax, word [ebp + wevent.x]
+        movsx   edx, word [ebp + wevent.y]
+        call    elem_at
+        jc      ev_pass
+        cmp     dword [edi + uie.type], UI_LIST
+        jne     ev_pass
+        movsx   eax, byte [ebp + WEV_WHEEL]
+        call    list_scroll
         jmp     ev_take
 
 ; WE_KEY
@@ -443,48 +620,222 @@ ev_key:
         call    set_focus
         jmp     ev_take
 .not_tab:
-        mov     ecx, eax
+        mov     ecx, eax                ; ECX = клавиша
+..@ev_key.enter:
+        cmp     ch, KEY_ENTER
+        jne     .focus
+        call    enter_target            ; EDI -> кнопка; CF = 1 — нет
+        jc      .focus                  ; (поле, список — тоже не нажимают)
+        test    ecx, KEV_RELEASED
+        jnz     ev_take
+        mov     ecx, UI_BY_KEY
+        call    activate
+        jmp     ev_pass
+.focus:
         mov     eax, [esi + uiw.focus]
         test    eax, eax
         jz      ev_pass
         call    elem_ptr                ; EDI -> элемент в фокусе
         jc      ev_pass
+        mov     eax, [edi + uie.type]
+        cmp     eax, UI_EDIT
+        je      edit_key
+        cmp     eax, UI_LIST
+        je      list_key
+        cmp     eax, UI_RADIO
+        jne     .space
+..@ev_key.radio:
+        mov     edx, -1                 ; стрелки — по группе переключателей
+        cmp     ch, KEY_UP
+        je      .radio
+        cmp     ch, KEY_LEFT
+        je      .radio
+        mov     edx, 1
+        cmp     ch, KEY_DOWN
+        je      .radio
+        cmp     ch, KEY_RIGHT
+        jne     .space
+.radio:
+        test    ecx, KEV_RELEASED
+        jnz     ev_take
+        call    radio_move              ; CF = 1 — событие забрать
+        jc      ev_take
+        jmp     ev_pass
+.space:
 ..@ev_key.press:
-        cmp     ch, KEY_SPACE
-        je      .press
-        cmp     ch, KEY_ENTER           ; Enter — только кнопке
-        jne     ev_pass
-        cmp     dword [edi + uie.type], UI_BUTTON
-        jne     ev_pass
-.press:
+        cmp     ch, KEY_SPACE           ; пробел — кнопке, флажку,
+        jne     ev_pass                 ; переключателю
         test    ecx, KEV_RELEASED
         jnz     ev_take
         mov     ecx, UI_BY_KEY
         call    activate
+        jc      ev_take
         jmp     ev_pass
 
 ; ============================================================================
 ;  Внутренние подпрограммы
 ; ============================================================================
 
+; enter_target: ESI -> uiw -> EDI -> кнопка, которую нажимает Enter: в
+; фокусе (доступная) или по умолчанию (доступная); CF = 1 — нет
+enter_target:
+        push    eax
+        mov     eax, [esi + uiw.focus]
+        call    elem_ptr
+        jc      .default
+        cmp     dword [edi + uie.type], UI_BUTTON
+        jne     .default
+        test    dword [edi + uie.flags], UIE_DISABLED
+        jz      .yes
+.default:
+        mov     eax, [esi + uiw.default]
+        call    elem_ptr
+        jc      .no
+        test    dword [edi + uie.flags], UIE_DISABLED
+        jnz     .no
+.yes:
+        pop     eax
+        clc
+        ret
+.no:
+        pop     eax
+        stc
+        ret
+
 ; activate: EDI -> элемент, ECX = UI_BY_*, EBP -> событие — нажать
-; элемент: кнопка — WE_COMMAND, флажок — переключить, WE_CHANGED.
+; элемент: кнопка — WE_COMMAND; флажок — переключить, WE_CHANGED;
+; переключатель — выбрать, WE_CHANGED (уже выбран — CF = 1, события нет).
 ; Событие в буфере программы заменяется
 activate:
         push    eax
-        mov     dword [ebp + wevent.type], WE_COMMAND
-        mov     dword [ebp + wevent.data], 0
+        push    edx
+        mov     eax, WE_COMMAND
+        xor     edx, edx
         cmp     dword [edi + uie.type], UI_CHECKBOX
-        jne     .fill
+        je      .checkbox
+        cmp     dword [edi + uie.type], UI_RADIO
+        jne     .post
+..@activate.radio:
+        cmp     dword [edi + uie.value], 0
+        jne     .nothing
+        call    radio_select
+        mov     eax, WE_CHANGED
+        mov     edx, 1
+        jmp     .post
+.checkbox:
         xor     dword [edi + uie.value], 1
-        mov     eax, [edi + uie.value]
-        mov     [ebp + wevent.data], eax
-        mov     dword [ebp + wevent.type], WE_CHANGED
-.fill:
+        mov     eax, WE_CHANGED
+        mov     edx, [edi + uie.value]
+.post:
+        call    rewrite
+        call    draw_elem
+        pop     edx
+        pop     eax
+        clc
+        ret
+.nothing:
+        call    draw_elem
+        pop     edx
+        pop     eax
+        stc
+        ret
+
+; rewrite: EBP -> событие, EAX = тип, EDI -> элемент, ECX = UI_BY_*,
+; EDX = data — событие в буфере программы заменить событием элемента
+rewrite:
+        push    eax
+        mov     [ebp + wevent.type], eax
+        mov     [ebp + wevent.data], edx
         call    elem_id
         mov     [ebp + wevent.elem], ax
         mov     [ebp + wevent.how], cx
+        pop     eax
+        ret
+
+; radio_select: EDI -> переключатель — выбрать: остальные в его группе
+; (то же окно, тот же номер группы) — сняты; все изменённые перерисовать
+radio_select:
+        pushad
+        mov     ebx, edi
+        mov     esi, ui_elems
+        mov     ecx, UI_MAX
+.next:
+        cmp     esi, ebx
+        je      .skip
+        call    same_group
+        jne     .skip
+        cmp     dword [esi + uie.value], 0
+        je      .skip
+        mov     dword [esi + uie.value], 0
+        push    edi
+        mov     edi, esi
         call    draw_elem
+        pop     edi
+.skip:
+        add     esi, uie_size
+        loop    .next
+        mov     dword [ebx + uie.value], 1
+        mov     edi, ebx
+        call    draw_elem
+        popad
+        ret
+
+; same_group: ESI -> элемент, EBX -> переключатель -> ZF = 1 — ESI тоже
+; переключатель того же окна и той же группы
+same_group:
+        push    eax
+        cmp     dword [esi + uie.type], UI_RADIO
+        jne     .done
+        mov     eax, [ebx + uie.win]
+        cmp     [esi + uie.win], eax
+        jne     .done
+        mov     eax, [ebx + uie.group]
+        cmp     [esi + uie.group], eax
+.done:
+        pop     eax
+        ret
+
+; radio_move: EDI -> переключатель в фокусе, EDX = 1 / −1, ESI -> uiw,
+; ECX = UI_BY_KEY... — следующий (предыдущий) доступный в группе по
+; кругу: фокус ему и выбрать (WE_CHANGED). CF = 1 — событие забрать
+radio_move:
+        push    eax
+        push    ebx
+        push    ecx
+        mov     ebx, edi
+        call    elem_id                 ; место = номер − 1
+        dec     eax
+        mov     ecx, UI_MAX
+.step:
+        add     eax, edx
+        jns     .not_neg
+        add     eax, UI_MAX
+.not_neg:
+        cmp     eax, UI_MAX
+        jb      .in_range
+        sub     eax, UI_MAX
+.in_range:
+        push    esi
+        imul    esi, eax, uie_size
+        add     esi, ui_elems
+        call    same_group
+        jne     .no
+        test    dword [esi + uie.flags], UIE_DISABLED
+        jnz     .no
+        mov     edi, esi
+        pop     esi
+        jmp     .found
+.no:
+        pop     esi
+        loop    .step
+        mov     edi, ebx                ; одни недоступные — на месте
+.found:
+        inc     eax
+        call    set_focus
+        mov     ecx, UI_BY_KEY
+        call    activate                ; уже выбран — CF = 1
+        pop     ecx
+        pop     ebx
         pop     eax
         ret
 
@@ -517,7 +868,7 @@ drop_capture:
         mov     dword [ui_capture], 0
         call    elem_ptr
         jc      .done
-        mov     dword [edi + uie.flags], 0
+        and     dword [edi + uie.flags], ~(UIE_PRESSED | UIE_HOT)
         call    draw_elem
 .done:
         pop     edi
@@ -562,8 +913,8 @@ inside:
         stc
         ret
 
-; elem_at: EBX = окно, EAX, EDX — точка -> EDI -> кнопка или флажок под
-; ней (последний созданный — сверху); CF = 1 — нет
+; elem_at: EBX = окно, EAX, EDX — точка -> EDI -> доступный элемент (не
+; надпись) под ней (последний созданный — сверху); CF = 1 — нет
 elem_at:
         push    ecx
         mov     edi, ui_elems + (UI_MAX - 1) * uie_size
@@ -588,22 +939,97 @@ elem_at:
         clc
         ret
 
-; focusable: EDI -> элемент -> CF = 0 — может принять фокус (кнопка,
-; флажок). Портит EAX
+; focusable: EDI -> элемент -> CF = 0 — может принять фокус: доступный и
+; не надпись. Портит EAX
 focusable:
+        mov     eax, [edi + uie.type]
+        test    eax, eax
+        jz      .no
+        cmp     eax, UI_LABEL
+        je      .no
+        test    dword [edi + uie.flags], UIE_DISABLED
+        jnz     .no
+        clc
+        ret
+.no:
+        stc
+        ret
+
+; pressable: EDI -> элемент -> CF = 0 — нажимается (кнопка, флажок,
+; переключатель)
+pressable:
+        push    eax
         mov     eax, [edi + uie.type]
         cmp     eax, UI_BUTTON
         je      .yes
         cmp     eax, UI_CHECKBOX
         je      .yes
+        cmp     eax, UI_RADIO
+        je      .yes
+        pop     eax
         stc
         ret
 .yes:
+        pop     eax
         clc
         ret
 
+; tab_stop: EDI -> элемент -> CF = 0 — на нём останавливается Tab:
+; принимает фокус, а переключатель — только выбранный в группе (если в
+; группе никто не выбран — первый доступный)
+tab_stop:
+        push    eax
+        call    focusable
+        jc      .done
+        cmp     dword [edi + uie.type], UI_RADIO
+        jne     .yes
+        cmp     dword [edi + uie.value], 0
+        jne     .yes
+..@tab_stop.group:
+        push    ebx
+        push    ecx
+        push    edx
+        push    esi
+        mov     ebx, edi
+        xor     edx, edx                ; EDX -> первый доступный в группе
+        mov     esi, ui_elems
+        mov     ecx, UI_MAX
+.scan:
+        call    same_group
+        jne     .next
+        test    dword [esi + uie.flags], UIE_DISABLED
+        jnz     .next
+        cmp     dword [esi + uie.value], 0
+        jne     .other                  ; выбран другой — Tab идёт к нему
+        test    edx, edx
+        jnz     .next
+        mov     edx, esi
+.next:
+        add     esi, uie_size
+        loop    .scan
+        cmp     edx, edi                ; никто не выбран: этот — первый?
+        pop     esi
+        pop     edx
+        pop     ecx
+        pop     ebx
+        je      .yes
+        stc
+        jmp     .done
+.other:
+        pop     esi
+        pop     edx
+        pop     ecx
+        pop     ebx
+        stc
+        jmp     .done
+.yes:
+        clc
+.done:
+        pop     eax
+        ret
+
 ; next_focus: ESI -> uiw, EDX = 1 / −1 -> EAX = номер следующего
-; (предыдущего) элемента окна, который принимает фокус; по кругу.
+; (предыдущего) элемента окна, на котором останавливается Tab; по кругу.
 ; Фокуса нет — первый (последний). 0 — таких элементов нет
 next_focus:
         push    ecx
@@ -632,7 +1058,7 @@ next_focus:
         mov     eax, [esi + uiw.win]
         cmp     [edi + uie.win], eax
         jne     .no
-        call    focusable
+        call    tab_stop
         jc      .no
         pop     eax
         inc     eax                     ; номер = место + 1
@@ -646,8 +1072,8 @@ next_focus:
         pop     ecx
         ret
 
-; set_focus: ESI -> uiw, EAX = номер — фокус ему; прежний и новый
-; перерисовать
+; set_focus: ESI -> uiw, EAX = номер — фокус ему; прежний, новый и кнопку
+; по умолчанию (её рамка зависит от фокуса) перерисовать
 set_focus:
         push    eax
         push    edx
@@ -658,14 +1084,19 @@ set_focus:
         xchg    eax, edx
         call    draw_id                 ; прежний — без рамки фокуса
         xchg    eax, edx
-.same:
         call    draw_id
+        mov     eax, [esi + uiw.default]
+        cmp     eax, edx
+        je      .same
+        call    draw_id
+.same:
         pop     edx
         pop     eax
         ret
 
-; free_elem: EAX = номер — освободить место; фокус и захват — сбросить.
-; Окно без элементов — убрать из списка окон
+; free_elem: EAX = номер — освободить место; фокус, захват, кнопку по
+; умолчанию, строки списка — сбросить. Окно без элементов — убрать из
+; списка окон
 free_elem:
         pushad
         call    elem_ptr
@@ -675,11 +1106,19 @@ free_elem:
         jne     .no_capture
         mov     dword [ui_capture], 0
 .no_capture:
+        cmp     dword [edi + uie.type], UI_LIST
+        jne     .no_items
+        call    list_free_items
+.no_items:
         mov     ebx, [edi + uie.win]
         mov     dword [edi + uie.type], 0
         mov     dword [edi + uie.win], 0
         call    win_find                ; ESI -> uiw
         jc      .done
+        cmp     [esi + uiw.default], edx
+        jne     .not_default
+        mov     dword [esi + uiw.default], 0
+.not_default:
         cmp     [esi + uiw.focus], edx
         jne     .gc
         mov     dword [esi + uiw.focus], 0
@@ -725,20 +1164,22 @@ elem_ptr:
 ; elem_id: EDI -> элемент -> EAX = номер
 elem_id:
         push    edx
+        push    ecx
         mov     eax, edi
         sub     eax, ui_elems
         xor     edx, edx
-        push    ecx
         mov     ecx, uie_size
         div     ecx
-        pop     ecx
         inc     eax
+        pop     ecx
         pop     edx
         ret
 
 ; win_find: EBX = id окна -> ESI -> uiw; CF = 1 — у окна нет элементов
 win_find:
         push    ecx
+        test    ebx, ebx                ; окно 0 — свободное место, не окно
+        jz      .none
         mov     esi, ui_wins
         mov     ecx, UI_MAX_WIN
 .next:
@@ -746,18 +1187,13 @@ win_find:
         je      .found
         add     esi, uiw_size
         loop    .next
+.none:
         pop     ecx
         stc
         ret
 .found:
-        test    ebx, ebx                ; окно 0 — свободное место, не окно
-        jz      .none
         pop     ecx
         clc
-        ret
-.none:
-        pop     ecx
-        stc
         ret
 
 ; win_find_or_add: EBX = id окна -> ESI -> uiw (новая — пустая, окно
@@ -780,6 +1216,7 @@ win_find_or_add:
         mov     [esi + uiw.win], ebx
         mov     dword [esi + uiw.focus], 0
         mov     dword [esi + uiw.active], 0
+        mov     dword [esi + uiw.default], 0
         pop     ecx
         clc
 .done:
@@ -792,13 +1229,35 @@ norm_value:
         neg     eax
         ret
 
-; copy_text: ESI -> текст (0 — пусто), EDI -> элемент. Не длиннее
-; UI_TEXT_MAX − 1 байт; обрезанный хвост — по границе символа UTF-8
+; copy_text: ESI -> текст (0 — пусто), EDI -> элемент — текст элемента;
+; у поля ввода — длина, курсор в конец, сдвиг 0
 copy_text:
         pushad
-        lea     edi, [edi + uie.text]
         mov     ebx, edi
-        mov     ecx, UI_TEXT_MAX - 1
+        lea     edi, [ebx + uie.text]
+        mov     ecx, UI_TEXT_MAX
+        call    copy_str
+        cmp     dword [ebx + uie.type], UI_EDIT
+        jne     .done
+        mov     [ebx + uie.count], eax
+        mov     [ebx + uie.caret], eax
+        mov     dword [ebx + uie.scroll], 0
+.done:
+        popad
+        ret
+
+; copy_str: ESI -> строка UTF-8 (0 — пусто), EDI -> буфер, ECX = размер
+; буфера с нулём (≥ 1) -> EAX = длина скопированного. Не влезает —
+; обрезается по границе символа: недописанный символ в конце убирается
+copy_str:
+        push    ebx
+        push    ecx
+        push    edx
+        push    esi
+        push    edi
+        mov     ebx, edi                ; EBX -> начало буфера
+        dec     ecx                     ; место под нуль
+        jz      .end
         test    esi, esi
         jz      .end
 .copy:
@@ -809,9 +1268,8 @@ copy_text:
         loop    .copy
         cmp     byte [esi], 0           ; влезло ровно — не обрезано
         je      .end
-..@copy_text.utf8:
-        ; Обрезано (EDI = EBX + UI_TEXT_MAX − 1): недописанный символ в
-        ; конце убрать. Назад по байтам продолжения (10xxxxxx) до начала
+..@copy_str.utf8:
+        ; Обрезано: назад по байтам продолжения (10xxxxxx) до начала
         ; символа; по нему — сколько байт должно быть
         mov     edx, edi
 .back:
@@ -844,301 +1302,27 @@ copy_text:
         mov     edi, edx                ; не целиком — убрать символ
 .end:
         mov     byte [edi], 0
-        popad
-        ret
-
-; ============================================================================
-;  Рисование
-; ============================================================================
-
-; draw_id: EAX = номер (0 — ничего) — перерисовать
-draw_id:
-        push    edi
-        test    eax, eax
-        jz      .done
-        call    elem_ptr
-        jc      .done
-        call    draw_elem
-.done:
+        mov     eax, edi
+        sub     eax, ebx
         pop     edi
-        ret
-
-; draw_elem: EDI -> элемент — нарисовать. Выход: EAX = результат первой
-; команды рисования (< 0 — окна нет)
-draw_elem:
-        pushad
-        mov     eax, [edi + uie.win]
-        mov     [ui_dwin], eax
-        ; в фокусе ли (и окно активно)
-        mov     dword [ui_dfocus], 0
-        mov     ebx, eax
-        call    win_find
-        jc      .no_focus
-        cmp     dword [esi + uiw.active], 0
-        je      .no_focus
-        call    elem_id
-        cmp     [esi + uiw.focus], eax
-        jne     .no_focus
-        mov     dword [ui_dfocus], 1
-.no_focus:
-        ; фон — по всему прямоугольнику элемента
-        mov     eax, [edi + uie.x]
-        mov     edx, [edi + uie.y]
-        mov     ecx, [edi + uie.w]
-        mov     esi, [edi + uie.h]
-        mov     bl, UI_FACE
-        call    d_fill
-        mov     eax, [ui_dres]
-        mov     [esp + 28], eax
-        test    eax, eax
-        js      .done
-        mov     eax, [edi + uie.type]
-        cmp     eax, UI_BUTTON
-        je      .button
-        cmp     eax, UI_CHECKBOX
-        je      .checkbox
-        call    draw_label
-        jmp     .done
-.button:
-        call    draw_button
-        jmp     .done
-.checkbox:
-        call    draw_checkbox
-.done:
-        popad
-        ret
-
-; ui_pressed: EDI -> элемент -> ZF = 1 — вдавлен (держат, указатель над ним)
-ui_pressed:
-        push    eax
-        mov     eax, [edi + uie.flags]
-        and     eax, UIE_PRESSED | UIE_HOT
-        cmp     eax, UIE_PRESSED | UIE_HOT
-        pop     eax
-        ret
-
-; Кнопка: выпуклая; вдавленная, пока держат; в фокусе — чёрная рамка
-; вокруг и пунктир внутри (как кнопка по умолчанию в Windows 98)
-;
-;   ┌──────────────┐  ┌──────────────┐ чёрная (фокус)
-;   │  выпуклая    │  │┌────────────┐│
-;   │    OK        │  ││ ┌╌╌╌╌╌╌╌╌┐ ││ пунктир — на 4 точки внутри
-;   │              │  ││ ╎   OK   ╎ ││
-;   └──────────────┘  ││ └╌╌╌╌╌╌╌╌┘ ││
-;                     │└────────────┘│
-;                     └──────────────┘
-draw_button:
-..@draw_button.edge:
-        mov     eax, [edi + uie.x]
-        mov     edx, [edi + uie.y]
-        mov     ecx, [edi + uie.w]
-        mov     esi, [edi + uie.h]
-        cmp     dword [ui_dfocus], 0
-        je      .bevel
-        mov     bl, 0
-        call    d_frame                 ; в фокусе — чёрная рамка,
-        inc     eax                     ; объём — внутри неё
-        inc     edx
-        sub     ecx, 2
-        sub     esi, 2
-.bevel:
-        mov     bl, WB_RAISED
-        call    ui_pressed
-        jne     .draw_bevel
-        mov     bl, WB_PRESSED
-.draw_bevel:
-        call    d_bevel
-        ; текст посередине; вдавлена — на точку правее и ниже
-        lea     esi, [edi + uie.text]
-        call    d_width                 ; EAX = ширина текста
-        mov     ecx, [edi + uie.w]
-        sub     ecx, eax
-        sar     ecx, 1
-        add     ecx, [edi + uie.x]
-        mov     edx, [edi + uie.h]
-        sub     edx, PF_H
-        sar     edx, 1
-        add     edx, [edi + uie.y]
-        mov     eax, ecx
-        call    ui_pressed
-        jne     .text
-        inc     eax
-        inc     edx
-.text:
-        mov     bl, 0
-        call    d_text
-        ; рамка фокуса
-        cmp     dword [ui_dfocus], 0
-        je      .done
-..@draw_button.focus:
-        mov     eax, [edi + uie.x]
-        add     eax, 4
-        mov     edx, [edi + uie.y]
-        add     edx, 4
-        mov     ecx, [edi + uie.w]
-        sub     ecx, 8
-        mov     esi, [edi + uie.h]
-        sub     esi, 8
-        mov     bl, 0
-        call    d_focus
-.done:
-        ret
-
-; Надпись: текст слева, посередине по высоте
-draw_label:
-        mov     eax, [edi + uie.x]
-        mov     edx, [edi + uie.h]
-        sub     edx, PF_H
-        sar     edx, 1
-        add     edx, [edi + uie.y]
-        lea     esi, [edi + uie.text]
-        mov     bl, 0
-        call    d_text
-        ret
-
-; Флажок: вдавленный белый квадрат 13 × 13 (держат — серый), галочка,
-; текст справа; в фокусе — пунктир вокруг текста
-;
-;   ┌───────────┐
-;   │ ┌───────┐ │        квадрат: WB_SUNKEN, внутри 9 × 9 белое
-;   │ │      ▪│ │        галочка 7 × 7: семь столбцов по 3 точки
-;   │ │▪   ▪▪▪│ │
-;   │ │▪▪ ▪▪▪ │ │ Текст
-;   │ │▪▪▪▪▪  │ │
-;   │ │ ▪▪▪   │ │
-;   │ └───────┘ │
-;   └───────────┘
-draw_checkbox:
-        mov     eax, [edi + uie.x]      ; квадрат: слева, посередине по высоте
-        mov     edx, [edi + uie.h]
-        sub     edx, BOX
-        sar     edx, 1
-        add     edx, [edi + uie.y]
-        push    eax
-        push    edx
-        add     eax, 2
-        add     edx, 2
-        mov     ecx, BOX - 4
-        mov     esi, BOX - 4
-        mov     bl, 15
-        call    ui_pressed
-        jne     .inside
-        mov     bl, UI_FACE
-.inside:
-        call    d_fill
+        pop     esi
         pop     edx
-        pop     eax
-        mov     ecx, BOX
-        mov     esi, BOX
-        mov     bl, WB_SUNKEN
-        call    d_bevel
-..@draw_checkbox.mark:
-        cmp     dword [edi + uie.value], 0
-        je      .text
-        push    eax                     ; галочка: столбец c — 3 точки,
-        push    edx                     ; начиная со строки check_top[c]
-        add     eax, 3
-        add     edx, 3
-        xor     ecx, ecx
-.mark:
-        push    edx
-        movzx   esi, byte [check_top + ecx]
-        add     edx, esi
-        lea     esi, [edx + 2]
-        push    ecx
-        mov     ecx, eax
-        mov     bl, 0
-        call    d_line                  ; (EAX, EDX) — (ECX, ESI)
-        pop     ecx
-        pop     edx
-        inc     eax
-        inc     ecx
-        cmp     ecx, 7
-        jb      .mark
-        pop     edx
-        pop     eax
-.text:
-        add     eax, BOX + BOX_GAP
-        mov     edx, [edi + uie.h]
-        sub     edx, PF_H
-        sar     edx, 1
-        add     edx, [edi + uie.y]
-        lea     esi, [edi + uie.text]
-        mov     bl, 0
-        call    d_text
-        cmp     dword [ui_dfocus], 0
-        je      .done
-..@draw_checkbox.focus:
-        push    eax
-        call    d_width                 ; рамка фокуса — вокруг текста
-        mov     ecx, eax
-        pop     eax
-        sub     eax, 2
-        add     ecx, 4
-        dec     edx
-        mov     esi, PF_H + 2
-        mov     bl, 0
-        call    d_focus
-.done:
-        ret
-
-; --- Команды рисования в окно ui_dwin ---------------------------------------
-; d_fill, d_frame, d_bevel, d_focus: EAX = x, EDX = y, ECX = ширина,
-; ESI = высота, BL = цвет или вид; d_line: (EAX, EDX) — (ECX, ESI).
-; Регистры сохраняются; результат SYS_WIN_DRAW — в ui_dres
-d_fill:
-        mov     dword [ui_wd + wdraw.op], WD_FILL
-        jmp     d_rect
-d_frame:
-        mov     dword [ui_wd + wdraw.op], WD_FRAME
-        jmp     d_rect
-d_bevel:
-        mov     dword [ui_wd + wdraw.op], WD_BEVEL
-        jmp     d_rect
-d_focus:
-        mov     dword [ui_wd + wdraw.op], WD_FOCUS
-        jmp     d_rect
-d_line:
-        mov     dword [ui_wd + wdraw.op], WD_LINE
-d_rect:
-        mov     [ui_wd + wdraw.x], eax
-        mov     [ui_wd + wdraw.y], edx
-        mov     [ui_wd + wdraw.w], ecx
-        mov     [ui_wd + wdraw.h], esi
-d_send:
-        push    eax
-        push    ebx
-        push    ecx
-        movzx   ebx, bl
-        mov     [ui_wd + wdraw.color], ebx
-        mov     ebx, [ui_dwin]
-        mov     ecx, ui_wd
-        SYSCALL SYS_WIN_DRAW
-        mov     [ui_dres], eax
         pop     ecx
         pop     ebx
-        pop     eax
         ret
 
-; d_text: EAX = x, EDX = y, ESI -> строка UTF-8, BL = цвет; без фона
-d_text:
-        mov     dword [ui_wd + wdraw.op], WD_PTEXT
-        mov     [ui_wd + wdraw.x], eax
-        mov     [ui_wd + wdraw.y], edx
-        mov     [ui_wd + wdraw.ptr], esi
-        mov     dword [ui_wd + wdraw.color2], WD_TRANSPARENT
-        jmp     d_send
-
-; d_width: ESI -> строка -> EAX = ширина пропорциональным шрифтом
-d_width:
-        mov     dword [ui_wd + wdraw.op], WD_PTEXT_W
-        mov     [ui_wd + wdraw.ptr], esi
-        call    d_send
-        mov     eax, [ui_dres]
+; str_len: ESI -> строка -> EAX = длина
+str_len:
+        xor     eax, eax
+.next:
+        cmp     byte [esi + eax], 0
+        je      .done
+        inc     eax
+        jmp     .next
+.done:
         ret
 
-; Галочка: первая строка каждого из 7 столбцов (в каждом — 3 точки)
-check_top       db 2, 3, 4, 3, 2, 1, 0
+%include "draw.inc.asm"
 
 ; ============================================================================
 ;  Данные — по ULIB_DATA, свои у каждого процесса
@@ -1148,9 +1332,15 @@ ulib_bss_start:
         alignb  4
 ui_elems        resb UI_MAX * uie_size
 ui_wins         resb UI_MAX_WIN * uiw_size
+ui_items        resb UI_ITEMS * uii_size ; строки всех списков
 ui_capture      resd 1                  ; номер элемента, который держат мышью
 ui_dwin         resd 1                  ; окно для d_*
 ui_dfocus       resd 1                  ; рисуемый элемент — в фокусе
 ui_dres         resd 1                  ; результат последней команды d_*
+ui_ddis         resd 1                  ; рисуемый элемент недоступен
+ui_dframe       resd 1                  ; кнопке — чёрная рамка
+ui_dtext        resd 1                  ; строка списка / x курсора поля
 ui_wd           resb wdraw_size
+ui_tmp          resb UI_TEXT_MAX        ; начало текста поля (ширина до курсора)
+ui_img          resb ROUND * ROUND      ; картинка переключателя
 ulib_bss_end:

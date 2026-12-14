@@ -230,6 +230,7 @@ Colours: 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 brown, 7 light gr
 | `WD_PTEXT_W` 7 | only measure: EAX = width of the UTF-8 string at .ptr, nothing drawn |
 | `WD_BEVEL` 8 | Win98-style 3D border x,y,w,h; .color = kind: `WB_RAISED` 0 (button), `WB_PRESSED` 1, `WB_SUNKEN` 2 (input field), `WB_WINDOW` 3, `WB_THIN` 4 (1-px sunken). Draws the 2-px EDGES ONLY — fill the inside yourself first (light grey 7 for buttons, as the kernel does). Unknown kind: nothing drawn |
 | `WD_FOCUS` 9 | dotted focus rectangle x,y,w,h (pixels with even x+y), colour .color |
+| `WD_CLIP` 10 | window clip rectangle x,y,w,h for ALL following commands of this window (state, not per command); w or h ≤ 0 removes it |
 
 Clipped to the client area. Text: 8 px per char, 16 px per line.
 
@@ -426,6 +427,18 @@ The library is already in every process; nothing to include beyond `lib.inc.asm`
 | `call [ui_set_text]` | EAX = id, ESI → UTF-8 (≤ 47 bytes, cut at a char boundary) | 0 |
 | `call [ui_focus]` | EAX = id (button/checkbox) | 0 / `-E_INVAL` |
 | `call [ui_destroy_win]` | EBX = window id | call BEFORE `win_destroy` |
+| `call [ui_enable]` | EAX = id, EDX = 1 / 0 | disabled: grey, ignores mouse/keys, skipped by Tab |
+| `call [ui_set_default]` | EAX = button id | Enter presses it unless another button has focus |
+| `call [ui_get_text]` | EAX = id, EDI → buffer, ECX = size (0 = just length) | length copied (cut at a UTF-8 char boundary) |
+| `call [ui_list_add]` / `[ui_list_clear]` | EAX = list id (/ ESI → UTF-8, ≤ 39 bytes) | row index / 0; ≤ 128 rows per process |
+| `call [ui_list_text]` | EAX = list, EDX = row, EDI → buffer, ECX = size | length / `-E_INVAL` |
+
+Element types: `UI_BUTTON` 1, `UI_LABEL` 2, `UI_CHECKBOX` 3, `UI_EDIT` 4 (single line,
+≤ 63 bytes, ASCII typing; `WE_CHANGED` data = length on every edit), `UI_LIST` 5
+(`WE_CHANGED` data = selected row, `WE_COMMAND` on double click; value `UI_NONE` = -1 = no
+selection), `UI_RADIO` 6 (value = `UI_GROUP(n) | checked`; one checked per group and
+window; arrows move inside the group). `ui_get`: checkbox/radio 0/1, list = row, edit =
+text length.
 
 All preserve registers except EAX. `WE_COMMAND` 32 / `WE_CHANGED` 33: `.x` (`wevent.elem`)
 = element id, `.y` (`wevent.how`) = `UI_BY_MOUSE` 0 / `UI_BY_KEY` 1. The library consumes
@@ -464,7 +477,7 @@ Space, Enter-on-button. Labels never take events. Full example: `user/controls.a
    chars).
 4. Optional: built into the kernel (works without disk) — add `<name>` to
    `PROGRAM_LIST` in `kernel/progs.inc.asm`. Not needed for normal programs.
-5. Run `make test` if you touched anything outside `user/` (kernel self-test, 413 tests,
+5. Run `make test` if you touched anything outside `user/` (kernel self-test, 416 tests,
    must print `SELFTEST PASSED`).
 
 ## 7. Autonomous testing (QEMU, no display)

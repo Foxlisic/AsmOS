@@ -1887,6 +1887,7 @@ step  @ptext     "WD_PTEXT (шаг 21): ширина строки (pf_width) —
 call  cv_ptext   "Нарисовать пропорциональным шрифтом"
 step  @bevel     "WD_BEVEL (шаг 22): объёмная рамка, вид WB_* — в поле color"
 call  cv_bevel   "Края рамки"
+step  @clip      "Отсечение окна (шаг 24): WD_CLIP — запомнить в win.clip_* (w или h ≤ 0 — снять); иначе — cv_set_clip перед командой"
 step  @focus     "WD_FOCUS (шаг 23): рамка фокуса — cv_dotframe, точки с чётной x + y"
 step  .dirty     "Прямоугольник рисунка — в экранные координаты, грязный"
 ret   "CF = 0; EAX = 0 или ширина строки (WD_PTEXT_W — только ширина, без рисования)"
@@ -2139,90 +2140,174 @@ end
 #  Библиотека USER — ulib/user.asm (шаг 23)
 # ============================================================================
 proc ulib - - "Библиотека USER — элементы интерфейса"
-| Код кольца 3 в каждом процессе: ULIB_BASE — код (общий), ULIB_DATA — данные (свои). Вызовы — через таблицу в заголовке образа: call [ui_create] (include/ui.inc.asm).
+| Код кольца 3 в каждом процессе: ULIB_BASE — код (общий), ULIB_DATA — данные (свои). Вызовы — через таблицу в заголовке образа: call [ui_create] (include/ui.inc.asm). Шаг 23 — кнопка, надпись, флажок; шаг 24 — поле, список, переключатели, недоступные элементы, кнопка по умолчанию.
 call  lib_create "ui_create — новый элемент"
-call  lib_event "ui_event — событие окна: сначала библиотеке"
-call  ulib_draw  "draw_elem — нарисовать элемент"
-call  copy_text "copy_text — текст элемента"
+call  lib_event  "ui_event — событие окна: сначала библиотеке"
+call  draw_elem  "draw_elem — нарисовать элемент"
+call  lib_enable "ui_enable — доступен / недоступен"
+call  copy_str   "copy_str — строка с обрезкой по символу"
 end
 
 proc lib_create ulib/user.asm lib_create "ui_create — новый элемент"
-check @check     "Тип 1..3, ширина и высота > 0?" fail=.inval "−E_INVAL"
-loop  .slot      "Свободное место в ui_elems (32)" 
+check @check     "Тип 1..6, ширина и высота > 0?" fail=.inval "−E_INVAL"
+loop  .slot      "Свободное место в ui_elems (32)"
 step  .have_slot "Окно — в списке окон (win_find_or_add), иначе −E_NOMEM"
-step  @fill      "Записать поля; значение — 0 / 1; текст — copy_text"
-check @focus     "У окна ещё нет фокуса и элемент его принимает (кнопка, флажок)?" else=.draw "фокус не трогать"
+step  @fill      "Запись с нуля, поля; текст — copy_text (у поля: длина, курсор в конце)"
+step  @value     "Значение: флажок 0 / 1; переключатель — группа из битов 8..15; список — UI_NONE"
+call  radio_select "Выбранный переключатель — остальные в группе сняты"
+check @focus     "У окна ещё нет фокуса и элемент его принимает?" else=.draw "фокус не трогать"
 step  .draw      "Нарисовать (draw_elem); окна нет — место освободить, −E_BADWIN"
 ret   "EAX = номер элемента"
+end
+
+proc lib_enable ulib/user.asm lib_enable "ui_enable — доступен / недоступен"
+step  lib_enable "UIE_DISABLED снять"
+step  @disable   "Недоступен: флаг; захват сбросить; был в фокусе — фокус следующему (next_focus)"
+ret   "перерисовать; EAX = 0"
 end
 
 proc lib_event ulib/user.asm lib_event "ui_event — событие окна: сначала библиотеке"
 | Вход — событие в буфере программы. EAX = 1 — событие программе (может быть заменено на WE_COMMAND / WE_CHANGED), 0 — забрала библиотека.
 step  @dispatch  "По типу события; остальные — программе (ev_pass)"
 step  ev_active  "WE_FOCUS / WE_BLUR: окно активно — рамка фокуса видна; элемент в фокусе перерисовать; событие — программе"
-check @ev_down.capture "WE_MOUSE_DOWN левой, захвата нет, под указателем кнопка или флажок?" else=ev_pass "событие — программе"
-step  ev_down    "Захват, элемент вдавлен (UIE_PRESSED | UIE_HOT), фокус ему; событие забрано"
-step  ev_move    "WE_MOUSE_MOVE при захвате: UIE_HOT — указатель над элементом; изменилось — перерисовать"
+check @ev_down.capture "WE_MOUSE_DOWN левой, захвата нет, под указателем доступный элемент (не надпись)?" else=ev_pass "событие — программе"
+step  ev_down    "Захват, фокус ему. Кнопка, флажок, переключатель — вдавлены"
+call  edit_click "Поле — курсор к месту щелчка"
+call  list_click "Список — выбрать строку; двойной щелчок — WE_COMMAND"
+step  ev_move    "WE_MOUSE_MOVE при захвате: UIE_HOT — указатель над элементом"
 check @ev_up.over "WE_MOUSE_UP левой при захвате: отпустили над элементом?" else=ev_take "ничего; элемент снова выпуклый"
-call  ulib_activate "Нажать элемент (UI_BY_MOUSE)"
-check ev_key     "WE_KEY: Tab?" else=@ev_key.press "Пробел — элементу в фокусе, Enter — кнопке в фокусе: нажать (UI_BY_KEY)"
-step  @ev_key.tab "Tab — следующий, Shift+Tab — предыдущий (next_focus, по кругу); событие забрано"
+call  activate   "Нажать элемент (UI_BY_MOUSE)"
+step  ev_wheel   "WE_WHEEL над списком — прокрутка (list_scroll)"
+check ev_key     "WE_KEY: Tab?" else=@ev_key.enter "Дальше — Enter"
+step  @ev_key.tab "Tab — следующий, Shift+Tab — предыдущий (next_focus: tab_stop, по кругу); событие забрано"
+step  @ev_key.enter "Enter — кнопка в фокусе или по умолчанию (enter_target): нажать"
+call  edit_key   "Фокус у поля — ввод, курсор"
+call  list_key   "Фокус у списка — стрелки"
+step  @ev_key.radio "Фокус у переключателя — стрелки по группе (radio_move): фокус и выбор"
+step  @ev_key.press "Пробел — кнопке, флажку, переключателю: нажать (UI_BY_KEY)"
 ret   "EAX = 1 / 0"
 end
 
-proc ulib_activate ulib/user.asm activate "activate — нажать элемент"
-step  activate   "Кнопка: событие → WE_COMMAND, data = 0"
-step  .fill      "Флажок: значение ^= 1, событие → WE_CHANGED, data = значение; .x — номер, .y — чем (UI_BY_*); перерисовать"
-ret   "возврат"
+proc activate ulib/user.asm activate "activate — нажать элемент"
+step  activate   "Кнопка: WE_COMMAND, data = 0"
+step  @radio     "Переключатель: уже выбран — CF = 1, события нет; иначе radio_select, WE_CHANGED, data = 1"
+step  .checkbox  "Флажок: значение ^= 1, WE_CHANGED, data = значение"
+step  .post      "rewrite: событие в буфере программы — событие элемента (.x — номер, .y — чем); перерисовать"
+ret   "CF = 0"
 end
 
-proc ulib_draw ulib/user.asm draw_elem "draw_elem — нарисовать элемент"
-step  draw_elem  "В фокусе ли: окно активно и uiw.focus = этот элемент"
-step  .no_focus  "Фон UI_FACE на весь прямоугольник (результат — ошибка окна)"
+proc radio_select ulib/user.asm radio_select "radio_select — выбрать переключатель"
+loop  .next      "Переключатели того же окна и той же группы (same_group): выбранные — снять, перерисовать"
+ret   "этот — выбран, перерисовать"
+end
+
+proc tab_stop ulib/user.asm tab_stop "tab_stop — останавливается ли Tab"
+check tab_stop   "Принимает фокус (доступен, не надпись)?" fail=.done "нет"
+check @group     "Переключатель, не выбранный?" else=.yes "да"
+loop  .scan      "Группа: выбран другой — нет; никто не выбран — да только первому доступному"
+ret   "CF = 0 — да"
+end
+
+proc draw_elem ulib/draw.inc.asm draw_elem "draw_elem — нарисовать элемент"
+step  @focus     "В фокусе ли (окно активно); рамка кнопки: фокус или по умолчанию, если фокус не у другой кнопки"
+step  .no_focus  "Отсечение — по элементу (WD_CLIP); фон UI_FACE (результат — ошибка окна)"
 call  draw_button "Кнопка"
 call  draw_checkbox "Флажок"
+call  draw_radio "Переключатель"
+call  draw_edit  "Поле"
+call  draw_list  "Список"
 step  draw_label "Надпись: текст слева, посередине по высоте"
-ret   "EAX = результат первой команды"
+ret   "отсечение снять; EAX = результат первой команды"
 end
 
-proc draw_button ulib/user.asm draw_button "draw_button — кнопка"
-step  @edge      "В фокусе — чёрная рамка, объём внутри неё"
+proc draw_button ulib/draw.inc.asm draw_button "draw_button — кнопка"
+step  @edge      "Фокус или по умолчанию — чёрная рамка, объём внутри неё"
 step  .bevel     "WB_RAISED; держат и указатель над ней — WB_PRESSED"
-step  .text      "Текст посередине (вдавлена — на точку правее и ниже)"
+step  .text      "Текст посередине (вдавлена — на точку правее и ниже); недоступна — «с тенью» (d_label)"
 step  @focus     "В фокусе — пунктир WD_FOCUS на 4 точки внутри"
 ret   "возврат"
 end
 
-proc draw_checkbox ulib/user.asm draw_checkbox "draw_checkbox — флажок"
-step  draw_checkbox "Квадрат 13 × 13: WB_SUNKEN, внутри белый (держат — серый)"
+proc draw_checkbox ulib/draw.inc.asm draw_checkbox "draw_checkbox — флажок"
+step  draw_checkbox "Квадрат 13 × 13: WB_SUNKEN, внутри белый (держат, недоступен — серый)"
 loop  @mark      "Значение 1 — галочка: 7 столбцов по 3 точки (check_top)"
-step  .text      "Текст справа от квадрата"
-step  @focus     "В фокусе — пунктир вокруг текста"
+step  box_text   "Текст справа"
+step  @box_text.focus "В фокусе — пунктир вокруг текста"
 ret   "возврат"
 end
 
-proc copy_text ulib/user.asm copy_text "copy_text — текст элемента"
-loop  .copy      "До UI_TEXT_MAX − 1 = 47 байт"
+proc draw_radio ulib/draw.inc.asm draw_radio "draw_radio — переключатель"
+step  @dot       "Цвета: середина (inner_color), точка — только у выбранного"
+loop  .pixel     "Шаблон radio_pic 12 × 12: буква -> цвет, в ui_img"
+step  .blit      "WD_BLIT картинки; текст и фокус — как у флажка (box_text)"
+ret   "возврат"
+end
+
+proc edit_key ulib/edit.inc.asm edit_key "edit_key — клавиша полю"
+check @keys      "Backspace, Delete, ←, →, Home, End?" else=@insert "Символ 20h..7Eh — вставить у курсора (edit_insert); иначе — программе"
+step  .cmd       "←, → — к границе символа UTF-8 (prev_pos, next_pos); Home, End — к началу, концу; событие забрано"
+step  @backspace "Backspace — символ перед курсором, Delete — за ним (edit_delete)"
+step  .changed   "Текст изменился — WE_CHANGED, data = длина"
+ret   "ev_pass / ev_take"
+end
+
+proc edit_click ulib/edit.inc.asm edit_click "edit_click — курсор к месту щелчка"
+loop  .next      "Границы символов по порядку: ширина начала текста (prefix_width) ≥ x?"
+step  .found     "Ближе эта граница или прежняя"
+ret   "курсор; перерисовать"
+end
+
+proc draw_edit ulib/edit.inc.asm draw_edit "draw_edit — поле"
+step  draw_edit  "WB_SUNKEN, внутри белое (недоступно — серое); отсечение — внутри рамки"
+step  @scroll    "Сдвиг текста: курсор правее края или левее — сдвинуть; текст короче — убрать пустоту справа"
+step  .text      "Текст со сдвигом"
+step  @caret     "В фокусе — курсор: черта во всю высоту строки"
+ret   "возврат"
+end
+
+proc list_click ulib/list.inc.asm list_click "list_click — щелчок по списку"
+step  list_click "Строка под указателем = (y − верх − 2) / 13 + первая видимая; ниже последней — забрать"
+check @double    "Это выбранная строка?" else=.select "Выбрать, показать (list_show), WE_CHANGED"
+step  .take      "Двойной щелчок (WEV_CLICKS = 2) — WE_COMMAND; одинарный — забрать"
+ret   "CF = 0 — событие заменено"
+end
+
+proc list_key ulib/list.inc.asm list_key "list_key — клавиша списку"
+check @keys      "↑ ↓ Home End PgUp PgDn?" fail=.up "Нет — программе (ev_pass)"
+step  .clamp     "Новая строка — в пределах [0, строк − 1]; ничего не было выбрано — первая"
+step  .in_range  "Изменилась — выбрать, показать, WE_CHANGED; иначе забрать"
+ret   "ev_pass / ev_take"
+end
+
+proc draw_list ulib/list.inc.asm draw_list "draw_list — список"
+step  draw_list  "WB_SUNKEN, внутри белое; отсечение — внутри рамки"
+loop  @rows      "Видимые строки с первой (scroll): выбранная — синяя полоса, текст белый"
+step  @focus     "В фокусе — пунктир вокруг выбранной (или первой видимой)"
+ret   "возврат"
+end
+
+proc copy_str ulib/user.asm copy_str "copy_str — строка с обрезкой по символу"
+loop  .copy      "До размера буфера − 1"
 check @utf8      "Обрезано?" else=.end "как есть"
 step  .back      "Назад по байтам продолжения (10xxxxxx) до начального байта"
 step  .need      "Символ влез целиком (по начальному байту: 2, 3, 4 байта)? Нет — убрать его"
-ret   "нуль в конце"
+ret   "EAX = длина"
 end
 
 proc user_uitest user/uitest.asm start "uitest — проверка библиотеки USER"
 | Запускает самопроверка ядра: щелчки и клавиши — она же (wm_mouse, wm_key).
 step  start      "Заголовок библиотеки; неверные описания — −E_INVAL, чужое окно — −E_BADWIN"
-step  .win_ok    "Окно 220 × 120: OK, надпись, флажок, Cancel — номера 1..4; ui_get / ui_set; обрезка текста"
-loop  .next      "События по таблице expect: WE_CHANGED, WE_COMMAND (мышь и клавиши), WE_KEY, щелчок по надписи, WE_CLOSE"
-halt  .all       "ui_destroy_win, win_destroy, SYS_EXIT(0)"
+step  .win_ok    "Окно 300 × 200: 9 элементов всех типов; значения, текст (обрезка), список, группа, недоступный, по умолчанию"
+loop  .next      "События по таблице expect: кнопки, флажок, поле, список, переключатели, Tab, Enter, WE_CLOSE"
+halt  .all       "Итоговые значения; ui_destroy_win, win_destroy, SYS_EXIT(0)"
 end
 
 proc user_controls user/controls.asm start "controls — пример библиотеки USER"
-step  start      "Окно 280 × 150, серый фон; надпись, «Ещё», «Сброс», два флажка, «Закрыть» (UI_NEW)"
+step  start      "Окно 360 × 215, серый фон; надпись, поле, «Добавить» (по умолчанию), список, «Очистить», флажок, три переключателя, «Закрыть» (UI_NEW)"
 loop  .loop      "win_wait"
 step  @dispatch  "ui_event — сначала библиотеке; 0 — дальше ждать"
-step  .command   "WE_COMMAND: «Ещё» — счётчик + 1, «Сброс» — 0 (ui_set_text надписи); «Закрыть» — выход"
-step  .changed   "WE_CHANGED: квадрат заново (ui_get флажков)"
+step  .command   "WE_COMMAND: «Добавить» / Enter — текст поля в список; «Очистить»; двойной щелчок по строке — в поле; «Закрыть» — выход"
+step  .changed   "WE_CHANGED: квадрат заново (флажок — виден ли, переключатели — цвет)"
 step  .resize    "WE_RESIZE: фон, квадрат, ui_paint"
 halt  .close     "WE_CLOSE: ui_destroy_win, win_destroy, SYS_EXIT(0)"
 end

@@ -119,6 +119,11 @@ struc win
 .save_w     resd 1
 .save_h     resd 1
 .lost       resd 1                      ; потеряно событий подряд (шаг 20)
+.clip_x0    resd 1                      ; отсечение WD_CLIP (шаг 24): в рабочей
+.clip_y0    resd 1                      ; области, x1/y1 не включая; clip_on = 0 —
+.clip_x1    resd 1                      ; вся рабочая область
+.clip_y1    resd 1
+.clip_on    resd 1
 .title      resb WM_TITLE_LEN
 .queue      resb WM_QUEUE * wevent_size
 endstruc
@@ -580,6 +585,20 @@ wm_draw:
         call    cv_init
         pop     eax
         mov     [wm_draw_win], esi
+..@wm_draw.clip:
+        cmp     eax, WD_CLIP            ; WD_CLIP — запомнить, не рисовать
+        je      .clip
+        cmp     dword [esi + win.clip_on], 0
+        je      .no_clip
+        push    eax                     ; отсечение окна (шаг 24)
+        mov     eax, [esi + win.clip_x0]
+        mov     edx, [esi + win.clip_y0]
+        mov     ecx, [esi + win.clip_x1]
+        mov     esi, [esi + win.clip_y1]
+        call    cv_set_clip
+        pop     eax
+        mov     esi, [wm_draw_win]
+.no_clip:
         mov     bl, [edi + wdraw.color]
         and     bl, 15
 ..@wm_draw.dispatch:
@@ -661,6 +680,27 @@ wm_draw:
         call    .rect_args
         call    cv_bevel
         jmp     .dirty_rect
+.clip:                                  ; отсечение (шаг 24): w или h ≤ 0 —
+        mov     dword [esi + win.clip_on], 0 ; снять
+        mov     eax, [edi + wdraw.w]
+        mov     edx, [edi + wdraw.h]
+        test    eax, eax
+        jle     .clip_done
+        test    edx, edx
+        jle     .clip_done
+        add     eax, [edi + wdraw.x]
+        add     edx, [edi + wdraw.y]
+        mov     [esi + win.clip_x1], eax
+        mov     [esi + win.clip_y1], edx
+        mov     eax, [edi + wdraw.x]
+        mov     [esi + win.clip_x0], eax
+        mov     eax, [edi + wdraw.y]
+        mov     [esi + win.clip_y0], eax
+        mov     dword [esi + win.clip_on], 1
+.clip_done:
+        popad
+        clc
+        ret
 ..@wm_draw.focus:
 .focus:                                 ; рамка фокуса (шаг 23)
         call    .rect_args
@@ -695,7 +735,7 @@ wm_draw:
         ret
         align   4
 .ops:   dd      .fill, .frame, .line, .pixel, .text, .blit, .ptext, .ptext_w
-        dd      .bevel, .focus
+        dd      .bevel, .focus, .clip
 %if ($ - .ops) / 4 != WD_COUNT
 %error "wm_draw: таблица .ops не совпадает с WD_COUNT"
 %endif

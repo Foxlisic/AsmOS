@@ -555,7 +555,7 @@ DISK_SECTORS_EXPECTED equ 32 * 16 * 63  ; геометрия образа из M
 ST_ATA_FAKE_IO      equ 0x1E8           ; третий канал IDE: в QEMU пуст
 SECT_PER_CLUS_EXPECTED equ 4            ; из Makefile
 MANY_FILES_EXPECTED equ 100             ; из Makefile
-ST_FS_BUF           equ 128 * 1024      ; больше KERNEL.SYS
+ST_FS_BUF           equ 192 * 1024      ; больше KERNEL.SYS (с самопроверкой)
 ST_FSW_PATCH_AT     equ 1000            ; перезапись середины большого файла
 ST_FSW_PATCH_LEN    equ 3000
 ST_FSW_TRUNC        equ 5000            ; усечение

@@ -1,23 +1,31 @@
 ; ============================================================================
 ;  AsmOS — user/controls.asm
-;  Пример библиотеки USER (шаг 23): кнопки, надписи, флажки, фокус
-;  клавиатуры. «Ещё» прибавляет к счётчику, «Сброс» обнуляет; флажки
-;  показывают квадрат и красят его; «Закрыть» и × — выход. Tab / Shift+Tab
-;  — по элементам, пробел и Enter — нажать. Только на диске
-;  (/BIN/CONTROLS.EXE), в меню «Пуск» — Controls.
+;  Пример библиотеки USER (шаги 23–24): все элементы.
+;
+;     Имя: [поле_____________] [Добавить]   ← кнопка по умолчанию (Enter)
+;     ┌список───────────────┐ [Очистить]    ← недоступна, пока список пуст
+;     │                     │        ┌──┐
+;     └─────────────────────┘        │  │   квадрат: флажок — виден ли,
+;     Строк: 0                       └──┘   переключатели — цвет
+;     [x] Показать квадрат
+;     (•) Синий  ( ) Красный  ( ) Зелёный          [Закрыть]
+;
+;  «Добавить» (или Enter в поле) — текст поля в список; двойной щелчок по
+;  строке — обратно в поле. Tab / Shift+Tab — по элементам. Только на
+;  диске (/BIN/CONTROLS.EXE), в меню «Пуск» — Controls.
 ; ============================================================================
 %include "lib.inc.asm"
 %include "win.inc.asm"
 
-W               equ 280                 ; рабочая область
-H               equ 150
-SQ_X            equ 190                 ; квадрат
-SQ_Y            equ 50
-SQ_SIZE         equ 60
+W               equ 360                 ; рабочая область
+H               equ 215
+SQ_X            equ 300                 ; квадрат
+SQ_Y            equ 80
+SQ_SIZE         equ 40
 
 start:
         mov     eax, 60
-        mov     edx, 70
+        mov     edx, 60
         mov     ecx, W
         mov     esi, H
         mov     edi, title
@@ -25,20 +33,31 @@ start:
         test    eax, eax
         js      .fail
         call    background
-        UI_NEW  UI_LABEL, 12, 12, 160, 16, s_count0, 0
-        mov     [l_count], eax
-        UI_NEW  UI_BUTTON, 12, 36, 75, 23, s_more, 0
-        mov     [b_more], eax
-        UI_NEW  UI_BUTTON, 95, 36, 75, 23, s_reset, 0
-        mov     [b_reset], eax
-        UI_NEW  UI_CHECKBOX, 12, 72, 160, 17, s_show, 1
+        UI_NEW  UI_LABEL, 12, 14, 40, 16, s_name, 0
+        UI_NEW  UI_EDIT, 52, 12, 150, 21, 0, 0
+        mov     [e_name], eax
+        UI_NEW  UI_BUTTON, 210, 11, 80, 23, s_add, 0
+        mov     [b_add], eax
+        call    [ui_set_default]
+        UI_NEW  UI_LIST, 12, 42, 190, 90, 0, 0
+        mov     [l_names], eax
+        UI_NEW  UI_BUTTON, 210, 42, 80, 23, s_clear, 0
+        mov     [b_clear], eax
+        UI_NEW  UI_LABEL, 12, 138, 190, 16, s_rows0, 0
+        mov     [l_rows], eax
+        UI_NEW  UI_CHECKBOX, 12, 160, 150, 17, s_show, 1
         mov     [c_show], eax
-        UI_NEW  UI_CHECKBOX, 12, 94, 160, 17, s_red, 0
-        mov     [c_red], eax
+        UI_NEW  UI_RADIO, 12, 182, 70, 17, s_blue, UI_GROUP(1) | 1
+        mov     [r_blue], eax
+        UI_NEW  UI_RADIO, 85, 182, 80, 17, s_red, UI_GROUP(1)
+        mov     [r_red], eax
+        UI_NEW  UI_RADIO, 170, 182, 85, 17, s_green, UI_GROUP(1)
+        mov     [r_green], eax
         UI_NEW  UI_BUTTON, W - 87, H - 33, 75, 23, s_close, 0
         mov     [b_close], eax
         test    eax, eax
         js      .fail
+        call    rows                    ; «Очистить» — недоступна
         call    square
 .loop:
         mov     edx, -1
@@ -64,18 +83,48 @@ start:
         movzx   eax, word [wev + wevent.elem]
         cmp     eax, [b_close]
         je      .close
-        cmp     eax, [b_reset]
-        je      .reset
-        cmp     eax, [b_more]
+        cmp     eax, [b_add]
+        je      .add
+        cmp     eax, [b_clear]
+        je      .clear
+        cmp     eax, [l_names]
         jne     .loop
-        inc     dword [count]
-        call    show_count
+        ; двойной щелчок по строке — её текст в поле
+        mov     eax, [l_names]
+        mov     edx, [wev + wevent.data]
+        mov     edi, text
+        mov     ecx, UI_TEXT_MAX
+        call    [ui_list_text]
+        mov     eax, [e_name]
+        mov     esi, text
+        call    [ui_set_text]
         jmp     .loop
-.reset:
-        mov     dword [count], 0
-        call    show_count
+.add:                                   ; текст поля — строкой в список
+        mov     eax, [e_name]
+        mov     edi, text
+        mov     ecx, UI_ITEM_MAX
+        call    [ui_get_text]
+        test    eax, eax
+        jz      .loop                   ; пусто — нечего
+        mov     eax, [l_names]
+        mov     esi, text
+        call    [ui_list_add]
+        mov     edx, eax                ; новую — выбрать (видна)
+        mov     eax, [l_names]
+        call    [ui_set]
+        mov     eax, [e_name]
+        mov     esi, s_empty
+        call    [ui_set_text]
+        call    rows
         jmp     .loop
-.changed:                               ; любой флажок — квадрат заново
+.clear:
+        mov     eax, [l_names]
+        call    [ui_list_clear]
+        call    rows
+        mov     eax, [e_name]           ; кнопка стала недоступна — фокус
+        call    [ui_focus]              ; полю
+        jmp     .loop
+.changed:                               ; флажок или переключатель — квадрат
         call    square
         jmp     .loop
 .resize:                                ; новый буфер: фон, своё, элементы
@@ -102,7 +151,38 @@ background:
         call    wd_fill
         ret
 
-; square: квадрат во вдавленной рамке; флажки — виден ли и какого цвета
+; rows: «Строк: N»; «Очистить» доступна, только если строки есть
+rows:
+        mov     eax, [l_names]          ; сколько строк: последняя + 1
+        mov     edi, text
+        xor     ecx, ecx
+        xor     edx, edx
+.count:
+        push    edx
+        call    [ui_list_text]
+        pop     edx
+        test    eax, eax
+        js      .counted
+        inc     edx
+        mov     eax, [l_names]
+        jmp     .count
+.counted:
+        push    edx
+        call    str_begin
+        mov     esi, s_rows
+        call    str_add
+        mov     eax, [esp]
+        call    str_num
+        mov     eax, [l_rows]
+        mov     esi, sbuf
+        call    [ui_set_text]
+        pop     edx
+        mov     eax, [b_clear]
+        call    [ui_enable]             ; EDX = строк: 0 — недоступна
+        ret
+
+; square: квадрат во вдавленной рамке; флажок — виден ли, переключатели —
+; цвет
 square:
         mov     eax, SQ_X - 2
         mov     edx, SQ_Y - 2
@@ -115,12 +195,18 @@ square:
         mov     bl, 15                  ; не показывать — белое поле
         test    eax, eax
         jz      .fill
-        mov     eax, [c_red]
+        mov     bl, 1
+        mov     eax, [r_red]
         call    [ui_get]
-        mov     bl, 1                   ; синий или красный
+        test    eax, eax
+        jz      .not_red
+        mov     bl, 4
+.not_red:
+        mov     eax, [r_green]
+        call    [ui_get]
         test    eax, eax
         jz      .fill
-        mov     bl, 4
+        mov     bl, 2
 .fill:
         mov     eax, SQ_X
         mov     edx, SQ_Y
@@ -129,35 +215,31 @@ square:
         call    wd_fill
         ret
 
-; show_count: «Нажато: N» — в надпись
-show_count:
-        call    str_begin
-        mov     esi, s_count
-        call    str_add
-        mov     eax, [count]
-        call    str_num
-        mov     eax, [l_count]
-        mov     esi, sbuf
-        call    [ui_set_text]
-        ret
-
         section .data
 title           db 'Controls', 0
-s_count0        db 'Нажато: 0', 0
-s_count         db 'Нажато: ', 0
-s_more          db 'Ещё', 0
-s_reset         db 'Сброс', 0
+s_name          db 'Имя:', 0
+s_add           db 'Добавить', 0
+s_clear         db 'Очистить', 0
+s_rows0         db 'Строк: 0', 0
+s_rows          db 'Строк: ', 0
 s_show          db 'Показать квадрат', 0
+s_blue          db 'Синий', 0
 s_red           db 'Красный', 0
+s_green         db 'Зелёный', 0
 s_close         db 'Закрыть', 0
+s_empty         db 0
 
         section .bss
-count           resd 1
-l_count         resd 1
-b_more          resd 1
-b_reset         resd 1
+e_name          resd 1
+b_add           resd 1
+l_names         resd 1
+b_clear         resd 1
+l_rows          resd 1
 c_show          resd 1
-c_red           resd 1
+r_blue          resd 1
+r_red           resd 1
+r_green         resd 1
 b_close         resd 1
+text            resb UI_TEXT_MAX
 
         PE_END

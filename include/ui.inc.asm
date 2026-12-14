@@ -23,12 +23,13 @@
 
 ; --- Образ библиотеки --------------------------------------------------------
 ULIB_MAGIC      equ 'ULIB'
-ULIB_VERSION    equ 1
+ULIB_VERSION    equ 2   ; 1 — шаг 23; 2 — шаг 24: поле, список, переключатели,
+                        ; недоступные элементы, кнопка по умолчанию
 
 struc ulib_header
 .magic      resd 1      ; 'ULIB'
 .version    resd 1      ; ULIB_VERSION
-.count      resd 1      ; функций в таблице
+.count      resd 1      ; функций в таблице (по нему видно, какие есть)
 .data_size  resd 1      ; байт данных по ULIB_DATA (ядро отображает обнулёнными)
 .table      resd 0      ; таблица адресов функций (UI_FN_*)
 endstruc
@@ -44,7 +45,14 @@ UI_FN_SET       equ 5   ; EAX = номер, EDX = значение
 UI_FN_SET_TEXT  equ 6   ; EAX = номер, ESI -> текст
 UI_FN_FOCUS     equ 7   ; EAX = номер -> фокус клавиатуры ему
 UI_FN_DESTROY_WIN equ 8 ; EBX = окно -> убрать все его элементы
-UI_FN_COUNT     equ 9
+; --- шаг 24 ---
+UI_FN_ENABLE    equ 9   ; EAX = номер, EDX = 1 / 0 — доступен / недоступен
+UI_FN_SET_DEFAULT equ 10 ; EAX = номер кнопки -> кнопка по умолчанию окна
+UI_FN_GET_TEXT  equ 11  ; EAX = номер, EDI -> буфер, ECX = размер -> EAX = длина
+UI_FN_LIST_ADD  equ 12  ; EAX = номер списка, ESI -> строка -> EAX = номер строки
+UI_FN_LIST_CLEAR equ 13 ; EAX = номер списка -> строк нет
+UI_FN_LIST_TEXT equ 14  ; EAX = список, EDX = строка, EDI -> буфер, ECX = размер
+UI_FN_COUNT     equ 15
 
 ; Адреса ячеек таблицы: call [ui_create]
 ui_create       equ ULIB_BASE + ulib_header.table + UI_FN_CREATE * 4
@@ -56,15 +64,30 @@ ui_set          equ ULIB_BASE + ulib_header.table + UI_FN_SET * 4
 ui_set_text     equ ULIB_BASE + ulib_header.table + UI_FN_SET_TEXT * 4
 ui_focus        equ ULIB_BASE + ulib_header.table + UI_FN_FOCUS * 4
 ui_destroy_win  equ ULIB_BASE + ulib_header.table + UI_FN_DESTROY_WIN * 4
+ui_enable       equ ULIB_BASE + ulib_header.table + UI_FN_ENABLE * 4
+ui_set_default  equ ULIB_BASE + ulib_header.table + UI_FN_SET_DEFAULT * 4
+ui_get_text     equ ULIB_BASE + ulib_header.table + UI_FN_GET_TEXT * 4
+ui_list_add     equ ULIB_BASE + ulib_header.table + UI_FN_LIST_ADD * 4
+ui_list_clear   equ ULIB_BASE + ulib_header.table + UI_FN_LIST_CLEAR * 4
+ui_list_text    equ ULIB_BASE + ulib_header.table + UI_FN_LIST_TEXT * 4
 
 ; --- Элементы ----------------------------------------------------------------
 UI_BUTTON       equ 1   ; кнопка: WE_COMMAND
 UI_LABEL        equ 2   ; надпись: событий нет, фокуса нет
 UI_CHECKBOX     equ 3   ; флажок: WE_CHANGED, значение 0 / 1
-UI_TYPES        equ 4
+UI_EDIT         equ 4   ; поле ввода (шаг 24): WE_CHANGED на каждую правку,
+                        ; значение — длина текста в байтах
+UI_LIST         equ 5   ; список (шаг 24): WE_CHANGED — выбрана строка,
+                        ; WE_COMMAND — двойной щелчок; значение — номер строки
+UI_RADIO        equ 6   ; переключатель (шаг 24): в группе выбран один;
+                        ; значение 0 / 1
+UI_TYPES        equ 7
 
 UI_MAX          equ 32  ; элементов в процессе
-UI_TEXT_MAX     equ 48  ; байт текста с нулём (UTF-8)
+UI_TEXT_MAX     equ 64  ; байт текста с нулём (UTF-8); у поля ввода — 63 байта
+UI_ITEMS        equ 128 ; строк во всех списках процесса
+UI_ITEM_MAX     equ 40  ; байт строки списка с нулём
+UI_NONE         equ -1  ; у списка: ни одна строка не выбрана
 UI_FACE         equ 7   ; цвет фона под элементами (серый, как в Windows 98)
 
 ; Описание нового элемента для ui_create (координаты — в рабочей области)
@@ -76,8 +99,13 @@ struc uidesc
 .w          resd 1
 .h          resd 1
 .text       resd 1      ; -> текст UTF-8 (0 — без текста)
-.value      resd 1      ; флажок: начальное значение
+.value      resd 1      ; флажок: 0 / 1; список: выбранная строка (UI_NONE);
+                        ; переключатель: UI_GROUP(n) | 0 или 1
 endstruc
+
+; Переключатели с одинаковым номером группы в одном окне — одна группа:
+; UI_NEW UI_RADIO, x, y, w, h, текст, UI_GROUP(1) | 1   ; выбран
+%define UI_GROUP(n) ((n) << 8)
 
 ; --- События, которые создаёт библиотека -------------------------------------
 ; Поля — как у wevent: .type, .win; .x — номер элемента, .y — чем

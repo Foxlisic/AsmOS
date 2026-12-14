@@ -357,6 +357,44 @@ selftest_wm:
         or      esp, esp                ; ZF = 0: провал
 .draw_bad:
         ST_CHECK "drawing in a window buffer; overlap and title colours on screen"
+        ; Отсечение окна (шаг 24): WD_CLIP (10, 10) 5 × 5, заливка всего A —
+        ; закрашено только внутри; WD_CLIP с w = 0 — снято
+        mov     esi, [st_wm_a]
+        mov     edi, st_wdraw
+        mov     dword [edi + wdraw.op], WD_CLIP
+        mov     dword [edi + wdraw.x], 10
+        mov     dword [edi + wdraw.y], 10
+        mov     dword [edi + wdraw.w], 5
+        mov     dword [edi + wdraw.h], 5
+        call    wm_draw
+        mov     dword [edi + wdraw.op], WD_FILL
+        mov     dword [edi + wdraw.x], 0
+        mov     dword [edi + wdraw.y], 0
+        mov     dword [edi + wdraw.w], 100
+        mov     dword [edi + wdraw.h], 60
+        mov     dword [edi + wdraw.color], 2
+        call    wm_draw
+        mov     ebx, [esi + win.buf]    ; рабочая область A — 100 точек в строке
+        cmp     byte [ebx + 10 * 100 + 10], 2
+        jne     .wclip_bad
+        cmp     byte [ebx + 14 * 100 + 14], 2
+        jne     .wclip_bad
+        cmp     byte [ebx + 15 * 100 + 14], 4   ; под окном отсечения — прежнее
+        jne     .wclip_bad
+        cmp     byte [ebx + 10 * 100 + 9], 4    ; левее
+        jne     .wclip_bad
+        mov     dword [edi + wdraw.op], WD_CLIP
+        mov     dword [edi + wdraw.w], 0
+        call    wm_draw
+        mov     dword [edi + wdraw.op], WD_FILL
+        mov     dword [edi + wdraw.x], 30
+        mov     dword [edi + wdraw.y], 30
+        mov     dword [edi + wdraw.w], 1
+        mov     dword [edi + wdraw.h], 1
+        call    wm_draw
+        cmp     byte [ebx + 30 * 100 + 30], 2
+.wclip_bad:
+        ST_CHECK "WD_CLIP: drawing limited to the clip rectangle; w = 0 removes it"
         mov     esi, [st_wm_a]
         call    wm_raise
         call    wm_flush
@@ -706,16 +744,20 @@ selftest_wm:
 .kill_bad:
         ST_CHECK "process killed: its window removed by proc_exit"
 
-        ; --- Библиотека USER (шаг 23): uitest — окно (100, 100) 220 × 120,
-        ; рабочая область с (104, 122): OK (10, 10) 75 × 23, надпись,
-        ; флажок (10, 70) 120 × 17 (квадрат — с (10, 72)), Cancel ---
+        ; --- Библиотека USER (шаги 23–24): uitest — окно (100, 100)
+        ; 300 × 200, рабочая область с (104, 122). Элементы (в рабочей
+        ; области): OK (10, 10) 75 × 23, надпись (10, 45), флажок (10, 70)
+        ; 120 × 17 (квадрат — с (10, 72)), Cancel (100, 10) — по умолчанию,
+        ; поле (10, 100) 120 × 21, список (150, 45) 120 × 70 (строки по 13
+        ; с y = 47), «Первый» (10, 130) и «Второй» (10, 150) — круги с
+        ; y = 132 и 152, недоступный флажок (150, 130) ---
         mov     esi, st_ui_prog
         xor     eax, eax
         xor     edx, edx
         xor     ecx, ecx
         call    proc_spawn
         mov     [st_pid1], eax
-        mov     eax, 300
+        mov     eax, 400
         call    timer_sleep
         ; Отображение: код — кадры образа в ядре, только чтение; данные —
         ; свои, запись
@@ -741,19 +783,26 @@ selftest_wm:
         cmp     ecx, PG_USER | PG_WRITE
 .ulib_bad:
         ST_CHECK "USER library: code shared read-only, data private, in a new process"
-        ; Вид: OK в фокусе — чёрная рамка, объём внутри, пунктир на 4 точки
-        ; внутри; флажок пуст
+        ; Вид: OK в фокусе — чёрная рамка, объём внутри, пунктир; Cancel по
+        ; умолчанию, но фокус у кнопки — без рамки; флажок пуст; поле —
+        ; вдавленное, белое; «Первый» с точкой; недоступный флажок — серый
         call    wm_flush
         ST_PX   114, 132, 0, .ui_look_bad
         ST_PX   115, 133, 15, .ui_look_bad
         ST_PX   118, 136, 0, .ui_look_bad       ; точка пунктира (x + y чётная)
         ST_PX   119, 136, 7, .ui_look_bad       ; между точками — фон
+        ST_PX   204, 132, 15, .ui_look_bad      ; Cancel — без рамки
         ST_PX   114, 194, 8, .ui_look_bad       ; квадрат флажка: вдавлен,
         ST_PX   117, 200, 15, .ui_look_bad      ; внутри белый
         ST_PX   150, 167, UI_FACE, .ui_look_bad ; надпись — на сером
+        ST_PX   114, 222, 8, .ui_look_bad       ; поле: вдавлено,
+        ST_PX   117, 226, 15, .ui_look_bad      ; внутри белое
+        ST_PX   119, 259, 0, .ui_look_bad       ; точка «Первый»
+        ST_PX   119, 279, 15, .ui_look_bad      ; «Второй» — без точки
+        ST_PX   257, 257, UI_FACE, .ui_look_bad ; недоступный — серый внутри
 .ui_look_bad:
-        ST_CHECK "USER library: button (focused), label, checkbox drawn in the window"
-        ; Щелчок по флажку: галочка, фокус ему (пунктир вокруг текста)
+        ST_CHECK "USER library: all elements drawn; focus, default button, disabled look"
+        ; Щелчок по флажку: галочка, фокус ему; Cancel — рамка по умолчанию
         ST_WMOUSE 120, 200, MP_LEFT, MP_LEFT
         ST_WMOUSE 120, 200, 0, MP_LEFT
         mov     eax, 200
@@ -762,12 +811,12 @@ selftest_wm:
         ST_PX   117, 200, 0, .ui_click_bad      ; галочка
         ST_PX   130, 194, 0, .ui_click_bad      ; пунктир вокруг текста
         ST_PX   114, 132, 15, .ui_click_bad     ; OK — без фокуса
-        ; OK: нажали, увели, отпустили — ничего (фокус — OK)
+        ST_PX   204, 132, 0, .ui_click_bad      ; Cancel — рамка по умолчанию
+        ; OK: нажали, увели, отпустили — ничего (фокус — OK); Tab — флажок,
+        ; пробел
         ST_WMOUSE 150, 143, MP_LEFT, MP_LEFT
-        ST_WMOUSE 150, 250, MP_LEFT, 0
-        ST_WMOUSE 150, 250, 0, MP_LEFT
-        ; Tab — флажок, пробел; Tab — Cancel, Enter; Shift+Tab дважды — OK,
-        ; пробел; «z»
+        ST_WMOUSE 150, 330, MP_LEFT, 0
+        ST_WMOUSE 150, 330, 0, MP_LEFT
         mov     eax, (KEY_TAB << 8) | 9
         call    wm_key
         mov     eax, (KEY_SPACE << 8) | ' '
@@ -777,8 +826,10 @@ selftest_wm:
         call    wm_flush
         ST_PX   117, 200, 15, .ui_click_bad     ; галочки нет
 .ui_click_bad:
-        ST_CHECK "USER library: checkbox toggled by mouse and Space, focus follows"
-        mov     eax, (KEY_ENTER << 8) | 13  ; флажку Enter — программе
+        ST_CHECK "USER library: checkbox by mouse and Space, focus follows, default button frame"
+        ; Enter у флажка — кнопка по умолчанию; Tab — Cancel, Enter;
+        ; Shift+Tab дважды — OK, пробел; «z»
+        mov     eax, (KEY_ENTER << 8) | 13
         call    wm_key
         mov     eax, (KEY_TAB << 8) | 9
         call    wm_key
@@ -805,8 +856,74 @@ selftest_wm:
 .ui_press_bad:
         ST_CHECK "USER library: button pressed look while held"
         ST_WMOUSE 150, 143, 0, MP_LEFT
-        ST_WMOUSE 314, 112, MP_LEFT, MP_LEFT    ; × окна
-        ST_WMOUSE 314, 112, 0, MP_LEFT
+        ; Поле: щелчок, «h», «i», Backspace, ←, «X», Enter
+        ST_WMOUSE 174, 232, MP_LEFT, MP_LEFT
+        ST_WMOUSE 174, 232, 0, MP_LEFT
+        mov     eax, (0x23 << 8) | 'h'          ; (скан-код H)
+        call    wm_key
+        mov     eax, (0x17 << 8) | 'i'          ; I
+        call    wm_key
+        mov     eax, (KEY_BACKSPACE << 8) | 8
+        call    wm_key
+        mov     eax, KEY_LEFT << 8
+        call    wm_key
+        mov     eax, (0x2D << 8) | 'X' | (KMOD_SHIFT << 16) ; X
+        call    wm_key
+        mov     eax, (KEY_ENTER << 8) | 13
+        call    wm_key
+        ; Поле на экране: «Xh» с (118, 227), курсор после «X» (фокус —
+        ; у поля); сверка с тем же текстом, нарисованным здесь
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        mov     esi, st_ui_xh_x         ; x курсора = ширина «X»
+        call    pf_width
+        mov     ecx, eax
+        mov     eax, 118
+        mov     edx, 227
+        mov     esi, st_ui_xh
+        mov     bx, 0x000F              ; текст чёрный, фон белый
+        call    st_cmp_text
+        ST_CHECK "USER library: edit field text and caret on screen"
+        ; Список: щелчок по строке 1, ↓, двойной щелчок по строке 0
+        ST_WMOUSE 304, 188, MP_LEFT, MP_LEFT
+        ST_WMOUSE 304, 188, 0, MP_LEFT
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        ST_WMOUSE 304, 175, MP_LEFT, MP_LEFT
+        ST_WMOUSE 304, 175, 0, MP_LEFT
+        ST_WMOUSE 304, 175, MP_LEFT, MP_LEFT
+        ST_WMOUSE 304, 175, 0, MP_LEFT
+        ; Переключатели: щелчок по «Второй»; ↓ — по кругу к «Первый»
+        ST_WMOUSE 140, 280, MP_LEFT, MP_LEFT
+        ST_WMOUSE 140, 280, 0, MP_LEFT
+        mov     eax, KEY_DOWN << 8
+        call    wm_key
+        mov     eax, 300
+        call    timer_sleep
+        call    wm_flush
+        ST_PX   364, 175, 1, .ui_more_bad       ; строка 0 — синяя
+        ST_PX   119, 259, 0, .ui_more_bad       ; «Первый» — снова с точкой
+        ST_PX   119, 279, 15, .ui_more_bad
+        mov     eax, 258                ; строка 0: «Один» белым на синем
+        mov     edx, 170
+        mov     esi, st_ui_one
+        mov     bx, 0x0F01
+        mov     ecx, -1
+        call    st_cmp_text
+.ui_more_bad:
+        ST_CHECK "USER library: edit field, list (click, keys, double click), radio group"
+        ; Tab от выбранного переключателя: невыбранный и недоступный
+        ; пропускаются — по кругу к OK; пробел
+        mov     eax, (KEY_TAB << 8) | 9
+        call    wm_key
+        mov     eax, (KEY_SPACE << 8) | ' '
+        call    wm_key
+        ; Щелчок по недоступному флажку — программе; ×
+        ST_WMOUSE 300, 260, MP_LEFT, MP_LEFT
+        ST_WMOUSE 300, 260, 0, MP_LEFT
+        ST_WMOUSE 394, 112, MP_LEFT, MP_LEFT    ; × окна
+        ST_WMOUSE 394, 112, 0, MP_LEFT
         mov     eax, [st_pid1]
         call    proc_wait
         mov     [st_ui_code], eax
@@ -815,7 +932,7 @@ selftest_wm:
         call    st_wm_count
         test    eax, eax
 .ui_prog_bad:
-        ST_CHECK "uitest: header, errors, values, text cut, events in order, exit 0"
+        ST_CHECK "uitest: API errors and values, text cut, list, radio, events in order, exit 0"
         cmp     dword [st_ui_code], 0   ; код возврата — номер проверки
         je      .ui_code_ok
         KPRINTF `  uitest exit code %d\n`, dword [st_ui_code]
@@ -1096,6 +1213,64 @@ st_wm_expect:
         popad
         ret
 
+;st_cmp_text: EAX, EDX — место на экране, ESI -> строка, BH = цвет текста,
+; BL = фон, ECX = x курсора (−1 — нет) -> ZF = 1 — 32 × 11 точек экрана
+; совпали с той же строкой, нарисованной cv_ptext на холсте st_cv (шаг 24)
+st_cmp_text:
+        pushad
+        push    eax
+        push    edx
+        push    ecx
+        mov     ebp, st_cv
+        mov     eax, st_cv_buf
+        mov     ecx, ST_CV_W
+        mov     edx, ST_CV_H
+        call    cv_init
+        xor     eax, eax
+        xor     edx, edx
+        mov     ecx, ST_CV_W
+        push    esi
+        mov     esi, ST_CV_H
+        call    cv_fill                 ; фон
+        pop     esi
+        mov     cl, CV_TRANSPARENT
+        call    cv_ptext
+        pop     eax                     ; курсор: черта во все 11 строк
+        test    eax, eax
+        js      .compare
+        mov     ecx, eax
+        xor     edx, edx
+        mov     esi, PF_HEIGHT - 1
+        mov     bl, 0
+        call    cv_line
+.compare:
+        pop     edx                     ; EDX = y, [esp] = x
+        xor     edi, edi                ; EDI = строка
+.row:
+        xor     ecx, ecx                ; ECX = столбец
+.col:
+        mov     eax, [esp]
+        add     eax, ecx
+        push    edx
+        add     edx, edi
+        call    gfx_get_pixel
+        pop     edx
+        mov     esi, edi
+        imul    esi, ST_CV_W
+        cmp     al, [st_cv_buf + esi + ecx]
+        jne     .done
+        inc     ecx
+        cmp     ecx, ST_CV_W
+        jb      .col
+        inc     edi
+        cmp     edi, PF_HEIGHT
+        jb      .row
+        cmp     eax, eax                ; ZF = 1
+.done:
+        pop     eax
+        popad
+        ret
+
 ; st_wm_count: EAX = число окон
 st_wm_count:
         push    ecx
@@ -1119,6 +1294,9 @@ st_wm_keys      db 'exit', 13, 0
 st_wm_hello     db 'hello', 13, 0
 st_wm_prog      db '/BIN/WINTEST.EXE', 0
 st_ui_prog      db '/BIN/UITEST.EXE', 0
+st_ui_xh        db 'Xh', 0
+st_ui_xh_x      db 'X', 0
+st_ui_one       db 'Один', 0
 st_wm_term      db 'term', 0
 ; Ожидаемые очереди (шаг 20): тип, маска data, значение
 st_ev_focus_a:  ST_EV WE_FOCUS, 0, 0

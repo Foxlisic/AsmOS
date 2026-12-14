@@ -183,7 +183,7 @@ BIOS ─► MBR (сектор 0) ─► VBR (сектор 63) ─► LOADER.SYS 
 | `wpaint` | рисовалка: палитра, левая кнопка рисует, колесо — цвет, `C` — очистить |
 | `events` | журнал событий своего окна с разобранными полями; фокус, указатель, состояние (шаг 20) |
 | `wintest` | проверка оконных вызовов для самопроверки ядра |
-| `controls` | пример библиотеки USER: кнопки, надпись-счётчик, флажки, фокус клавиатуры (шаг 23) |
+| `controls` | пример библиотеки USER: поле, список, кнопки (по умолчанию, недоступная), флажок, переключатели (шаги 23–24) |
 | `uitest` | проверка библиотеки USER для самопроверки ядра |
 
 ### 3.3. Коды завершения
@@ -331,7 +331,7 @@ endstruc
 ```nasm
 struc wdraw
 .op     resd 1      ; WD_FILL 0, WD_FRAME 1, WD_LINE 2, WD_PIXEL 3, WD_TEXT 4, WD_BLIT 5,
-                    ; WD_PTEXT 6, WD_PTEXT_W 7, WD_BEVEL 8, WD_FOCUS 9
+                    ; WD_PTEXT 6, WD_PTEXT_W 7, WD_BEVEL 8, WD_FOCUS 9, WD_CLIP 10
 .x      resd 1
 .y      resd 1
 .w      resd 1      ; ширина (WD_LINE: x второго конца)
@@ -391,13 +391,20 @@ endstruc
 
 **Элементы интерфейса** (шаг 23) — библиотека USER, она есть в каждом процессе
 (`include/ui.inc.asm` подключён в `lib.inc.asm`): кнопка, надпись, флажок, фокус
-клавиатуры. Вызовы — через таблицу: `call [ui_create]`; элемент одной строкой —
+клавиатуры; с шага 24 — поле ввода (`UI_EDIT`), список (`UI_LIST`), переключатели
+(`UI_RADIO`, группа — `UI_GROUP(n)` в значении), недоступные элементы (`ui_enable`),
+кнопка по умолчанию (`ui_set_default`), строки списка (`ui_list_add`, `ui_list_clear`,
+`ui_list_text`), текст элемента в буфер (`ui_get_text`). Вызовы — через таблицу: `call [ui_create]`; элемент одной строкой —
 `UI_NEW тип, x, y, w, h, текст, значение` → EAX = номер. Каждое событие окна сначала
 отдайте `call [ui_event]` (ESI → `wev`): 0 — событие забрала библиотека; иначе это
 обычное событие или `WE_COMMAND` (кнопка) / `WE_CHANGED` (флажок) с номером элемента в
 `wevent.elem`. Функции: `ui_create`, `ui_destroy`, `ui_event`, `ui_paint` (после
 `WE_RESIZE`), `ui_get`, `ui_set`, `ui_set_text`, `ui_focus`, `ui_destroy_win` (перед
-`win_destroy`). Подробно — [23_controls.md](23_controls.md), пример — `user/controls.asm`.
+`win_destroy`). Подробно — [23_controls.md](23_controls.md),
+[24_controls2.md](24_controls2.md), пример — `user/controls.asm`.
+
+`WD_CLIP` (шаг 24) — отсечение окна: дальше все команды рисуют только внутри x, y, w,
+h; w или h ≤ 0 — снять. Это состояние окна, а не одной команды.
 
 Цвета — стандартные 16 цветов VGA: 0 чёрный, 1 синий, 2 зелёный, 3 бирюзовый,
 4 красный, 5 пурпурный, 6 коричневый, 7 светло-серый, 8 тёмно-серый, 9–14 — яркие
@@ -411,7 +418,7 @@ endstruc
 sudo apt install nasm make fdisk dosfstools mtools qemu-system-x86 xxd
 make            # образ disk/asmos.img
 make run        # QEMU с окном
-make test       # самопроверка ядра в QEMU без окна (413 тестов)
+make test       # самопроверка ядра в QEMU без окна (416 тестов)
 make check      # ядро в памяти = файл
 make schema     # doc/schema.html
 tools/qrun.sh   # QEMU без окна по сценарию: клавиши, мышь, снимки (см. aicode.md)

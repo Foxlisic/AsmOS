@@ -1,13 +1,18 @@
 ; ============================================================================
 ;  AsmOS — user/uitest.asm
 ;  Проверка библиотеки USER изнутри программы (для самопроверки ядра,
-;  шаг 23): заголовок библиотеки, ошибки ui_create, значения, обрезка
-;  текста; затем окно (100, 100) 220 × 120 с элементами
+;  шаги 23–24): заголовок библиотеки, ошибки, значения, текст, список,
+;  переключатели; затем окно (100, 100) 300 × 200 с элементами
 ;
-;     1 кнопка «OK»       (10, 10)  75 × 23
-;     2 надпись «Привет»  (10, 45) 100 × 16
-;     3 флажок «Флажок»   (10, 70) 120 × 17
-;     4 кнопка «Cancel»  (100, 10)  75 × 23
+;     1 кнопка «OK»         (10, 10)   75 × 23
+;     2 надпись «Привет»    (10, 45)  100 × 16
+;     3 флажок «Флажок»     (10, 70)  120 × 17
+;     4 кнопка «Cancel»     (100, 10)  75 × 23   — по умолчанию
+;     5 поле                (10, 100) 120 × 21
+;     6 список: Один, Два, Три (150, 45) 120 × 70
+;     7 переключатель «Первый» (10, 130) 100 × 17, группа 1, выбран
+;     8 переключатель «Второй» (10, 150) 100 × 17, группа 1
+;     9 флажок «Нельзя»     (150, 130) 120 × 17  — недоступен
 ;
 ;  и ждёт события в порядке таблицы expect: их создаёт самопроверка ядра
 ;  мышью и клавишами. Код возврата: 0 — всё верно, иначе номер проверки
@@ -24,13 +29,34 @@
   %%ok:
 %endmacro
 
-; Внутреннее устройство библиотеки — только для проверки обрезки текста
-; (ulib/user.asm, struc uie): запись 80 байт, текст — со смещения 32
-UIE_SIZE        equ 80
-UIE_TEXT        equ 32
+; GET n, номер проверки, ожидаемое — ui_get
+%macro GET 3
+        mov     eax, %1
+        call    [ui_get]
+        CHECK   %2, %3
+%endmacro
+
+; SET n, значение
+%macro SET 2
+        mov     eax, %1
+        mov     edx, %2
+        call    [ui_set]
+%endmacro
+
+; TEXT_LEN номер, строка, ожидаемая длина — ui_set_text надписи 2, длина
+; сохранённого (ui_get_text с ECX = 0)
+%macro TEXT_LEN 3
+        mov     eax, 2
+        mov     esi, %2
+        call    [ui_set_text]
+        mov     eax, 2
+        xor     ecx, ecx
+        call    [ui_get_text]
+        CHECK   %1, %3
+%endmacro
 
 start:
-        ; 1. заголовок библиотеки на месте
+        ; 1..3. заголовок библиотеки
         mov     eax, [ULIB_BASE + ulib_header.magic]
         CHECK   1, ULIB_MAGIC
         mov     eax, [ULIB_BASE + ulib_header.version]
@@ -44,18 +70,16 @@ start:
         CHECK   5, -E_INVAL
         UI_NEW  UI_BUTTON, 0, 0, 0, 10, 0, 0
         CHECK   6, -E_INVAL
-        ; 7. окна нет: −E_BADWIN, место освобождено
+        ; 7, 8. окна нет: −E_BADWIN, место освобождено
         mov     dword [win_id], 0x1234
         UI_NEW  UI_BUTTON, 0, 0, 10, 10, s_ok, 0
         CHECK   7, -E_BADWIN
-        mov     eax, 1
-        call    [ui_get]
-        CHECK   8, -E_INVAL
+        GET     1, 8, -E_INVAL
         ; Окно и элементы
         mov     eax, 100
         mov     edx, 100
-        mov     ecx, 220
-        mov     esi, 120
+        mov     ecx, 300
+        mov     esi, 200
         mov     edi, title
         call    win_create
         test    eax, eax
@@ -64,8 +88,8 @@ start:
 .win_ok:
         xor     eax, eax
         xor     edx, edx
-        mov     ecx, 220
-        mov     esi, 120
+        mov     ecx, 300
+        mov     esi, 200
         mov     bl, UI_FACE
         call    wd_fill
         UI_NEW  UI_BUTTON, 10, 10, 75, 23, s_ok, 0
@@ -76,40 +100,110 @@ start:
         CHECK   12, 3
         UI_NEW  UI_BUTTON, 100, 10, 75, 23, s_cancel, 0
         CHECK   13, 4
-        ; 14..17. значения
-        mov     eax, 3
-        call    [ui_get]
-        CHECK   14, 0
-        mov     eax, 3
-        mov     edx, 7                  ; не 0 — значит 1
-        call    [ui_set]
-        CHECK   15, 0
-        mov     eax, 3
-        call    [ui_get]
-        CHECK   16, 1
-        mov     eax, 3
-        xor     edx, edx
-        call    [ui_set]
-        mov     eax, 99
-        call    [ui_get]
-        CHECK   17, -E_INVAL
-        ; 18. надпись фокус не принимает
-        mov     eax, 2
+        UI_NEW  UI_EDIT, 10, 100, 120, 21, 0, 0
+        CHECK   14, 5
+        UI_NEW  UI_LIST, 150, 45, 120, 70, 0, 0
+        CHECK   15, 6
+        UI_NEW  UI_RADIO, 10, 130, 100, 17, s_first, UI_GROUP(1) | 1
+        CHECK   16, 7
+        UI_NEW  UI_RADIO, 10, 150, 100, 17, s_second, UI_GROUP(1)
+        CHECK   17, 8
+        UI_NEW  UI_CHECKBOX, 150, 130, 120, 17, s_no, 0
+        CHECK   18, 9
+        ; 19..23. значения
+        GET     3, 19, 0
+        SET     3, 7                    ; не 0 — значит 1
+        CHECK   20, 0
+        GET     3, 21, 1
+        SET     3, 0
+        GET     99, 22, -E_INVAL
+        mov     eax, 2                  ; надпись фокус не принимает
         call    [ui_focus]
-        CHECK   18, -E_INVAL
-        ; 19..21. обрезка текста до 47 байт по границе символа UTF-8
-        mov     esi, s_ya30             ; 30 × «Я» (60 байт): 23 буквы = 46
-        mov     ecx, 46
-        mov     edx, 19
-        call    text_len
-        mov     esi, s_a_ya30           ; «A» + 30 × «Я»: 1 + 46 = 47 ровно
-        mov     ecx, 47
-        mov     edx, 20
-        call    text_len
-        mov     esi, s_hello            ; короткий — как есть (12 байт)
-        mov     ecx, 12
-        mov     edx, 21
-        call    text_len
+        CHECK   23, -E_INVAL
+        ; 24..28. текст: до 63 байт по границе символа; копия в буфер
+        TEXT_LEN 24, s_ya40, 62         ; 40 × «Я»: 31 буква = 62 байта
+        TEXT_LEN 25, s_a_ya40, 63       ; «A» + 31 «Я» = 63 ровно
+        TEXT_LEN 26, s_hello, 12
+        mov     eax, 2                  ; в буфер 4 байта: «П» + нуль
+        mov     edi, buf
+        mov     ecx, 4
+        call    [ui_get_text]
+        CHECK   27, 2
+        movzx   eax, word [buf]
+        CHECK   28, 'П'
+        ; 29..38. список
+        mov     eax, 6
+        mov     esi, s_one
+        call    [ui_list_add]
+        CHECK   29, 0
+        mov     eax, 6
+        mov     esi, s_two
+        call    [ui_list_add]
+        CHECK   30, 1
+        GET     6, 31, UI_NONE
+        mov     eax, 6
+        mov     edx, 1
+        mov     edi, buf
+        mov     ecx, 40
+        call    [ui_list_text]
+        CHECK   32, 6                   ; «Два» — 6 байт
+        SET     6, 5                    ; нет такой строки
+        CHECK   33, -E_INVAL
+        SET     6, 1
+        GET     6, 34, 1
+        mov     eax, 6
+        call    [ui_list_clear]
+        GET     6, 35, UI_NONE
+        mov     eax, 6
+        xor     edx, edx
+        xor     ecx, ecx
+        call    [ui_list_text]
+        CHECK   36, -E_INVAL
+        mov     eax, 2                  ; в надпись строку не добавить
+        mov     esi, s_one
+        call    [ui_list_add]
+        CHECK   37, -E_INVAL
+        mov     eax, 6
+        mov     esi, s_one
+        call    [ui_list_add]
+        mov     eax, 6
+        mov     esi, s_two
+        call    [ui_list_add]
+        mov     eax, 6
+        mov     esi, s_three
+        call    [ui_list_add]
+        CHECK   38, 2
+        ; 39..43. переключатели: в группе выбран один
+        GET     7, 39, 1
+        GET     8, 40, 0
+        SET     8, 1
+        GET     7, 41, 0
+        SET     7, 1
+        GET     8, 42, 0
+        GET     7, 43, 1
+        ; 44..47. недоступный, по умолчанию
+        mov     eax, 9
+        xor     edx, edx
+        call    [ui_enable]
+        CHECK   44, 0
+        mov     eax, 99
+        call    [ui_enable]
+        CHECK   45, -E_INVAL
+        mov     eax, 2
+        call    [ui_set_default]
+        CHECK   46, -E_INVAL
+        mov     eax, 4
+        call    [ui_set_default]
+        CHECK   47, 0
+        ; 48, 49. поле
+        mov     eax, 5
+        mov     esi, s_ab
+        call    [ui_set_text]
+        GET     5, 48, 2
+        mov     eax, 5
+        mov     esi, s_empty
+        call    [ui_set_text]
+        GET     5, 49, 0
 
         ; --- События: по таблице ---
         mov     ebp, expect
@@ -151,18 +245,24 @@ start:
         mov     ebx, eax
         SYSCALL SYS_EXIT
 .all:
-        ; 22. значение флажка после двух переключений
-        mov     eax, 3
-        call    [ui_get]
-        CHECK   22, 0
-        ; 23, 24. убрать элементы окна, потом окно
+        ; 50..55. что получилось
+        GET     3, 50, 0                ; флажок — дважды
+        GET     7, 51, 1                ; «Первый» — снова выбран
+        GET     8, 52, 0
+        GET     6, 53, 0                ; список — первая строка
+        mov     eax, 5                  ; поле: «Xh»
+        mov     edi, buf
+        mov     ecx, 40
+        call    [ui_get_text]
+        CHECK   54, 2
+        movzx   eax, word [buf]
+        CHECK   55, 'Xh'
+        ; 56, 57. убрать элементы окна, потом окно
         mov     ebx, [win_id]
         call    [ui_destroy_win]
-        mov     eax, 1
-        call    [ui_get]
-        CHECK   23, -E_INVAL
+        GET     1, 56, -E_INVAL
         call    win_destroy
-        CHECK   24, 0
+        CHECK   57, 0
         EXIT    0
 
 ; next_event: следующее событие для программы (то, что пропустила
@@ -192,38 +292,34 @@ next_event:
         je      next_event
         ret
 
-; text_len: ESI -> текст, ECX = ожидаемая длина, EDX = номер проверки —
-; ui_set_text надписи 2, длина сохранённого текста должна быть ECX
-text_len:
-        mov     eax, 2
-        call    [ui_set_text]
-        mov     esi, ULIB_DATA + UIE_SIZE + UIE_TEXT ; элемент 2 — место 1
-        xor     eax, eax
-.count:
-        cmp     byte [esi + eax], 0
-        je      .done
-        inc     eax
-        jmp     .count
-.done:
-        cmp     eax, ecx
-        je      .ok
-        mov     ebx, edx
-        SYSCALL SYS_EXIT
-.ok:
-        ret
-
         section .data
 ; Ожидаемые события: тип, элемент (WE_KEY — символ), чем, значение
 expect:
         dd      WE_CHANGED, 3, UI_BY_MOUSE, 1   ; щелчок по флажку
         dd      WE_CHANGED, 3, UI_BY_KEY, 0     ; OK нажали и увели; Tab; пробел
-        dd      WE_KEY, 13, 0, 0                ; Enter флажку — не нажатие
+        dd      WE_COMMAND, 4, UI_BY_KEY, 0     ; Enter (фокус у флажка) —
+                                                ; кнопка по умолчанию
         dd      WE_COMMAND, 4, UI_BY_KEY, 0     ; Tab — Cancel; Enter
         dd      WE_COMMAND, 1, UI_BY_KEY, 0     ; Shift+Tab ×2 — OK; пробел
         dd      WE_KEY, 'z', 0, 0               ; другая клавиша — программе
         dd      WE_MOUSE_DOWN, 0, 0, 0          ; щелчок по надписи —
         dd      WE_MOUSE_UP, 0, 0, 0            ; программе
         dd      WE_COMMAND, 1, UI_BY_MOUSE, 0   ; щелчок по OK
+        dd      WE_CHANGED, 5, UI_BY_KEY, 1     ; поле: щелчок, «h»
+        dd      WE_CHANGED, 5, UI_BY_KEY, 2     ; «i»
+        dd      WE_CHANGED, 5, UI_BY_KEY, 1     ; Backspace
+        dd      WE_CHANGED, 5, UI_BY_KEY, 2     ; ←, «X»
+        dd      WE_COMMAND, 4, UI_BY_KEY, 0     ; Enter в поле — по умолчанию
+        dd      WE_CHANGED, 6, UI_BY_MOUSE, 1   ; список: щелчок по строке 1
+        dd      WE_CHANGED, 6, UI_BY_KEY, 2     ; ↓
+        dd      WE_CHANGED, 6, UI_BY_MOUSE, 0   ; двойной щелчок по строке 0:
+        dd      WE_COMMAND, 6, UI_BY_MOUSE, 0   ; выбрать, потом команда
+        dd      WE_CHANGED, 8, UI_BY_MOUSE, 1   ; щелчок по «Второй»
+        dd      WE_CHANGED, 7, UI_BY_KEY, 1     ; ↓ — по кругу к «Первый»
+        dd      WE_COMMAND, 1, UI_BY_KEY, 0     ; Tab — мимо «Второй» и
+                                                ; недоступного к OK; пробел
+        dd      WE_MOUSE_DOWN, 0, 0, 0          ; щелчок по недоступному —
+        dd      WE_MOUSE_UP, 0, 0, 0            ; программе
         dd      WE_CLOSE, 0, 0, 0
         dd      0
 
@@ -232,13 +328,22 @@ s_ok            db 'OK', 0
 s_cancel        db 'Cancel', 0
 s_hello         db 'Привет', 0
 s_flag          db 'Флажок', 0
-s_ya30          times 30 db 'Я'
+s_first         db 'Первый', 0
+s_second        db 'Второй', 0
+s_no            db 'Нельзя', 0
+s_one           db 'Один', 0
+s_two           db 'Два', 0
+s_three         db 'Три', 0
+s_ab            db 'ab', 0
+s_empty         db 0
+s_ya40          times 40 db 'Я'
                 db 0
-s_a_ya30        db 'A'
-                times 30 db 'Я'
+s_a_ya40        db 'A'
+                times 40 db 'Я'
                 db 0
 
         section .bss
 n_ev            resd 1
+buf             resb 40
 
         PE_END
